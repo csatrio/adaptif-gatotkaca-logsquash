@@ -973,11 +973,12 @@ mod tests {
         for i in 0..rows {
             let msg = format!("message number {} says hello to {}", i % 7, i);
             let null = i % 5 == 0;
+            let blob = [i as u8; 3];
             let row = [
                 Value::I64(i - 50),
                 if null { Value::Null } else { Value::F64(i as f64 / 4.0) },
                 if i % 11 == 0 { Value::Null } else { Value::Str(&msg) },
-                Value::Blob(&[i as u8; 3]),
+                Value::Blob(&blob),
                 Value::Bool(i % 2 == 0),
             ];
             frame.push_row(&row).unwrap();

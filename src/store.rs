@@ -21,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::fs::{AsyncFileHandle, AsyncFsExt, FileHandle, FileSystem, FsBase, FsExt, OpenMode, StdFs};
 use crate::gate::Gate;
 use crate::index::{SegmentIndex, WordTable, build_index, compress_index};
+use crate::ingest::{self, IngestOptions, IngestWriter};
 use crate::lock::FileLock;
 use crate::maybe::io_impl;
 use crate::pending::{
@@ -782,6 +783,22 @@ impl<F: FsBase> Frame<F> {
         let WriterState { frames, epoch } = &mut *writer;
         let frame_writer = frames.get_mut(self.id).and_then(Option::as_mut);
         Ok(before + state.pending.push_row(frame_writer, epoch.as_mut(), row)?)
+    }
+
+    /// Starts an [`IngestWriter`] for this dataframe: a thread of the library (named `logsquash-ingest`) that pushes
+    /// the rows other threads send to it, so that producers do not wait for each other. The thread calls
+    /// [`push_row`](Self::push_row), so the rows are stored exactly as if their producers had called it. It does not
+    /// commit: keep calling [`Store::commit_if_due`]. The thread holds the dataframe until the writer is closed or
+    /// dropped. Fails with [`Error::ReadOnly`] if the store is read-only, sealed or dropped.
+    pub fn ingest(self: &Arc<Self>, options: IngestOptions) -> Result<IngestWriter> {
+        let frame = Arc::clone(self);
+        ingest::start(move |row| frame.push_row(row), self.writable.clone(), options)
+    }
+
+    /// Holds the writer token of the store, so that every `push_row` waits until the result is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_writer_token(&self) -> impl Sized + '_ {
+        self.writer.lock().unwrap()
     }
 
     fn search_in(&self, view: View<F>, query: &Query) -> Result<RowIds<'_, F>> {

@@ -1,7 +1,7 @@
 # Lock-free state, SQLite-style writer lock, pluggable sync and async file I/O (0.4.0)
 
 Status: specified 2026-11-30. Phase 1 built 2026-11-30 (`just verify` green: 143 tests, 117 without default
-features). Phase 2 built 2026-11-30 (149 tests, 123 without default features). Phase 3 built 2026-11-30 (166 tests, 136 without default features). Phase 4 built 2026-11-30 (173 tests, 143 without default features). Phase 5 built 2026-11-30 (195 tests, 165 without default features; `just miri` and `just loom` clean). Phase 6 built 2026-11-30 (229 tests, 196 without default features). Phases 7 and 8 not built. Phases are built in order; each ends with `just verify`.
+features). Phase 2 built 2026-11-30 (149 tests, 123 without default features). Phase 3 built 2026-11-30 (166 tests, 136 without default features). Phase 4 built 2026-11-30 (173 tests, 143 without default features). Phase 5 built 2026-11-30 (195 tests, 165 without default features; `just miri` and `just loom` clean). Phase 6 built 2026-11-30 (229 tests, 196 without default features). Phase 7 built 2026-11-30 (242 tests, 209 without default features). Phase 8 not built. Phases are built in order; each ends with `just verify`.
 Read at commit `0ed2187`. Symbols are the reference; line numbers are a convenience.
 
 ## Decisions (user Q&A, 2026-11-30)
@@ -562,7 +562,7 @@ Every phase ends with this gate, in order:
 | 4 | (**built**) `words.rs` (7) | `words::tests::*` incl. proptest `interning_matches_a_hash_map_model`; `..::readers_see_only_published_words` (a reader thread checks `get(i)` is `Some` for all `i < word_count()` while a writer publishes 1,000,000 words); `..::a_discarded_row_leaves_no_word`; limits tests; memory per word before/after printed by `examples/` harness and reported |
 | 5 | (**built**) `pool.rs` (5), async half of `fs.rs`, `PoolFs` | `pool::tests::*`; `cargo +nightly miri test --lib pool::` with `MIRIFLAGS=-Zmiri-many-seeds=0..8` (no report permitted); loom model `tests/loom_pool.rs` of `Completion` (poll vs complete vs drop) and of park/wake (`RUSTFLAGS="--cfg gk_loom" cargo test --test loom_pool`, own `CARGO_TARGET_DIR=target/loom`); `fs::tests::pool_fs_matches_std_fs` (same operations, same bytes) |
 | 6 | (**built**) `maybe.rs` (9), `AsyncStore`, async `Frame` reads (6.5) | every store integration test that does not need a second process runs for both stores through one generic test body (a tiny `block_on` in the tests, no runtime dependency); `store::tests::async_futures_are_send` (compile test); `..::a_miss_is_loaded_and_retried` (a counting async file system: rounds <= blocks) |
-| 7 | `ingest.rs` (10) | `ingest::tests::rows_arrive_in_send_order_per_sender`, `..::flush_returns_the_first_error`, `..::send_after_seal_is_read_only`, `..::eight_senders_lose_no_row` |
+| 7 | (**built**) `ingest.rs` (10) | `ingest::tests::rows_arrive_in_send_order_per_sender`, `..::flush_returns_the_first_error`, `..::send_after_seal_is_read_only`, `..::eight_senders_lose_no_row` |
 | 8 | `DESIGN.md` (new section 16, decisions 141 on, edits to 5.4, 7, 10, 14.5, 14.17, 15), `CHANGELOG.md`, `README.md`, `AGENTS.md`, `docs/GOTCHAS.md` (L1, L3), version 0.4.0, `cargo package --list`, `cargo +1.85 check`, `cargo xwin check --target x86_64-pc-windows-msvc`, `cargo bench -- --quick` before/after numbers for push, row and search | the commands' output |
 
 Gates that stay after the work (added to `just check` in phase 8): `cargo clippy` with
@@ -661,6 +661,19 @@ changes; each deletes its target directory when it ends).
     and tests that inspect internals).
   - Known, for phase 8: `cargo +1.85 check --all-targets` fails in test code (`segment.rs`, `filled()`, E0716); the
     library itself builds on 1.85.
+- **2026-11-30, after phase 7.** Design 10 as built:
+  - **The `flush` counter of Design 10 was incorrect**: one global `sent`/`pushed + failed` pair lets rows another
+    sender sent after the flush began stand in for a row still in the channel (the channel is FIFO per sender only).
+    Each sender has a lane with `sent` and `done`; `flush` notes every lane's `sent` and waits per lane.
+  - The channel carries a private `Message { Row { lane, values }, Stop }`. The thread stops on an explicit close
+    flag plus `Stop` (a channel with no sender disconnects at once, and the writer must hand out senders later).
+    No accepted row is lost at close: a sender adds to `sent` and then reads `closed`; the close stores `closed`
+    and then reads `sent`.
+  - Added `IngestWriter::pushed()` and `failed()`. A panic in a push is caught, recorded as `Error::Corrupt` and
+    counted; the thread goes on. `flush` returns `Error::Corrupt("the ingest thread stopped")` if the thread is gone.
+  - A bounded writer blocks a sender at 4,096 queued rows per sender (the channel's default slab); not configurable.
+  - `flush` and `close` block the calling thread, also from async code; there is no async flush.
+  - `cargo +1.85 check --all-targets` passes again (test code in `segment.rs` fixed).
 - **Accepted from phase 2:** `StdFile` is a public newtype; a segment and its index are held whole in memory before
   the write (peak commit memory rises by the compressed segment size; measured in phase 8); existence checks
   propagate I/O errors other than not-found; `sync_dir` errors after the commit point stay ignored, and are returned

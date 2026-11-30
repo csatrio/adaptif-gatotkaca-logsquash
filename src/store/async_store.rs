@@ -12,6 +12,7 @@ use super::{
 };
 use crate::error::Result;
 use crate::fs::{AsyncFileSystem, PoolFs};
+use crate::ingest::{IngestOptions, IngestWriter};
 use crate::query::{Page, PageResult, Query};
 use crate::schema::Schema;
 use crate::types::{OwnedValue, Value};
@@ -261,6 +262,15 @@ impl<F: AsyncFileSystem> AsyncFrame<F> {
     /// store is read-only, sealed or being sealed, or was dropped.
     pub fn push_row(&self, row: &[Value<'_>]) -> Result<u64> {
         self.frame.push_row(row)
+    }
+
+    /// Starts an [`IngestWriter`] for this dataframe: a thread of the library that pushes the rows other threads or
+    /// tasks send to it. See [`Frame::ingest`]. This is the way to add rows from asynchronous code without
+    /// [`push_row`](Self::push_row) on a task: [`IngestSender::send`](crate::IngestSender::send) does not wait when the
+    /// writer is not bounded. [`IngestWriter::flush`] and [`IngestWriter::close`] block the thread that calls them.
+    /// The writer does not commit: keep calling [`AsyncStore::commit_if_due`].
+    pub fn ingest(&self, options: IngestOptions) -> Result<IngestWriter> {
+        self.frame.ingest(options)
     }
 
     /// Number of rows, committed and pending. A read-only store that follows a writer first picks up the writer's

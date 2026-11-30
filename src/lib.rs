@@ -23,6 +23,7 @@ pub(crate) mod filebytes;
 pub mod fs;
 pub(crate) mod gate;
 pub(crate) mod index;
+pub mod ingest;
 pub(crate) mod lock;
 pub(crate) mod maybe;
 // fs4 locks files on Windows and reserves the space of mapped chunks; a Unix build without `mmap` needs neither
@@ -60,6 +61,7 @@ pub use error::{Error, Result};
 pub use fs::{
     AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode, PoolFile, PoolFs, PoolOptions, StdFile, StdFs,
 };
+pub use ingest::{IngestOptions, IngestSender, IngestWriter};
 pub use query::{Filter, OrderBy, Page, PageResult, Query};
 pub use schema::{Column, ColumnFlags, Schema};
 pub use splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter};
