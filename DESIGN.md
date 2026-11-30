@@ -6,7 +6,7 @@ A library that stores logs in a compact binary dataframe. Strings are compressed
 - **Library only** (Q85). The web app reads data through a Rust server that calls the HTTP/JSON API (Q81); the server and the web app are **separate projects** that use this library. This repo provides the library API, including an optional JSON output feature for them. No CLI and no log-file ingestion format; callers build rows through the API. Date/time values can also be parsed from text (6.2).
 - **Priorities, in order:** (1) file size (target <= 30% of the raw text); (2) ease of rehydration, search and viewing. Insert throughput is not a goal.
 - **Compression pipeline:** word-level string deduplication -> compact varint symbols -> zstd on every block.
-- **Hash:** xxh3-64. On a hash hit the stored bytes are compared with the candidate; if they differ, the word is re-hashed with a salt (see 5.3).
+- **Hash:** xxh3-64. On a hash hit the stored bytes are compared with the candidate; if they differ, the word is re-hashed with a salt (see 5.3). *(Since 0.4.0 words that share a hash share a chain instead, and there is no salt: 16.9.)*
 - **Lossless.** Hydrating a row returns exactly the values that were inserted.
 
 ## 2. Glossary
@@ -16,7 +16,7 @@ A library that stores logs in a compact binary dataframe. Strings are compressed
 | Ordinal | The index of a unique multi-character word in the heap, in first-seen order. |
 | Symbol | One varint in a string's symbol stream (4.3): a word ordinal, a single character, or an inline run. |
 | Heap | Per-folder, append-only store of unique words, in ordinal order (5.1). |
-| Dictionary | In-memory map from `hash(word, salt)` to ordinal, persisted across sessions (5.2). |
+| Dictionary | In-memory map from `hash(word, salt)` to ordinal, persisted across sessions (5.2). Since 0.4.0 it is the chain table of `Words`, with no salt (16.9). |
 | Row heap | Per-segment, append-only store of symbol streams and blobs (6.4). |
 | Segment | One file of up to 100,000 rows of a dataframe (6.3). |
 | Block | A compressed unit inside a file (a run of heap words, 4096 rows of one column, or about 1 MiB of row heap). |
@@ -29,7 +29,7 @@ A library that stores logs in a compact binary dataframe. Strings are compressed
                                           ▼  │
                                   Dictionary ──► Heap   (shared by all segments of a folder)
 ```
-The Heap and Dictionary are shared by all dataframe segments of one folder and need locking for multithreading.
+The Heap and Dictionary are shared by all dataframe segments of one folder. Since 0.4.0 they are one structure in memory, `Words`, which any number of threads read without a lock while one writer adds to it (16.9).
 
 ## 4. Tokenizer
 
@@ -72,23 +72,27 @@ Common punctuation, spaces and newlines fit in 1-2 bytes; ordinals below 32 take
    - **Missing:** append the word to the Heap (it gets the next ordinal), store `hash -> ordinal`, emit the ordinal symbol.
    - **Present:** compare the word's bytes with the heap bytes of that ordinal. If equal, emit the ordinal symbol. If not equal (hash collision), increment `salt` and go back to step 2.
 
+*Since 0.4.0 (16.9):* the hash is always `xxh3_64(word, 0)` and selects a chain of words; the chain is walked comparing texts, and a word that is not on it is new. A new word is *staged* and gets its place in the heap only when its row is stored. The ordinals and the bytes on disk are the same as before.
+
 ## 5. Heap and Dictionary
 
 ### 5.1 Heap
 - Stores unique multi-character words in ordinal order, each as `[varint length][bytes]`. Append-only and dense.
 - Stored in compressed blocks (zstd). A word never crosses a block. An in-memory offset table (ordinal -> block and position) is built when the folder is opened, by scanning the blocks.
-- Defined as a trait so implementations can be memory-backed (`BytesMut`) or file-backed (`memmap2` over the uncompressed blocks cache). Growth of a file-backed heap happens under the write lock; ordinals stay valid because they are indexes, not addresses.
+- Defined as a trait so implementations can be memory-backed (`BytesMut`) or file-backed (`memmap2` over the uncompressed blocks cache). Growth of a file-backed heap happens under the write lock; ordinals stay valid because they are indexes, not addresses. *(The trait and `MemHeap` went in 0.4.0: the words in memory are `Words`, 16.9. `heap.bin` is unchanged.)*
 - Hard limit: 2^32 words and 4 GB of word bytes (`HeapFull`).
 
 ### 5.2 Dictionary
-- A `HashMap<u64, u32>` (hash with salt -> ordinal) with a pass-through hasher.
+- A `HashMap<u64, u32>` (hash with salt -> ordinal) with a pass-through hasher. *(Up to 0.2.2. Since 0.4.0 the map is the chain table of `Words`, 16.9; the limit below and when it is rebuilt are unchanged.)*
 - **Lives as long as its folder is open for writing** (Q80, Q86 note). A folder covers a day or another time period; all dataframes in it share one heap and dictionary for maximum compaction. A reopened folder restores the dictionary, so new dataframes keep using the same words during the period. When the logs are **rotated** (the folder is sealed), the dictionary is discarded; the heap stays, because it is the data. **On disk (Q84):** only the heap is stored. Its length-prefixed words in ordinal order are enough: the dictionary is rebuilt by re-hashing every word when a folder is opened for writing or word search (one pass over the words). Hydration alone needs only the heap offset table. A sealed folder has no dictionary: word search there uses the sorted word table (7).
 - **Limit: 64 MB, measured as the estimated memory of the in-memory dictionary** (Q79): entries x an assumed per-entry cost of 32 bytes (about 2,097,152 words). When an insert would exceed it, it fails with `DictionaryFull`; the insert is atomic (nothing from the failing row is added). The caller commits, closes the folder and starts a **new folder** for the next set of dataframes, with a fresh heap and dictionary. The library does not roll over by itself.
 
 ### 5.3 Collision handling
-Because the Dictionary stores only hashes, a hit is verified against the heap bytes (4.4). A mismatch means a different word collided on the hash, so the word is re-hashed with an incremented salt until a match or an empty slot is found.
+Because the Dictionary stores only hashes, a hit is verified against the heap bytes (4.4). A mismatch means a different word collided on the hash, so the word is re-hashed with an incremented salt until a match or an empty slot is found. *(Up to 0.2.2. Since 0.4.0 the table holds chains: words with the same hash bits are on one chain, each compared by its text; 16.9.)*
 
 ### 5.4 Locking
+**Since 0.4.0 this section is history: section 16.1 lists the locks that remain and their order.** In short: one writer at a time per folder still holds, through the writer file lock (16.3) and the writer token of the store (16.2); reads take no lock at all; the word store is read without a lock (16.9); a commit is serialized by a gate, not a lock, and holds nothing while it writes files. What follows describes 0.1 to 0.2.2.
+
 The Heap and Dictionary live together behind one `RwLock` inside a `Store` (one folder), shared as `Arc<Store>`.
 - Lookups and hydration take the read lock; inserting a new word takes the write lock after a read-locked miss, re-checking under the write lock.
 - **One writer at a time per folder.** A single `Store` write mutex serializes everything that changes the pending rows: `push_row` on any dataframe, `create_frame`, and the freeze of a commit (14.17). A commit lock serializes commits and `create_frame` (the writers of the manifest); since 0.2.2 a commit writes its segments without the write mutex, so inserts go on meanwhile. A folder is written by one process at a time, through the writer file lock (decision 122). Reads (`row`, `search`, ...) take neither and run in parallel with each other and with a writer. Lock order is: commit lock, then write mutex, then the committed state, then the frame list, then a dataframe lock, then (v2) the mapped writer mutex of the dataframe, then the word store lock. The epochs of a store are taken after the word store (14.7), and never together with a dataframe lock. The segment file pool lock (7) is a leaf: it may be taken under the locks above, but no lock is taken while it is held, and it is never taken while a segment file or block cache lock is held.
@@ -176,7 +180,7 @@ The viewer needs: word/phrase search, equality filters, a time range, sorting an
 
 ### 6.7 Hydrating rows
 - A row iterator yields typed values (`OwnedValue`). A `write_string(cell, &mut BytesMut)` helper decodes a string directly into a caller buffer. Decoding walks the symbol stream: ordinals are resolved through the heap, characters become `char`s, inline runs are copied (base64 runs are re-encoded).
-- The store read lock is taken once per row. An optional `json` feature (using `serde`) converts rows to JSON for the server.
+- The store read lock is taken once per row *(up to 0.2.2; since 0.4.0 reading a row takes no lock, 16.9)*. An optional `json` feature (using `serde`) converts rows to JSON for the server.
 
 ## 7. Persistence and Folders
 A store is a **folder** covering one day or other time period. All its dataframes share one heap and dictionary for maximum compaction. An **archive** root directory holds numbered generation folders (`0000/`, `0001/`, ...); only the newest accepts writes.
@@ -193,10 +197,11 @@ A store is a **folder** covering one day or other time period. All its dataframe
 - **Append-only files, manifest as commit point.** `commit()` writes, in order: the new words as blocks appended to `heap.bin` (each block `[u32 compressed length][u32 raw length][u32 word count][u64 xxh3 checksum][zstd bytes]`, after the 8-byte magic `LSQHEAP1`), then one new segment file per dataframe with buffered rows, then atomically replaces the manifest (write `manifest.tmp`, sync, rename) with the new committed lengths. Every file is synced before the manifest is replaced. On a writable open, anything past the committed `heap.bin` length, segment files the manifest does not list, and `manifest.tmp` are removed. Sealed segments never change. **Rows are only durable after a commit**; rows buffered in memory when the process ends are lost, so callers commit regularly (`commit_if_full`). Automatic commits by byte count (`auto_commit_bytes`) are not implemented. *(v2, section 14: in `Mapped` mode the pending rows live in memory-mapped files, survive a process crash and are visible to readers; `commit_if_due` commits by rows, bytes or age.)*
 - **Integrity:** every block has an xxh3-64 checksum, verified when read; a mismatch is `Corrupt`. A reader rejects a manifest with a newer format version (`UnsupportedVersion`).
 - **Reuse within a period:** a folder is reopened for appending during its period, so restarts keep sharing one heap and dictionary (Q80). On rotation the caller seals the folder (writes `words.idx` and the final indexes, drops the dictionary) and starts the next one. If the dictionary fills first (`DictionaryFull`), the caller also starts the next folder.
-- **Access:** a writable open takes an exclusive advisory lock on the folder's `lock` file (`fs4`), so only one process writes. **Readers take no lock** (`Store::open_read_only`): committed segments are immutable, `heap.bin` is only ever appended to and read up to the committed length, and the manifest is replaced atomically, so a reader sees a consistent snapshot of the last commit even while a writer is running (this deviates from Q71, which would have blocked the web server's reads while the daily folder is being written). A reader sees new data by reopening. Read-only opens read lazily: only the manifest, `heap.bin` and each segment's footer index are read at open.
-- **Open segment files are bounded** (decision 100): every `Store` has one pool of open segment files, 64 by default (`Store::max_open_segments`, `set_max_open_segments`, `open_segment_files`). A segment reader keeps its path and the file's identity (length; device and inode on Unix) instead of an open file. A block read takes the reader's handle from the pool (or opens the file again and adds it, closing the least recently used one), releases the pool lock, and only then locks the file to read. The pool lock is a leaf lock: no other lock is taken while it is held, and it is never taken while a file or cache lock is held. A handle evicted during a read is closed when that read ends. A reopened file that is gone fails with the open error (`Error::Io`, not found); one whose identity changed fails with `Error::Io` as well. Dropping a reader (or the store) closes its file. Decoded-block caches are per reader and unaffected.
+- **Access:** a writable open takes an exclusive advisory lock on the folder's `lock` file (`fs4`; since 0.4.0 on one byte of it on Unix, as SQLite locks a database: 16.3), so only one process writes. **Readers take no lock** (`Store::open_read_only`): committed segments are immutable, `heap.bin` is only ever appended to and read up to the committed length, and the manifest is replaced atomically, so a reader sees a consistent snapshot of the last commit even while a writer is running (this deviates from Q71, which would have blocked the web server's reads while the daily folder is being written). A reader sees new data by reopening. Read-only opens read lazily: only the manifest, `heap.bin` and each segment's footer index are read at open.
+- **Open segment files are bounded** (decision 100): every `Store` has one pool of open segment files, 64 by default (`Store::max_open_segments`, `set_max_open_segments`, `open_segment_files`). A segment reader keeps its path and the file's identity (length; device and inode on Unix) instead of an open file. A block read takes the reader's handle from the pool (or opens the file again and adds it, closing the least recently used one), releases the pool lock, and only then locks the file to read. The pool lock is a leaf lock: no other lock is taken while it is held, and it is never taken while a file or cache lock is held. A handle evicted during a read is closed when that read ends. A reopened file that is gone fails with the open error (`Error::Io`, not found); one whose identity changed fails with `Error::Io` as well. Dropping a reader (or the store) closes its file. Decoded-block caches are per reader and unaffected. *Since 0.4.0 neither the pool nor a file nor a cache has a lock (16.7): the limit, the identity check and the errors are the same.*
+- **Through a file system (0.4.0):** the manifest, `heap.bin`, the segments and the writing of index files go through the store's `FileSystem` or `AsyncFileSystem` (16.4); the `lock` file and everything memory-mapped (pending files, uncompressed index files, `words.idx`) are opened with `std` on the same paths.
 - **Rows are immutable**: no updates or deletes.
-- **Creating a store:** `Store::create(path, options)`, `Store::open(path, options)` (writable), `Store::open_read_only(path, options)`, with a `StoreOptions` struct (tokenizer thresholds, dictionary limit, zstd level, segment rows, block rows, row-heap and heap block sizes, dedup cap). `Store::create_frame(name, schema)` adds a dataframe (identified by its unique name, Q68), `commit()`, `commit_if_full()`, and `seal()` (commit and close for writing). A sealed store opens read-only only. An in-memory store is just a `DataFrame` over a `WordStore`.
+- **Creating a store:** `Store::create(path, options)`, `Store::open(path, options)` (writable), `Store::open_read_only(path, options)`, with a `StoreOptions` struct (tokenizer thresholds, dictionary limit, zstd level, segment rows, block rows, row-heap and heap block sizes, dedup cap). `Store::create_frame(name, schema)` adds a dataframe (identified by its unique name, Q68), `commit()`, `commit_if_full()`, and `seal()` (commit and close for writing). A sealed store opens read-only only. An in-memory store is just a `DataFrame` over a `Words` (`WordStore` up to 0.2.2).
 
 ## 8. Decisions Log
 | # | Question | Decision |
@@ -223,11 +228,11 @@ A store is a **folder** covering one day or other time period. All its dataframe
 | 20 | Header `length`? | Total header size in bytes; shared via `Arc` in memory, written once per file/segment. |
 | 21 | Inverted index? | Per dataframe, built incrementally on insert. |
 | 22 | Persistence? | Superseded by Q78: a store is a folder (a generation) with a manifest, heap, dictionary and segment files. |
-| 23 | Locking? | One `RwLock` around heap + dictionary together. |
+| 23 | Locking? | Superseded by 149 (0.4.0): the words are read without a lock. Was: one `RwLock` around heap + dictionary together. |
 | 24 | Heap full / dictionary type? | `HeapFull` error; `HashMap<u64, Token>`. |
 | 25 | Hydration API? | Row iterator of typed values plus a `write_string` helper decoding into `BytesMut`. |
 | 26 | Insert API? | Slice of dynamic values, encoded through a reused scratch `BytesMut`. |
-| 27 | Store handle? | `Arc<Store>` holding `RwLock<{heap, dictionary}>`. |
+| 27 | Store handle? | Superseded by 145 and 149 (0.4.0): `Arc<Store>` still, holding snapshot cells and an `Arc<Words>`. Was: `Arc<Store>` holding `RwLock<{heap, dictionary}>`. |
 | 28 | Crate layout? | Library crate: `sbox`, `heap`, `dictionary`, `tokenizer`, `dataframe`, `datetime`. |
 | 29 | `Value` enum? | Exact variant per fixed type, plus `Str(&str)`, `Blob(&[u8])`, `Null`; borrowed on insert, owned on read. |
 | 30 | Error type? | One hand-written `Error` enum implementing `std::error::Error`. |
@@ -249,7 +254,7 @@ A store is a **folder** covering one day or other time period. All its dataframe
 | 46 | Integrity? | Checksum (xxh3-64) per block, verified on load. |
 | 47 | Newer file version? | Reject. |
 | 48 | Dictionary on disk? | Superseded by Q80/Q84: the dictionary persists across sessions but is rebuilt from the heap, not stored as pairs. |
-| 49 | Writers? | One writer per folder: a single store-wide mutex serializes `push_row`, `create_frame` and `commit` (supersedes the earlier per-dataframe locking). |
+| 49 | Writers? | Amended by 126 (0.2.2) and superseded by 145 (0.4.0): one writer per folder still; the writer token serializes only what changes the pending rows, and a gate serializes commits. Was: one writer per folder: a single store-wide mutex serializes `push_row`, `create_frame` and `commit` (supersedes the earlier per-dataframe locking). |
 | 50 | Store write-lock contention? | Accepted for v1; no per-row batching; measure. |
 | 51 | Header format names? | Prefix scheme: `builtin:<name>` and `strftime:<pattern>`. |
 | 52 | Text output precision? | Follows the column unit (0/3/6/9 digits). |
@@ -264,7 +269,7 @@ A store is a **folder** covering one day or other time period. All its dataframe
 | 61 | Edition / MSRV? | Keep edition 2024; `rust-version = "1.85"`. |
 | 62 | Memory bounds? | Dictionary limited to 64 MB, shared across the files of a store folder; when full, a new folder is started for the next set of dataframes. `DictionaryFull` is atomic. (Replaces the earlier 3 GB heap / 1M entry idea.) Whole-string map capped at 1M entries. |
 | 63 | Case-insensitive search? | Per-column schema flag; full Unicode case folding via the `caseless` crate. |
-| 64 | Throughput vs write lock? | Simple single-`RwLock`; insert throughput is not a goal. |
+| 64 | Throughput vs write lock? | Superseded by 149 (0.4.0). Was: simple single-`RwLock`; insert throughput is not a goal. |
 | 65 | HeapChunk size? | Variable: one chunk per commit with all new words. |
 | 66 | Commits? | Explicit `commit()` plus optional automatic commit after N new bytes (default off). |
 | 67 | Splitter in the file? | Yes: splitter id and parameters in the file header; mismatch is an error. |
@@ -303,7 +308,7 @@ A store is a **folder** covering one day or other time period. All its dataframe
 | 100 | Open segment files? | At most 64 per store by default, least recently used closed first and reopened on demand (0.1.2). Set with `Store::set_max_open_segments` rather than a `StoreOptions` field, because adding a field to a struct with only public fields breaks struct literals that list every field (not allowed in a 0.1.x patch). |
 | 101 | v2 durability? | Pending rows survive a process crash only: no `msync`/`fsync` on the pending buffer (page cache outlives the process). Power loss can drop pending rows; commits stay fully synced. |
 | 102 | v2 log format? | No separate write-ahead log: the pending buffer itself lives in memory-mapped, append-only files (cells row-major, row heap, words mirror), so recovery is mapping the files, not replaying a log. |
-| 103 | v2 commit triggers? | Rows (`segment_rows`), pending bytes and age of the oldest pending row, checked by the caller with `Store::commit_if_due` (no background thread). |
+| 103 | v2 commit triggers? | Rows (`segment_rows`), pending bytes and age of the oldest pending row, checked by the caller with `Store::commit_if_due` (no background thread). Amended by 151 (0.4.0): still no thread that commits; the library starts threads only where the caller asks for them. |
 | 104 | v2 live readers? | Yes: read-only stores search pending rows; they refresh automatically at the start of every query (atomic loads; manifest re-read only on an epoch change). |
 | 105 | v2 platforms? | Linux, macOS and Windows: chunk files are never resized; old epoch files are deleted lazily when a reader still maps them. |
 | 106 | v2 mode? | `PendingMode::Mapped` by default; `Memory` (v1) as opt-out and without the `mmap` feature. |
@@ -322,16 +327,16 @@ A store is a **folder** covering one day or other time period. All its dataframe
 | 119 | v2 old epoch files? | Deleted after each commit and at each writable open, by store id; files that cannot be deleted (Windows, a reader still maps them) are retried at the next commit or open. A header of an older epoch gets `superseded_by` first, so its readers move on. |
 | 120 | v2 store id? | 128 bits from xxh3 of the path, time, process and thread ids; it only has to keep stores apart in a shared `pending_dir`. |
 | 121 | v2 version? | 0.2.0, dated 2026-11-27 in the changelog; not published from here. |
-| 122 | Writer lock? | Since 0.2.2, POSIX record locks on Unix (`fcntl(F_SETLK)` on the whole `lock` file, through `rustix`) and `LockFileEx`/`UnlockFile` elsewhere (`fs4`), in `src/lock.rs`. A `flock` lock (0.1 to 0.2.1) is shared with every child process forked while it is held, until the child executes: a store dropped and reopened while another thread spawned a child failed with `Error::Locked` (781 of 1,000 reopens in the regression test), and a long-lived child forked without exec kept the lock after its parent crashed. 0.2.1 unlocked explicitly on drop; POSIX locks belong to the process, so a child never holds one, and they go when the process ends. Their two traps are handled by a process-wide table keyed by device and inode: a second lock of the same file in the process is refused with `Locked` before any handle is opened (POSIX locks of one process never conflict), and the table keeps the only handle the crate opens on a locked file (closing any handle releases every lock of the process on the file); the content of a lock file is read and written through that handle. No retry on `Locked`: it would only delay a real second writer. `flock` and POSIX locks do not see each other on Linux, so a 0.2.0/0.2.1 writer and a 0.2.2 writer can both open a folder: stop older writers before upgrading (CHANGELOG). Readers take no lock. |
+| 122 | Writer lock? | Since 0.2.2, POSIX record locks on Unix (`fcntl(F_SETLK)` on the whole `lock` file, through `rustix`) and `LockFileEx`/`UnlockFile` elsewhere (`fs4`), in `src/lock.rs`. A `flock` lock (0.1 to 0.2.1) is shared with every child process forked while it is held, until the child executes: a store dropped and reopened while another thread spawned a child failed with `Error::Locked` (781 of 1,000 reopens in the regression test), and a long-lived child forked without exec kept the lock after its parent crashed. 0.2.1 unlocked explicitly on drop; POSIX locks belong to the process, so a child never holds one, and they go when the process ends. Their two traps are handled by a process-wide table keyed by device and inode: a second lock of the same file in the process is refused with `Locked` before any handle is opened (POSIX locks of one process never conflict), and the table keeps the only handle the crate opens on a locked file (closing any handle releases every lock of the process on the file); the content of a lock file is read and written through that handle. No retry on `Locked`: it would only delay a real second writer. `flock` and POSIX locks do not see each other on Linux, so a 0.2.0/0.2.1 writer and a 0.2.2 writer can both open a folder: stop older writers before upgrading (CHANGELOG). Readers take no lock. Amended by 141 and 142 (0.4.0): one byte of the file is locked, not the whole file, through `nix`; three faults of this implementation are fixed there. |
 | 123 | CI? | None: the project is built and tested locally only (AGENTS.md). Windows behaviour is covered by tests run there by hand. |
 | 124 | A `Frame` that outlives its `Store`? | Frames hold only a weak reference to the store, so dropping the store released the writer lock while the frame could still push into the mapped files: a second writer then wrote the same files (a row was overwritten in the probe). Since 0.2.2 dropping the store clears the writable flag under the write mutex before the lock is released, and `push_row` checks it again under the mutex: such a frame gets `Error::ReadOnly`. |
 | 125 | A copy of a store in a shared `pending_dir`? | The store id is in the manifest, so a copy (`cp -r`, a restored backup) has the same id and the same pending file names: it took the original's pending rows as its own, and both wrote the same files (and the copy's cleanup deleted the original's). Since 0.2.2 a writer holds `p-<store id>.lock` in a shared `pending_dir` (14.18). It is a copy if another process holds that lock, or if the lock file names another folder that still holds a store with that id; a copy gets no pending rows (`pending_files_missing`) and a new id at once (a switch commit). A store moved to another path takes its pending files over. The in-folder default needs no such lock: a copy has its own files. |
-| 126 | Commit and inserts? | Since 0.2.2 a commit has two steps (14.17). The freeze, under the write mutex, takes the pending buffers over and starts the next epoch; then the words, the segments and the manifest are written without it, so `push_row` and reads go on. 0.2.1 held the write mutex for the whole commit: a push waited 4.9 s behind a 100,000-row commit; now 1.8 million rows are pushed during one, and the slowest push (40 to 80 ms) is no slower than without a commit (chunk growth and page faults). Everything that can fail comes before the manifest rename (the new segments are opened, the seal's `words.idx` is written and opened), so the switch-over after it cannot fail; a failed second step leaves the frozen rows readable and the next commit (or `create_frame`, or a writable open) finishes it first. A seal and a commit that changes the pending mode, directory or store id run whole under the write mutex and are undone if they fail. |
+| 126 | Commit and inserts? | Since 0.2.2 a commit has two steps (14.17). The freeze, under the write mutex, takes the pending buffers over and starts the next epoch; then the words, the segments and the manifest are written without it, so `push_row` and reads go on. 0.2.1 held the write mutex for the whole commit: a push waited 4.9 s behind a 100,000-row commit; now 1.8 million rows are pushed during one, and the slowest push (40 to 80 ms) is no slower than without a commit (chunk growth and page faults). Everything that can fail comes before the manifest rename (the new segments are opened, the seal's `words.idx` is written and opened), so the switch-over after it cannot fail; a failed second step leaves the frozen rows readable and the next commit (or `create_frame`, or a writable open) finishes it first. A seal and a commit that changes the pending mode, directory or store id run whole under the write mutex and are undone if they fail. Amended by 145 and 147 (0.4.0): the write mutex is the writer token, the commit lock a gate; no commit holds the token while it writes, and a seal refuses pushes instead of making them wait. |
 | 127 | Two `Store::create` on one folder? | The check for an existing manifest is repeated after the writer lock is taken: a create that finished between the first check and the lock would otherwise have its `heap.bin` truncated. |
 | 128 | A reader and an outdated manifest? | A reader that read a manifest just before a commit can find its pending files deleted. 0.2.1 then followed nothing until reopened. Since 0.2.2 `open_read_only` and a reload read the manifest again and start over while it names another epoch (up to 64 times), and a reader without pending files also checks the manifest at each query. A reload does everything that can fail before it changes anything. |
 | 129 | Writer lock after a seal? | Released by the seal, not at the drop: a sealed store takes no more writes, and `Store::build_indexes` (documented to run on a sealed store) failed with `Locked` while the sealing store was alive. |
-| 130 | Word store during the second commit step? | Pushes take the word store for writing. The new words are copied out under a read lock and compressed without it; the index build takes the read lock for one row-heap entry at a time (`WordSource`); the words it needs are older than the frozen rows and never change. Holding it for the whole build stalled pushes for 3 s. The library starts no thread: run `commit_if_due` on a thread of its own to keep inserts going during a commit (AGENTS.md); `commit_if_due` returns `None` while a commit runs on another thread. |
-| 131 | Poisoned locks? | A panic while a lock is held (a bug, running out of memory) can leave the state behind it half-changed. Calls that return a `Result` fail with `Error::Corrupt("a call panicked while it held a lock of this store; open the store again")` instead of panicking in turn (`src/sync.rs`). Calls without a `Result` (counters such as `len`), caches, and switch-overs made of whole assignments take the guard anyway. |
+| 130 | Word store during the second commit step? | Pushes take the word store for writing. The new words are copied out under a read lock and compressed without it; the index build takes the read lock for one row-heap entry at a time (`WordSource`); the words it needs are older than the frozen rows and never change. Holding it for the whole build stalled pushes for 3 s. The library starts no thread: run `commit_if_due` on a thread of its own to keep inserts going during a commit (AGENTS.md); `commit_if_due` returns `None` while a commit runs on another thread. Amended by 149 and 151 (0.4.0): reading words takes no lock, so there is nothing to hold or to release during the build; "starts no thread" now has the two exceptions of 151. |
+| 131 | Poisoned locks? | A panic while a lock is held (a bug, running out of memory) can leave the state behind it half-changed. Calls that return a `Result` fail with `Error::Corrupt("a call panicked while it held a lock of this store; open the store again")` instead of panicking in turn (`src/sync.rs`). Calls without a `Result` (counters such as `len`), caches, and switch-overs made of whole assignments take the guard anyway. Amended by 148 (0.4.0): kept for the locks that remain, and extended to the gates, which remember a panic and an abandoned commit. |
 | 132 | Network file systems? | Not supported: a store and its `pending_dir` must be on a local file system (or tmpfs). Locks may not reach other hosts, and mapped files are not coherent between hosts. |
 | 133 | 0.2.2? | A patch release dated 2026-11-27 with decisions 122 and 124 to 132. Formats unchanged: the epoch header uses a slot that was zero before (`NEXT`, 14.17). |
 | 134 | v3 (planned): what does `working_memory` bound? | The memory a store keeps to read committed data again faster: decoded segment blocks, row-heap blocks, word heap blocks, index pages, the writer's hot word cache, readers' pending indexes. One budget per open store, default 16 MiB, configurable; a budget larger than the data evicts nothing. Not counted: memory-mapped files (the OS page cache reclaims them), pending data and its write-side structures (bounded by the commit policy), small fixed directories, and what running calls hold (15.3). |
@@ -339,8 +344,26 @@ A store is a **folder** covering one day or other time period. All its dataframe
 | 136 | v3 (planned): word to ordinal without a dictionary in RAM? | `words.hix`: immutable sorted runs of `(xxh3-128 key, ordinal)` with a Bloom filter, one run per commit, merged in tiers, listed in the manifest and memory-mapped. Keys are compared without reading the word text (collision probability about 2^-65 at 2^32 words); a text check would load a heap block per lookup on the push path (15.6). For review. |
 | 137 | v3 (planned): the writer's dictionary? | Paged too: pending words in RAM, then a hot word cache in the budget, then `words.hix`. `dictionary_bytes` and `Error::DictionaryFull` go; a folder holds up to 2^32 words (15.7). |
 | 138 | v3 (planned): index files? | A paged index format: directory and posting lists in independently compressed pages of about 64 KiB with a small page table read at open, loaded through the cache. Older compressed index files are read whole as one cache entry (15.9). |
-| 139 | v3 (planned): release? | 0.3.0, breaking: `StoreOptions::working_memory` added; `cache_bytes`, `dictionary_bytes`, `Error::DictionaryFull` and `Store::words()` removed; `heap_block_bytes` defaults to 64 KiB. Format 3 (the manifest lists the `words.hix` runs); format 1 and 2 folders are read and upgraded at the first writable open (15.10, 15.11). Planned only: awaiting review before any code. |
-| 140 | Repository set-up for agents (2026-11-30)? | 51 skill pages from the gatotkaca skills academy in `skills/` (`skills/SELECTION.md`): no async or macro pages, since there is no async code and only one small macro; security pages because folders read from disk may be corrupt; characterization tests ahead of version 3. Contributor rules are in `CLAUDE.md`, so that the published `AGENTS.md` stays the guide for users of the crate. A `just verify` gate (clippy with `-D warnings`, both feature sets), a format-on-edit hook, `.editorconfig` and a pinned toolchain (1.100.0). No `docs/QA.md`: this table stays the one decision log. |
+| 139 | v3 (planned): release? | 0.3.0, breaking: `StoreOptions::working_memory` added; `cache_bytes`, `dictionary_bytes`, `Error::DictionaryFull` and `Store::words()` removed; `heap_block_bytes` defaults to 64 KiB. Format 3 (the manifest lists the `words.hix` runs); format 1 and 2 folders are read and upgraded at the first writable open (15.10, 15.11). Planned only: awaiting review before any code. Amended by 157 (2026-11-30): not 0.3.0, which is skipped; paged words take a later version whose number is not decided. `Store::words()` changed already in 0.4.0 (it returns `&Arc<Words>`); the removal planned here is of that. |
+| 140 | Repository set-up for agents (2026-11-30)? | 51 skill pages from the gatotkaca skills academy in `skills/` (`skills/SELECTION.md`): no async or macro pages, since there is no async code and only one small macro (true when written; 0.4.0 added both, and the selection was not revisited); security pages because folders read from disk may be corrupt; characterization tests ahead of version 3. Contributor rules are in `CLAUDE.md`, so that the published `AGENTS.md` stays the guide for users of the crate. A `just verify` gate (clippy with `-D warnings`, both feature sets), a format-on-edit hook, `.editorconfig` and a pinned toolchain (1.100.0). No `docs/QA.md`: this table stays the one decision log. |
+| 141 | Writer lock, 0.4.0? | User: "the necessary file locking is implemented as per sqlite specification", "Writer only, SQLite VFS mechanics". On Unix the writer locks one byte of the `lock` file, SQLite's `RESERVED_BYTE` (`0x4000_0001`), with `fcntl(F_SETLK)`, retried on `EINTR`; a process-wide table keyed by device and inode, under one mutex, holds the handle of every locked file and every other handle opened on it, and closes them only with the lock (SQLite's `unixInodeInfo` and its unused descriptors). Readers still take no lock: `PENDING_BYTE` and the `SHARED` range are reserved for a reader protocol and not locked, because a lock nobody else takes excludes nobody. A 0.2.2 writer locks the whole file, which covers the byte, so old and new writers exclude each other. Three faults of the 0.2.2 lock are fixed by this (16.3): a lock lost when a drop raced a new lock of the same file in one process; a lock returned on a file that had been deleted; a leaked descriptor. Amends 122. |
+| 142 | Lock dependencies? | User: "Add `nix`" for byte-range locks on Unix; Windows keeps the whole-file `LockFileEx` through `fs4`. `rustix` is removed (agent): its only use was the lock, and its `fcntl_lock` always locks the whole file. Windows is type-checked only on the development machine (decision 123). |
+| 143 | Pluggable file I/O? | User: "have both async file and non async file paths using traits ... the non async uses std file underneath, and async implementation uses a simple std lib based blocking thread pool. user can swap these implementation"; "traits abstraction is zero cost ... avoid dyn". `FsBase` names the type of an open file; `FileSystem` (blocking, default `StdFs`) and `AsyncFileSystem` (futures, default `PoolFs`) build on it, and `Store<F>` and `AsyncStore<F>` are generic over them: static dispatch, no `dyn`, no boxed future. Agent: buffers go in and come back owned (a pool or a completion-based interface cannot borrow from the caller's stack, and one call shape serves both traits); the futures are not required to be `Send` (those of `PoolFs` are; a thread-per-core implementation may return others); an implementation does I/O on local paths and is not a virtual file system: the writer lock and the memory-mapped files stay on `std`, because locks and maps are properties of the local operating system and abstracting them would need `dyn` or a second set of associated types for no present user (16.4). |
+| 144 | How the write side does I/O? | Agent: encode in memory, then write. Segment, index, heap, word-table and manifest bytes are produced by pure functions; only short driver functions touch the file system, and only those exist in a blocking and an async version. Cost, accepted: a segment and its index are held whole in memory before the write, where 0.2.2 streamed them to the file. How much the peak memory of a commit rises is not yet measured (16.13). |
+| 145 | Store state without locks? | User: "reduce locks as much as possible", "eliminate potential deadlock condition"; "Add `arc-swap`". Everything a store changes after it is opened is a snapshot cell (an `Arc` replaced whole, read without a lock) or belongs to the writer token. One named exclusion stores to each cell, so no compare-and-swap loop is needed (rule S1, 16.2). Commits and the reloads of a read-only store are serialized by gates (an atomic flag and a list of waiters), which hold no lock and can be held across file I/O and across an `.await`. The segment block cache and the pool of open segment files are lock-free too. A reader of a writable store takes no lock at all (in memory mode: the buffer's own). Supersedes 49 and the lock order of 5.4; amends 126. |
+| 146 | Which locks stay? | Agent: five, each a leaf or single-purpose, because a safe replacement would need `unsafe` outside the three permitted modules: the table of the writer lock (as SQLite guards its inode table), the writer token (several threads pushing on their own threads need mutual exclusion by definition), the writer of the words (taken under the token, never by a reader), the waiter list of a gate (touched only when the gate is busy), and the lock of the public in-memory `DataFrame`. Order: commit gate, writer token, `DataFrame::inner`, `Words::writer`; no guard lives across file I/O through the file system or across an `.await`. `just locks` fails the gate if a `Mutex<`, `RwLock<` or `Condvar` appears anywhere else in `src/` (16.1). |
+| 147 | Pushes during a seal? | Agent: they fail with `Error::ReadOnly` at once. The freeze of a seal clears the writable flag under the token; if the seal fails, the frozen buffers take rows again and the flag is set again. Before, pushes waited behind the seal's file I/O under the write mutex, which cannot be done across an `.await`. Amends 126. |
+| 148 | A panic or an abandoned call inside a gate? | Agent: a gate remembers it. A commit and a reload switch several cells, so a panic between two of them leaves memory inconsistent although every cell is whole; later `commit`, `seal`, `create_frame` and reloads return `Error::Corrupt` with the message of a poisoned lock, and the store is opened again. The future of an async commit or seal that is dropped while it writes poisons the commit gate the same way: rows stay readable, pushes go on (not after a seal), and the next writable open finishes the commit as after a crash. Recovering in place would be possible and was not built. Amends 131. |
+| 149 | The word store? | User goal: fewer locks. `Words` replaces `Arc<RwLock<WordStore>>`: per-word slots in buckets that never move, a chain table replaced whole when it grows, two chain links per slot so that a rebuild does not disturb readers of the table before, and a single writer that stages the new words of a row and publishes them only when the row is stored (nothing is rolled back). `get` is wait-free, `lookup` lock-free. Breaking: `WordStore`, `SharedWords`, `Checkpoint`, `Dictionary`, `Heap`, `MemHeap` are removed and `Store::words()` returns `&Arc<Words>`. One link per slot, as first designed, was wrong (a rebuild rewrites links that readers of the old table still walk). Measured (16.9): 50.0 bytes per word against 65.0 at 1,000,000 words, 58.4 against 51.7 just after a bucket doubling at 1,500,000; interning a new word about twice as slow. Supersedes 23, 27, 64; amends 130. |
+| 150 | The async default and `unsafe`? | User: "Allow a third unsafe module"; "mpsc channels and other necessary channels implemented using adaptif-gatotkaca-utils crate". `src/pool.rs` holds a blocking pool over `GkTreiberMpmc` (jobs are an enum run by `match`, no boxed closure) and a one-shot completion. `PoolFs::default()` uses one pool for the process: 2 threads, started by the first file call, never stopped. User, during the work: the number of threads that can hand jobs to a pool is configurable (`PoolOptions { threads, producers }`, default 32 producers, up to 4,096), because a thread that finds no lane free runs its file calls itself. The module's soundness rules are at its top; `just miri` (8 seeds) and `just loom` (9 models) check them and are run when the file changes, not in `verify` (slow). |
+| 151 | Does the library start threads? | Only where the caller asks: none for a blocking `Store`; the pool of a `PoolFs` at its first file call; one thread per `IngestWriter`. No thread commits: `commit_if_due` stays the caller's, so the ingest thread never stalls in a commit and needs no second thread. Amends 103 and 130. |
+| 152 | One code base for blocking and async? | User: "I/O-bearing calls get async twins generated from one body by an internal macro, `push_row` stays sync"; "use inline macro if not possible, avoid dyn". `io_impl!` (`maybe.rs`, a `macro_rules!`) emits each function that does file I/O twice from one body: an inherent method for `F: FileSystem` and a method of a private trait for `F: AsyncFileSystem`. Agent: `AsyncStore` and `AsyncFrame` are distinct public types that delegate to those traits, so a type may implement both file system traits; `clippy::await_holding_lock` is denied crate-wide so that no guard crosses an `.await` (16.6). |
+| 153 | Async reads? | Agent: the row, value and query code stays one synchronous implementation over `RowSource`; an async read runs it over blocks that are already in memory, loads what it missed and runs it again. Making `RowSource` async would need boxed futures or a second query engine. As first specified (stop at every missing block) a cold scan was 2.2 to 37 times slower than the blocking store, so in a query a missing row-heap block is skipped and noted, all noted blocks are loaded together, and a scan takes three rounds; measured afterwards at 0.96 to 1.13 times the blocking store (16.7). Accepted: an async query holds every block it reads of one segment while it evaluates that segment, so `cache_bytes` does not bound an async scan. |
+| 154 | A writer thread or the caller's thread? | User: "Both, selectable". `Frame::push_row` on the caller's thread stays the default; `Frame::ingest` starts an `IngestWriter`, one thread fed through a `GkTreiberChannel` that calls the same `push_row`, so the two paths cannot store different things. Agent: flush waits per sender (one counter for all senders was wrong: rows of another sender could stand in for rows still in the channel); rows in the channel are not crash-safe; a bounded writer holds a sender at 4,096 rows on the way (16.10). |
+| 155 | `dyn` in the crate? | User: "avoid dyn". `&dyn RowSource` parameters and the `&mut dyn FnMut` of `RowSource::with_entry` became generics. `&'static dyn Splitter` in `query::splitter_for` stays (agent): it selects between two zero-sized splitters once per query and is part of the public `Splitter` surface. No new `dyn` was introduced. |
+| 156 | Faults found on the way (0.4.0)? | Fixed (user goal: "correctness and bug fixes"): `Store::create` did not sync `heap.bin` before the manifest that names its 8 bytes; a `heap.bin` shorter than the manifest says was zero-extended and appended to, and is now `Error::Corrupt`. A `heap.bin` that holds a word twice now fails to open with `Error::Corrupt` (the crate never wrote one). Known and accepted: on a store already sealed, two simultaneous `commit_if_due` calls can give one `Ok(None)` instead of `ReadOnly`; `Words::writer` is not re-entrant (a thread that holds it and encodes on the same words waits for itself; the old `RwLock` did the same). |
+| 157 | Release of this work? | User: "fold into the planned, and we do 0.4.0 now." It is 0.4.0, dated 2026-11-30; there is no 0.3.0. The on-disk formats are unchanged (manifest format 2, `heap.bin`, segments, indexes, `words.idx`, epoch files): folders of 0.2.x open as they are. The working-memory budget and paged words of section 15 stay planned and are not built; they take a later version, whose number is not decided. Section 15 and decision 139 are edited only where this work changed what they build on. Amends 139. |
+| 158 | Gates that stay? | `just check` (and so `just verify`) runs `just locks` (146) and `just unsafe-modules` (exactly `mapped.rs`, `filebytes.rs` and `pool.rs` carry `allow(unsafe_code)`), and clippy with `await_holding_lock` denied. `just miri` and `just loom` are separate recipes for `pool.rs`; each deletes its target directory when it ends. Still no CI (decision 123). |
 | (note) | Folder = period | A folder covers a day or other period and is shared by all its dataframes; on rotation the dictionary is dropped, the heap and indexes stay. |
 
 ## 9. Open Questions
@@ -350,25 +373,28 @@ A store is a **folder** covering one day or other time period. All its dataframe
 - MSRV: `caseless` does not declare a minimum Rust version; `rust-version = "1.85"` is not yet verified against it.
 
 ## 10. Crate Layout and Dependencies
-Library crate (`lib.rs`) with modules: `splitter`, `tokenizer`, `heap`, `dictionary`, `dataframe`, `segment`, `datetime`, `store`. The server and web app are separate projects (Q85). The stub `main.rs` is not part of the library.
+Library crate (`lib.rs`) with modules: `splitter`, `tokenizer`, `words`, `dictionary`, `dataframe`, `segment`, `index`, `query`, `datetime`, `store`, the pending buffer (`mapped`, `pending`), and since 0.4.0 `lock`, `fs`, `pool`, `snapshot`, `gate`, `maybe` and `ingest` (16.14). The server and web app are separate projects (Q85). The stub `main.rs` is not part of the library.
 
 | Crate | Use |
 |-------|-----|
 | `xxhash-rust` (feature `xxh3`) | xxh3-64 hashing and checksums |
 | `chrono` | date/time parsing and formatting (6.2.2) |
 | `bytes` (`BytesMut`) | scratch and in-memory buffers |
-| `memmap2` (feature `mmap`, on by default) | memory-mapped reads of the index files and `words.idx` (Windows, Linux, macOS); compressed blocks use plain file reads (Q93). v2 adds the shared, writable maps of the pending buffer (14.3). All `unsafe` is confined to the `filebytes` and `mapped` modules; the rest of the crate has `#![deny(unsafe_code)]` |
+| `memmap2` (feature `mmap`, on by default) | memory-mapped reads of the index files and `words.idx` (Windows, Linux, macOS); compressed blocks use plain file reads (Q93). v2 adds the shared, writable maps of the pending buffer (14.3). All `unsafe` is confined to the `filebytes` and `mapped` modules, and since 0.4.0 `pool` (decision 150); the rest of the crate has `#![deny(unsafe_code)]`, and `just unsafe-modules` checks that only those three allow it |
 | `fs4` | file locks on Windows (`LockFileEx`, decision 122) and the space of mapped chunk files (`allocate`) |
-| `rustix` (Unix) | POSIX record locks (`fcntl(F_SETLK)`) for the writer lock, without `unsafe` (decision 122) |
+| `nix` (Unix, feature `fs`) | POSIX record locks on a byte range (`fcntl(F_SETLK)`) for the writer lock, without `unsafe` (decisions 141 and 142). It replaced `rustix` in 0.4.0, whose `fcntl_lock` can only lock a whole file |
+| `arc-swap` | the atomically replaceable `Arc` behind `Snapshot` and `SnapshotOption` (`snapshot.rs`, the only module that names it; decision 145) |
+| `adaptif-gatotkaca-utils` (0.17) | `GkTreiberMpmc`, the queue of the blocking pool (`pool.rs`), and `GkTreiberChannel`, the channel of the ingest writer (`ingest.rs`); decisions 150 and 154 |
 | `caseless` | full Unicode case folding |
 | `zstd` | block compression |
 | `base64` | exact base64 detection and round-trip (4.2) |
 | `serde` / `serde_json` (optional `json` feature) | JSON output for the separate server project |
 | dev: `serde_json`, `proptest`, `criterion`, `tempfile` | tests, the corpus harness in `examples/`, benchmarks (Q92) |
+| `loom` (only under `--cfg gk_loom`) | the models of the blocking pool, `tests/loom_pool.rs` (`just loom`); never part of an ordinary build |
 
 `adaptif-gatotkaca-eventfd` is an eventfd crate, not a memory-mapping crate, so it is not used.
 
-**MSRV.** The highest minimum Rust version among the original dependencies is 1.82 (the Windows crates pulled in by `chrono`); the project uses edition 2024, which requires 1.85, so `rust-version = "1.85"` is pinned. Re-check when dependencies change.
+**MSRV.** The highest minimum Rust version among the original dependencies is 1.82 (the Windows crates pulled in by `chrono`); the project uses edition 2024, which requires 1.85, so `rust-version = "1.85"` is pinned. Re-check when dependencies change. Re-checked for 0.4.0 with its new dependencies: `cargo +1.85 check --all-targets` passes with and without the default features (16.12).
 
 **Code style.** Lines are at most 140 characters (`max_width = 140` in `rustfmt.toml`, plus `use_small_heuristics = "Max"` so short expressions stay on one line). Lint and formatting preferences live in the code itself: crate-level attributes at the top of `lib.rs` (for example `#![allow(clippy::too_many_arguments)]`) and `#[rustfmt::skip]` where a table reads better unformatted, so formatting and clippy warnings do not need to be chased by hand.
 
@@ -497,10 +523,13 @@ The 1 MiB default makes the whole corpus 25.5% of raw with every index (segments
 Things the benchmarks make visible: a phrase made of very common words (or single characters) falls back to verifying many rows and takes tens of milliseconds, and a single-character word always scans.
 - **Version 2 done (0.2.0, section 14):** `mapped` (counter files, chunked regions), `pending` (epochs, words mirror, mapped writer, recovery, mapped source), `RowEncoder`, `SegmentInput`, views and live readers in `store`, `CommitPolicy` and `commit_if_due`. 124 tests pass with the default features (5 runs in a row) and 102 without `mmap`; clippy is clean both ways. The push benchmark is in 14.16.
 - **0.2.2 (locking, decisions 122 and 124 to 133):** POSIX writer locks with a process-wide table (`lock`), lock poisoning as errors (`sync`), frames that outlive their store, copies in a shared `pending_dir` (14.18), the two-step commit (14.17), readers that read an outdated manifest, `create` checked under the lock, and the seal releasing the lock. 137 tests pass with the default features (5 runs in a row after the last change) and 111 without `mmap`; clippy is clean both ways. The push cost is unchanged (4.1 µs mapped, 3.2 µs memory, 14.16).
-- **Version 3 planned (section 15):** a working-memory budget per store and paged words. Written for review; no code yet.
+- **0.4.0 (section 16, decisions 141 to 158):** the writer lock as SQLite's Unix VFS takes it (`lock`), file I/O through `FileSystem` and `AsyncFileSystem` (`fs`), the blocking pool (`pool`), store state in snapshots behind gates (`snapshot`, `gate`), lock-free words (`words`), `AsyncStore` from the same bodies as `Store` (`maybe`), and the ingest writer (`ingest`). 242 tests pass with the default features and 209 without `mmap`, plus 4 doctests; clippy is clean both ways (`just verify`, 2026-11-30, macOS). The measurements are in 16.13.
+- **Version 3 planned (section 15):** a working-memory budget per store and paged words. Written for review; no code yet. It was not part of 0.4.0 and takes a later version (decision 157).
 
 ## 14. Version 2: Mapped Pending Buffer and Live Readers
 Status: **implemented in 0.2.0** (breaking, see 14.12). Decisions 101-109 were taken before the implementation, 110-123 during it; where the text below differs from the first plan, it describes what was built.
+
+**Reading this section after 0.4.0.** The files, the counters, the publish protocol, the epochs, recovery and the commit steps are unchanged. The locks are not (section 16): where the text says *write mutex* read *writer token* (16.2), where it says *commit lock* read *commit gate*, and where it says `WordStore`, `MemHeap` or *the word store lock* read `Words`, which has no reader lock (16.9). The places where the behaviour itself changed are marked.
 
 ### 14.1 Goals and non-goals
 - **Pending rows survive a process crash** (panic, `kill -9`, OOM kill) without committing early. Commits then stay at the size that compresses best (6.3, 13), while rows in between are still safe.
@@ -563,7 +592,7 @@ Each store is a release store. A reader loads the cells `len` first (acquire), t
 
 **Atomic `push_row`:** a failed row publishes nothing.
 - The writer moves its cursors back to the published lengths and deletes any chunk it created for that row. Those chunks were never counted, so no reader has mapped them.
-- The words are rolled back with the existing `WordStore` checkpoint (5.2).
+- The words are rolled back with the existing `WordStore` checkpoint (5.2). *(Since 0.4.0 there is nothing to roll back: the new words of a row are staged and become visible only when the row is stored, 16.9.)*
 
 Counters are native-endian (the files are local to one machine); the byte-order mark rejects files from a host with the other byte order.
 
@@ -573,7 +602,7 @@ Counters are native-endian (the files are local to one machine); the byte-order 
 - `Mapped`: `pending::MappedFrame`.
 
 The validation and tokenizing of a row is the crate-internal `RowEncoder`, shared by `DataFrame` and `MappedFrame`. Each buffer stores the prepared cells itself, with the same whole-string dedup and row-heap block rules (decision 112), so a commit writes the same segment from either. The public in-memory `DataFrame` keeps its API.
-- **Lock order of a push:** write mutex, frame lock (read), the `MappedFrame` writer mutex, then the word store (write), held until the row is published so that a rollback of new words cannot race with a query that just resolved them.
+- **Lock order of a push** (since 0.4.0, 16.1): the writer token, then in memory mode the lock of the memory buffer (`DataFrame::inner`), then the writer of the words (`Words::writer`), held until the row's words are published. There is no frame lock and no `MappedFrame` writer mutex any more: the frame's state is a snapshot, and the writers of the mapped regions (`FrameWriter`, `EpochWriter`) are owned by the token. *(Up to 0.2.2: write mutex, frame lock (read), the `MappedFrame` writer mutex, then the word store (write), held until the row is published so that a rollback of new words could not race with a query that just resolved them.)*
 - **Words:** the writer keeps its `WordStore` in RAM exactly as in v1. The words region is a **mirror** for readers and for recovery: after a row is stored, the words with an ordinal at or above the mirrored count are appended to it. The RAM cost is the pending words only, which is small.
 - **RAM state of the writer:** the dictionary, the whole-string dedup map, the row-heap `block_starts`, and the chunk tables. The rows themselves are in the page cache, not on the heap.
 - **Pending size:** `Frame::pending_bytes()` is the published cells length plus the row-heap length (a memory buffer: rows × columns × 8 plus its row heap). `Store::pending_bytes()` adds the bytes of the words added to the word store since the last commit.
@@ -718,7 +747,7 @@ A commit has two steps (decision 126).
 3. Write the manifest (`epoch = E+1`): the commit point.
 4. Switch over (nothing fails here): add the segments, drop the committing buffers, store `superseded_by` in the header of `E`, delete its files.
 
-A failure before step 3 deletes the new segment files and keeps the frozen rows readable; the next commit, `create_frame` or writable open finishes the commit first. A seal, and a commit that changes the pending mode, directory or store id (where readers could not follow through `next`), run both steps under the write mutex and are undone if they fail. `commit_if_due` returns `None` while another thread commits. In memory mode the same two steps run without epochs.
+A failure before step 3 deletes the new segment files and keeps the frozen rows readable; the next commit, `create_frame` or writable open finishes the commit first. A seal, and a commit that changes the pending mode, directory or store id (where readers could not follow through `next`), run both steps under the write mutex and are undone if they fail *(up to 0.2.2. Since 0.4.0 no commit holds the token while it writes: a seal clears the writable flag in its freeze, so pushes get `Error::ReadOnly` at once instead of waiting, and a seal that fails gives the frozen buffers back and sets the flag again; a commit that changes the mode, directory or id happens only inside a writable open, before the store is shared; 16.2)*. `commit_if_due` returns `None` while another thread commits. In memory mode the same two steps run without epochs.
 
 ### 14.18 A shared pending directory (0.2.2)
 With a `pending_dir` outside the folder, the pending files of many stores share a directory, told apart by the store id. A writer holds the lock file `p-<store id>.lock` there (a POSIX lock, decision 122), which holds the canonical path of its folder, written through the lock's handle. At a writable open:
@@ -729,7 +758,7 @@ With a `pending_dir` outside the folder, the pending files of many stores share 
 A copy reports `pending_files_missing`, gets no pending rows and a new store id at once. A commit that moves to another directory or id takes the new lock first and releases (and deletes) the old one after; the seal deletes it.
 
 ## 15. Version 3: Working-Memory Budget and Paged Words (planned)
-Status: design for review; nothing is implemented. Decisions 134 to 139.
+Status: design for review; nothing is implemented. Decisions 134 to 139. **Not part of 0.4.0** (decision 157): it takes a later version, whose number is not decided; where this section said 0.3.0 it now says so. 0.4.0 changed three things this design builds on, and the text below is corrected for them: the word store in memory is `Words` (16.9), `Store::words()` returns `&Arc<Words>`, and the block cache of a segment is an array of lock-free slots (16.7).
 
 ### 15.1 Goals and non-goals
 Goals:
@@ -744,12 +773,13 @@ Non-goals:
 - Bounding the OS page cache of memory-mapped files.
 - Changing the segment file format or the row-heap layout.
 
-### 15.2 Where memory goes today (0.2)
+### 15.2 Where memory goes today (0.2; 0.4.0 where noted)
 | Item | Held | Size | Loaded |
 |---|---|---|---|
 | Word heap (`MemHeap`) | per store | the word bytes, a length prefix and a 4-byte offset per word | at open, all of it |
 | Dictionary | per store | 32 bytes per word, plus an 8-byte key | rebuilt at open by hashing every word |
-| Segment block cache | per segment | up to `cache_bytes` (32 MiB) each, cleared when full | on use |
+| 0.4.0: `Words` (in place of the two rows above) | per store | a 32-byte slot, the text's own allocation and 5 to 11 bytes of table per word: 50 to 58 bytes per word measured (16.9) | at open, all of it |
+| Segment block cache | per segment | up to `cache_bytes` (32 MiB) each, cleared when full (0.4.0: one slot per block, no lock; the same limit and policy) | on use |
 | Index file | per segment | the whole file, decompressed (the default `compress_indexes`) | at open |
 | Segment footer index | per segment | about 40 bytes per column block | at open |
 | Pending index | per frame | an index of the pending rows | at a query |
@@ -774,6 +804,7 @@ Two million words cost about 100 MB in every store that opens the folder, and a 
 - One cache per store, shared by its segments, its word heap and its indexes. Keys are `(kind, owner, number)`: a column block `(segment, block, column)`, a row-heap block `(segment, block)`, a word block `(heap block)`, an index page `(segment, page)`, and hot words.
 - Eviction uses CLOCK (second chance), an approximation of LRU, over shards selected by key hash (16 shards, each with a sixteenth of the budget), so parallel readers rarely meet on one lock. Hot words are counted per entry.
 - `SegmentReader` loses its own cache and its `cache_limit` and uses the store cache instead; `cache_bytes` goes.
+- Since 0.4.0 a read takes no lock. A store cache with locked shards would bring one back onto the read path: either it is built without (as the per-segment slots are), or its lock is added to the table of 16.1 as a leaf, with the reason (`just locks` refuses it otherwise). An async read pins its blocks outside the cache (16.7), so the budget has to count or bound those too.
 
 ### 15.5 Ordinal to word: the paged heap
 - **At open:** read the record headers of `heap.bin` (20 bytes each, up to the committed length) into a block directory `(first ordinal, file offset, compressed length, raw length, word count)`. Nothing is decompressed; a block's checksum is checked when the block is loaded, and by `verify`.
@@ -787,7 +818,7 @@ Two million words cost about 100 MB in every store that opens the folder, and a 
 - **Who needs it:** the writer, for every pushed word (is it known, and what is its ordinal?), and readers, for `word` and `phrase` queries, which map the query words to ordinals because the word index is keyed by ordinal. Case-insensitive and equality queries use hashes and need no ordinal.
 - **Files:** immutable sorted runs `words-<nnnnnn>.hix`, listed in the manifest. Like segments, they are written before the manifest that lists them and deleted once a manifest no longer lists them.
 - **Format:** a header, a blocked Bloom filter (10 bits per word, about 1% false positives), the entries sorted by key (`u128` xxh3-128 of the word bytes, then `u32` ordinal: 20 bytes per word), and a checksum. Runs are memory-mapped: a lookup touches one cache line of the Bloom filter and the pages of one binary search.
-- **No text check** (decision 136, for review): two words are taken as equal when their 128-bit keys are equal. At 2^32 words the probability of any collision is about 2^-65 (birthday bound n² / 2^129). Checking the text would load a heap block for each lookup on the push path. The 0.2 dictionary (64-bit keys, a text check, salt probing) is kept only for the pending words.
+- **No text check** (decision 136, for review): two words are taken as equal when their 128-bit keys are equal. At 2^32 words the probability of any collision is about 2^-65 (birthday bound n² / 2^129). Checking the text would load a heap block for each lookup on the push path. For the pending words the in-memory map with a text check is kept (0.2: 64-bit keys and salt probing; since 0.4.0 the chains of `Words`, 16.9).
 - **Runs and merging:** each commit writes one run of its new words. When more than 4 runs have similar sizes (within a factor of 4), that commit merges them into one (a k-way merge of mapped files). A folder then has O(log n) runs: at most about 12, usually 2 to 5. A lookup checks the newest run first: its Bloom filter, then a binary search.
 - `words.idx` (sorted by bytes, written at the seal) stays, for prefix suggestions.
 
@@ -796,7 +827,7 @@ Two million words cost about 100 MB in every store that opens the folder, and a 
 - **Memory:** the pending words and their map are bounded by the commit policy (they count in `pending_bytes`); everything else is in the budget.
 - **Limits:** `dictionary_bytes` and `Error::DictionaryFull` go. `HeapFull` remains only at 2^32 - 1 words (block offsets are `u64`).
 - **Open:** a writable open no longer rebuilds a dictionary; `words.hix` replaces it. A format 2 folder gets its runs at its first writable open (one streaming pass over `heap.bin`, sorted in bounded chunks and merged), as part of the upgrade commit.
-- **Recovery:** pending words are loaded from the epoch's words region as today (14.8). Rolling back a failed row truncates the pending words as today; only pending words can be new.
+- **Recovery:** pending words are loaded from the epoch's words region as today (14.8). A failed row leaves no word, as today (since 0.4.0 its new words are staged and never published, 16.9); only pending words can be new.
 - **Commit:** the frozen pending words go to `heap.bin` (64 KiB blocks) and to a new run, both before the manifest (14.17), and the words that became committed enter the hot word cache.
 - **Dedup map:** the whole-string dedup map is pending-side memory and stays as it is: its cap is deterministic, which keeps segments byte-identical. Its 4,000,000-entry default (about 160 MB at worst) is an open point (15.15).
 
@@ -811,11 +842,11 @@ Two million words cost about 100 MB in every store that opens the folder, and a 
 - **Older index files:** a compressed file is read whole as one evictable cache entry. Rewriting them in the paged format through `Store::build_indexes` is an open point.
 - Readers' **pending indexes** become cache entries, keyed by frame and row count.
 
-### 15.10 API changes (0.3.0, breaking)
+### 15.10 API changes (a later version, breaking)
 - Added: `StoreOptions::working_memory: usize` (default `16 << 20`) and `Store::memory_in_use()`.
-- Removed: `StoreOptions::cache_bytes` (replaced by the budget), `StoreOptions::dictionary_bytes`, `Error::DictionaryFull`, and `Store::words()`, which handed out the in-RAM word store.
+- Removed: `StoreOptions::cache_bytes` (replaced by the budget), `StoreOptions::dictionary_bytes`, `Error::DictionaryFull`, and `Store::words()`, which hands out the in-RAM word store (`&Arc<Words>` since 0.4.0).
 - Changed: the default `heap_block_bytes` becomes 64 KiB.
-- Unchanged: `Store::lookup_word` and `words_with_prefix`. The standalone in-memory types (`DataFrame`, `WordStore`, `MemHeap`, `Dictionary`, `Tokenizer`) stay for in-memory use and the tools; the store uses its own paged word store internally.
+- Unchanged: `Store::lookup_word` and `words_with_prefix`. The standalone in-memory types (`DataFrame`, `Words`, `Tokenizer`; 0.4.0 removed `WordStore`, `MemHeap` and `Dictionary`) stay for in-memory use and the tools; the store uses its own paged word store internally.
 
 ### 15.11 Formats and compatibility
 - **Format 3:** the manifest lists the `words.hix` runs. `heap.bin` and the segment format do not change (the block size is already recorded per block). Index files gain the paged variant, and the old ones stay readable.
@@ -823,11 +854,11 @@ Two million words cost about 100 MB in every store that opens the folder, and a 
   - A writable open upgrades them: it builds the runs and commits.
   - A sealed folder has `words.idx`, so a reader maps query words through it: a binary search over ordinals sorted by bytes, each probe through the paged heap.
   - A reader of an unsealed format 2 folder has no word map on disk and loads the words as 0.2 did, without the budget, until a writer upgrades the folder; `Store::build_indexes` can also build the runs.
-- 0.2 cannot read format 3 folders.
+- 0.2 and 0.4 cannot read format 3 folders.
 
 ### 15.12 What to measure, before and after
 - Open time and memory of large-vocabulary folders (synthetic, 2 million and 20 million words).
-- `push_row`: 4.1 µs per row today. Target: within twice that with a warm hot cache; also the worst case, where every word is new.
+- `push_row`: 4.1 µs per row in 0.2.2 (not re-measured for 0.4.0 beyond a quick run, 16.13). Target: within twice that with a warm hot cache; also the worst case, where every word is new.
 - A random `row` read, cold and warm, with a 16 MiB budget and with an unlimited one.
 - The query benchmarks (13) with 16 MiB and with an unlimited budget.
 - A reader with a 16 MiB budget scanning the whole corpus: its cache stays under the budget, and its RSS under the budget plus the fixed parts.
@@ -847,7 +878,7 @@ Two million words cost about 100 MB in every store that opens the folder, and a 
 4. The writer: interning through the pending words, the hot cache and the runs; the in-RAM dictionary and `DictionaryFull` removed; the upgrade of format 2 folders at a writable open.
 5. Paged index files.
 6. Readers following a writer, recovery, and the two-step commit with paged words.
-7. Measurements (15.12), docs, 0.3.0.
+7. Measurements (15.12), docs, the release.
 
 ### 15.15 Risks and open points for review
 - 128-bit key equality without a text check (decision 136).
@@ -857,3 +888,268 @@ Two million words cost about 100 MB in every store that opens the folder, and a 
 - The dedup map default (4,000,000 entries, about 160 MB at worst on a writer): lower it, or derive it from the budget? Either changes the bytes of new segments, never correctness.
 - CLOCK against exact LRU, and the number of shards.
 - Rewriting old compressed index files in the paged format (15.9).
+
+## 16. Version 4 (0.4.0): Locks, File Systems, Async
+Status: **implemented in 0.4.0** (breaking, see 16.11). Decisions 141 to 158. The on-disk formats are those of 0.2 (16.12). This section describes what is built; the record of how it was agreed and of what each step changed is `.claude/plans/lock-free-io-0.4.0.md`.
+
+What the version is for, in the user's words: "reduce locks as much as possible, and use minimum number of threads and resources"; "eliminate potential deadlock condition"; "correctness and bug fixes for the locking"; file I/O behind traits, blocking and async, that the user can swap, with static dispatch.
+
+### 16.1 The locks that remain
+Five, in the whole crate. `just locks` (part of `just check`) fails if a `Mutex<`, `RwLock<` or `Condvar` appears in `src/` anywhere else, test modules aside.
+
+| Lock | Kind | Held for | Taken under | Takes | Why it is still a lock |
+|---|---|---|---|---|---|
+| `lock::TABLE` | `Mutex` | the open, lock, unlock and close of one lock file | anything | nothing | open, lock, unlock and close of a locked file must be atomic against each other in one process (16.3); SQLite guards its inode table the same way |
+| `Shared::writer`, the **writer token** | `Mutex<WriterState>` | one `push_row`; the freeze of a commit; adding the buffer of a new dataframe | the commit gate, or nothing | `DataFrame::inner`, `Words::writer` | several threads may push on their own threads: that needs mutual exclusion by definition |
+| `DataFrame::inner` | `RwLock` | one push; one read or encode of a memory buffer | the token (a push), or nothing (the public in-memory `DataFrame`, a read in `PendingMode::Memory`) | `Words::writer` (a push) | the public in-memory type, and the buffer of `PendingMode::Memory` |
+| `Words::writer` | `Mutex` | the staging and publishing of one row's words; a read-only store loading the words its writer published | the token, `DataFrame::inner`, or the reload gate | nothing | one writer adds words; no reader ever takes it (16.9) |
+| `Gate::waiters` | `Mutex<Vec<Waiter>>` | one push to, or one drain of, the list of those waiting for a gate | a gate user | nothing | touched only when the gate is busy; no waiter is woken under it |
+
+**Order** (the whole graph, no cycle): commit gate, then writer token, then `DataFrame::inner`, then `Words::writer`. `lock::TABLE` and `Gate::waiters` are leaves. The reload gate is used only by read-only stores, which use neither the commit gate nor the token.
+
+**Rules that keep it so.**
+- No guard of a lock lives across file I/O through the store's file system, or across an `.await` (`clippy::await_holding_lock` is denied in `lib.rs`). The gates are what is held there, and they are not locks (16.2).
+- A read on a writable store takes no lock (in `PendingMode::Memory`, the read lock of the buffer for the rows still in memory). A read never waits for a push, a commit or a seal.
+- A push waits for other pushes, and for the freeze of a commit (milliseconds, no file I/O through the file system). It never waits for a commit's writing.
+
+What went: the write mutex across a seal's file I/O, the commit lock, the reload lock, the lock of the committed state, the lock of the frame list, the per-frame `RwLock<FrameState>`, the `MappedFrame` writer mutex, the mutexes of a mapped region (chunk list, cursor), the epoch's progress mutex, the mutex of each segment file, of each segment cache and of the file pool, the pending-index mutex, and the `RwLock` around the word store, which every row read took.
+
+### 16.2 Store state: snapshots, gates and the writer token
+**Snapshots** (`snapshot.rs`, over `arc-swap`, the only module that names it). `Snapshot<T>` and `SnapshotOption<T>` hold an `Arc<T>` that readers load without a lock and that is replaced whole; a value is never changed in place, so what a reader loaded stays consistent however long it keeps it.
+
+**Rule S1.** Every store to one cell is made by the holder of one named exclusion, so a holder can load, compute and store without losing another's store, and no compare-and-swap loop is needed. The exceptions say so at the field: cells that any thread may replace use `rcu` (the reader list of the file pool, the lane list of an ingest writer) or accept that the last store wins (a cached block, a pending index built twice).
+
+| Cell | Stored by, in a writable store | Stored by, in a read-only store |
+|---|---|---|
+| `Frame::state` (segments, pending and committing buffers, row counts) | the commit gate holder; the freeze also holds the token | the reload gate holder |
+| `Shared::frames`, `committed`, `epochs`, `backlog`, `lock`, `pending_locks` | the commit gate holder | the reload gate holder |
+| `Shared::word_table` | set once, by the seal | set once, by the reload that finds the store sealed |
+| `WriterState` | the token holder | not used |
+| the chain table of `Words` | the holder of `Words::writer` | the same (loading the writer's words) |
+| the chunk list of a mapped region | its unique `RegionWriter`; a reader maps missing chunks and stores with `rcu` | `rcu` |
+
+**Gates** (`gate.rs`). A gate lets one thread or task in at a time: an atomic flag, a list of waiters (threads to unpark, wakers to wake) and nothing else. There are two, `commit` (commits, seals, `create_frame`: the writers of the manifest) and `reload` (a read-only store picking up a commit).
+- Entering is one compare-and-swap. A loser locks the waiter list, tries again, and only then adds itself and parks (a thread) or returns `Pending` (a task); the one who leaves stores the flag, takes the whole list under its lock and wakes everyone outside it. A waiter that failed its second try is in the list before the leaver can take it, and a leaver that stored first lets that try succeed: no wake-up is lost (`gate::tests`: 8 threads, 100,000 entries, never two inside).
+- The guard holds no `MutexGuard`: it is `Send`, and it is held across file I/O and across `.await`. `commit_if_due` uses `try_enter` and returns `None` when the gate is busy.
+- **A gate remembers a panic.** A commit switches several cells; a panic between two of them leaves each cell whole and memory inconsistent. The guard notices that it is dropped while unwinding and sets a flag that is never cleared; `commit`, `seal`, `create_frame`, and the reloads of a read-only store then return `Error::Corrupt("a call panicked while it held a lock of this store; open the store again")`, as a poisoned lock did (decision 131). The token and `Words::writer` are ordinary mutexes and poison in the ordinary way, with the same error.
+
+**The writer token** is `Mutex<WriterState>`: besides excluding, it owns what only the writer may touch.
+```rust
+struct WriterState {
+    frames: Vec<Option<FrameWriter>>, // by frame id: the writer of the frame's mapped pending buffer
+    epoch: Option<EpochWriter>,       // the writer of the words region of the live epoch
+}
+```
+A mapped region is split into the shared `Region`, which readers use, and one `RegionWriter` (not `Clone`, made by `Region::open`), which carries the cursor and the region's id and checks in every method that it was given its own region. `append` takes `&mut RegionWriter`: that the writer is unique is what the `SAFETY` argument of `mapped.rs` rests on, where a cursor mutex stood before. A `FrameWriter` has two of them (cells, row heap); the words region's writer is per epoch.
+
+**`push_row`** (synchronous on both stores): check the writable flag; lock the token; check the flag again (a seal and the drop of the store clear it under the token); load the frame's state; push through the frame's `FrameWriter`. A `finish` may replace the state meanwhile: it moves the committing rows into a segment, so both states give the same row number and the same pending buffer.
+
+**A commit** (`commit`, `commit_if_due`, `commit_if_full`, `seal`; the steps and the commit point are those of 14.6 and 14.17):
+1. Enter the commit gate. Refuse if it remembers a panic, or if the store is not writable.
+2. Finish the backlog: a commit that froze its rows and then failed to write them.
+3. Claim where the next epoch goes (in a shared `pending_dir` this takes a lock file and may read another store's manifest, so it comes before the token).
+4. **Freeze**, under the token: the pending buffers become the committing ones, new buffers take the next rows. No file I/O through the file system (the epoch files are mapped files). The token is released.
+5. **Finish**, with only the gate: encode and append the new words, encode and write each segment and its index (16.8), open them, a seal also writes `words.idx`; write the manifest (the commit point); switch the cells over (nothing fails here).
+6. If the finish failed: the frozen rows stay readable and go to the backlog; the next commit, `create_frame` or writable open finishes them first.
+
+**A seal** clears the writable flag in its freeze, so from then on `push_row` fails with `Error::ReadOnly` at once; it does not wait. If the seal's finish fails, the token is taken again, the frozen buffers are handed back to take rows (their block starts are kept replaceable for this), and the flag is set: the store is writable again and no row is lost. A caller that pushes while it seals has to expect `ReadOnly` for rows that would have waited in 0.2.2.
+
+**A commit that changes the pending mode, directory or store id** runs only inside a writable open, before the store is shared, through the same steps with the seal's way back. On an open store the options cannot differ from the manifest; `commit` checks and would return `Error::Corrupt("the pending settings changed after open")`.
+
+**`create_frame`**: gate, backlog, then under the token the name check, the new pending buffer and its `FrameWriter`; token released; manifest written; frame list stored. Nobody has the frame before the manifest is written, and a failed write takes the `FrameWriter` out again.
+
+**Drop of a store**: locks the token and clears the writable flag (decision 124, unchanged); frames that outlive it get `ReadOnly`.
+
+**Read-only stores** keep the logic of 14.7. The reload gate replaces the reload lock; loading the words a writer published takes `Words::writer`. `Shared::read_only` says that a store was opened read-only: since a seal clears the writable flag of a writer, "not writable" no longer means "follows a writer".
+
+Known edge, accepted: on a store already sealed, two simultaneous `commit_if_due` calls can give one of them `Ok(None)` (the gate is busy) instead of `ReadOnly`.
+
+### 16.3 The writer lock
+`lock.rs`, built as SQLite's Unix VFS (`os_unix.c`) builds its locks; only the writer's part of SQLite's protocol is used.
+
+**What is locked.** On Unix, one byte of the folder's `lock` file: SQLite's `RESERVED_BYTE`, offset `0x4000_0001`, with `fcntl(F_SETLK)` (`F_WRLCK`, `SEEK_SET`, length 1), through `nix`, retried while the call returns `EINTR`; `EAGAIN` and `EACCES` mean another process holds it. The byte lies beyond the end of the file, which POSIX allows. `PENDING_BYTE` (`0x4000_0000`) and the 510 bytes from `SHARED_FIRST` (`0x4000_0002`) are named and not locked: readers take no lock (7), so nobody would be excluded. A later reader protocol would use them.
+
+**The table.** POSIX locks belong to the process. Two consequences, both handled as SQLite handles them, by a process-wide table keyed by device and inode (`unixInodeInfo`) under one mutex, `TABLE`:
+- A second lock of the same file in the same process would succeed. The table answers `Error::Locked` instead.
+- Closing *any* descriptor of a file drops every lock the process has on it. So no handle of a locked file is closed while the lock is held: the table keeps the handle the lock was taken through, and a handle that was opened on a file that turned out to be locked is parked in the entry (`unused`, SQLite's unused descriptors) and closed with it.
+
+**Taking the lock**, all under `TABLE`:
+1. Identify the file the path names. In the table: `Locked`. Not found: go on.
+2. Open it (read and write, create, no truncate) and identify the handle.
+3. In the table now (the file was replaced by hand since step 1): park the handle in that entry, `Locked`.
+4. Lock the byte. Held elsewhere: close the handle (safe: this process holds no lock on that inode), `Locked`.
+5. **Check that the path still names this file.** If it names another file or none (the file was deleted or replaced between the open and the lock, as `FileLock::remove` does with the lock of the pending files in a shared `pending_dir`, 14.18), unlock, close and start again; after 3 rounds `Error::Io("the lock file keeps being replaced")`.
+6. Insert the entry and return.
+
+**Releasing it** (drop, or `remove`, which unlinks the path first), all under `TABLE`: take the entry out, unlock, close the parked handles and the lock's own handle, and only then release the mutex. After that no handle of the file is open in this process.
+
+**Invariants.** K1: a file in the table has exactly the table's handle and the parked ones open in this crate. K2: every close of a handle of a table file happens under `TABLE`, after its unlock. K3: a returned lock names the file its path named at step 5.
+
+**The three faults of 0.2.2 these fix.** (1) The lock's handle was closed after the mutex was released; a second lock of the same file by this process could be taken in between, and the late close then released it: two writers could follow (the regression test, 8 threads locking and dropping one path 2,000 times each and asking a child process whether it could take the lock, failed in 1 of 3 runs with the old close order, so it is a probabilistic guard). (2) A process that had opened the path before another one deleted the file locked the dead inode and believed it held the name. (3) A handle was leaked with `mem::forget` on the replaced-file path.
+
+**Compatibility.** A 0.2.2 writer locks the whole file, which covers the byte: 0.2.2 and 0.4.0 writers exclude each other (`lock::tests::a_lock_of_the_whole_file_excludes_the_byte_lock`). Writers of 0.2.1 and older use `flock` and are not excluded on Linux, as before (decision 122).
+
+**Windows** (and any system that is not Unix): `LockFileEx` on the whole file through `fs4`, unlocked before the handle is closed; the table is keyed by the canonical path. Type-checked only on the development machine.
+
+**Async code** calls `try_lock` inline: a handful of system calls that do not wait.
+
+Run on macOS only: that a byte lock beyond the end of the file is accepted. POSIX says the same for Linux; it was not run there. The `flock` structure is filled field by field without `unsafe`, which compiles on Linux, Android, Apple systems and the BSDs; a Unix with other fields fails to compile, loudly.
+
+### 16.4 File systems
+`fs.rs`. Everything a store keeps in its folder goes through a file system: the manifest, `heap.bin`, the segment files, the writing of index files, and the listing, renaming and removal of files.
+
+```rust
+pub trait FsBase: Clone + Send + Sync + 'static { type File: Send + Sync + 'static; }
+pub trait FileSystem: FsBase<File: FileHandle> { /* open, read, rename, remove_file, create_dir_all, read_dir, stat, sync_dir */ }
+pub trait FileHandle: Send + Sync + 'static { /* read_exact_at, write_all_at, stat, set_len, sync_all */ }
+pub trait AsyncFileSystem: FsBase<File: AsyncFileHandle> { /* the same methods, each returning a future */ }
+pub trait AsyncFileHandle: Send + Sync + 'static { /* the same methods, each returning a future */ }
+```
+- `FsBase` exists so that the structs (`Store<F>`, `Frame<F>`, the segment readers, the file pool, which stores `F::File`) are bounded by it alone, and the blocking and the async `impl` blocks by `FileSystem` and `AsyncFileSystem`. (A bound on an associated type of a supertrait is implied, stable since Rust 1.79.)
+- `Store<F: FileSystem = StdFs>` and `AsyncStore<F: AsyncFileSystem = PoolFs>`: static dispatch, no `dyn`. `Store::create_in`, `open_in`, `open_read_only_in` and `build_indexes_in` (and the same on `AsyncStore`) take the file system; the constructors without `_in` use the default.
+- **Contract:** a method may be called from any thread, and concurrently on one handle (the I/O is positional, there is no cursor); a handle closes its file when dropped; errors are `io::Error` and reach the caller as `Error::Io`; no method panics. Buffers are passed in and handed back owned, so an implementation can move them to another thread or to the kernel, and one call shape serves both traits.
+- **The futures need not be `Send`.** Those of `PoolFs` are, and so are the futures of `AsyncStore<PoolFs>` (`store::tests::async_futures_are_send`, a compile test). An implementation for a runtime that keeps a task on one thread may return futures that are not.
+- **An implementation does I/O on local paths; it is not a virtual file system.** The writer lock (16.3), the memory-mapped pending buffer (14), and the memory-mapped reads of uncompressed index files and `words.idx` open the same paths with `std`, whatever is plugged in. A test file system that counts calls shows that nothing else bypasses the trait (`store::tests::a_counting_file_system_sees_every_read_and_write`), and one that fails on demand that a write error at any step of a commit leaves the commit for the next one (`..::an_injected_write_error_leaves_the_commit_for_the_next_one`).
+- `StdFs`: `std::fs`; positional reads and writes through `FileExt` on Unix and a `seek_read`/`seek_write` loop on Windows; `sync_dir` opens the directory and syncs it on Unix and does nothing elsewhere. `StdFile` is a public newtype over `std::fs::File`.
+- `PoolFs`: each call runs the `StdFs` call on a blocking pool (16.5) and returns a future of its result (`fs::tests::pool_fs_matches_std_fs`: the same operations, the same bytes). A call starts when its future is first polled; dropping the future afterwards does not stop the call.
+- A type may implement both `FileSystem` and `AsyncFileSystem` (the two stores are distinct types and each uses one set); its own callers then have to name the trait in every call, because the method names are the same. The module documentation advises one set per type.
+
+Existence checks return I/O errors other than "not found" instead of treating them as "absent". `sync_dir` errors after the commit point stay ignored (the commit is made); `build_indexes` returns them.
+
+### 16.5 The blocking pool
+`pool.rs`, the third module with `unsafe` (decision 150); its soundness rules are at the top of the file. It is the default way to make `std::fs` calls awaitable without an async runtime.
+
+- **Jobs** are one enum (`FsJob`: one variant per `StdFs` and `StdFile` method, with its arguments and the completer of its result), run by `match`. There is no boxed closure. A job that panics is caught, and its worker lives on.
+- **Queue:** `GkTreiberMpmc` from `adaptif-gatotkaca-utils`. A job is a `Box`-allocated intrusive node pushed into the submitting thread's own **lane** with one compare-and-swap. A thread takes a lane at its first submit to a pool (a thread-local table, pool to lane) and keeps it until the thread ends.
+- **Producers.** A pool has lanes for `PoolOptions::producers` threads (default 32, 1 to 4,096; one cache line each, allocated with the pool). A thread that finds no lane free runs the job itself: correct, but it blocks an async thread on file I/O. Hence the option: set it to at least the number of threads of the async runtime. The same happens for every job if the operating system gives the pool no thread.
+- **Threads:** none until the first submit, which starts `PoolOptions::threads` workers (default 2, 1 to 64), named `logsquash-io-<n>`. `PoolFs::default()` uses one pool for the whole process, sized by `PoolFs::configure_default` if that is called before its first use, and never stopped. A pool of its own (`PoolFs::with_threads`, `with_options`) closes when its last handle is dropped: the workers run what is queued and exit; the drop does not join them (it may run on a worker).
+- **Park and wake** is the handshake the queue's documentation prescribes. A submitter pushes, runs `fence(SeqCst)`, then loads the sleepers word; a worker sets its bit in that word, runs `fence(SeqCst)`, then asks the queue whether it has work and parks only if it has none. Whichever fence is first, the other side's load sees the write: the submitter sees the bit or the worker sees the job. The sleepers are a bit mask (one bit per worker): a submitter clears the lowest set bit and unparks that worker, so two submitters wake two workers. A worker that shares the rest of its chain wakes another worker, and a worker about to park while a chain is shared parks with a timeout, so jobs behind a job that blocks are taken over.
+- **Completion:** one allocation shared by the job (`Completer`) and the future (`Completion`), with a state word that says who may touch the value cell and the waker cell (`EMPTY`, `WAITING`, `READY`, `TAKEN`, `ABANDONED`). It resolves to `Result<T, Abandoned>`: a job dropped without running (a pool closed with jobs queued) reports `Abandoned`, which `PoolFs` returns as `io::Error` "the I/O worker stopped".
+- **Checked by** the module's tests under Miri with 8 seeds (`just miri`) and by loom models of the completion (poll against complete against drop) and of the park and wake handshake (`just loom`, `tests/loom_pool.rs`, 9 models). Loom cannot see inside `GkTreiberMpmc`, which uses `std` atomics: the handshake is modelled with the real sleepers word and a stand-in queue, and two of three models are bounded to 3 preemptions. Five mutations made by hand were each caught. A watchdog test submits 10,000 jobs from 4 threads and requires them done within 30 s.
+
+Under `--cfg gk_loom` (the switch of `adaptif-gatotkaca-utils`) the completion and the sleepers word are built from loom's types, so a dependent that builds with that flag gets a `PoolFs` that only loom models can run.
+
+### 16.6 One body, two functions: `io_impl!`
+`maybe.rs`. Every function that does file I/O is written once and emitted twice by a `macro_rules!` macro: as a blocking method for `F: FileSystem` and as an `async` method for `F: AsyncFileSystem`. Inside a body, `aw!(call)` is `call` or `call.await`, and `enter!(gate)` is `gate.enter()` or `gate.enter_async().await`; everything else is the same text, type-checked twice.
+
+- The two versions have the same name, and a type may implement both traits, so they cannot both be inherent methods: the blocking one is inherent, the async one a method of a private trait per type (`StoreAsync`, `FrameAsync`, `SegmentReaderAsync`, ...). `AsyncStore` and `AsyncFrame` are thin public types whose methods call those traits; that is where the async documentation lives.
+- A forgotten `aw!` does not compile in the async version, a needless one does not compile in the blocking one. The one place the types do not tell is a result thrown away (`let _ = fs.remove_file(..)` would remove nothing in the async version); `clippy::let_underscore_future` refuses it.
+- Rules for a body: no closure contains an `aw!`; no lock guard lives across one; a path call names the type's parameter (`SegmentReader::<F>::open`, or `Self::`), because with the parameter left to inference the compiler picks the inherent function before it knows `F`.
+- `push_row` is not under the macro: it does no I/O through the file system, and is the same synchronous function on both stores.
+- An async call is CPU-bound between its awaits: compression, decompression and query evaluation run on the task that awaits, and only the file calls go to the file system.
+
+27 store scenarios run for both stores from one test body (driven by a small `block_on` in the tests; the crate has no runtime dependency); 36 store tests are blocking-only (second-process tests and tests that look at internals).
+
+### 16.7 Reads
+**Block cache.** A segment reader has one cell per column block and one per row-heap block (`SnapshotOption`), and a counter of the bytes stored. A read that finds a cell empty decodes the block and stores it; two threads may decode the same block, and both results are equal. When the counter would pass `cache_bytes`, every cell is emptied and the counter reset: the policy of 0.2, without its lock. `cache_bytes` is therefore a target, passed by at most a block per reading thread when threads insert and empty at the same moment.
+
+**File pool.** Each reader has a cell for its open file and a tick of its last use; the pool has a limit, a tick counter, a count of open files and the list of its readers (replaced with `rcu`, since a reader can be dropped on any thread). Opening a file when the pool is full empties the cell with the oldest tick. Two openers may each close a file: harmless. A read clones the `Arc` of the handle first, so a file closed by the pool closes when its reads end. Reads are positional (`read_exact_at`); there is no seek and no per-file mutex.
+
+**Blocking read:** read the block, check its checksum, decompress, store it in the cache.
+
+**Async read:** the row, value and query code is one synchronous implementation over `RowSource`, which is used through callbacks and iterators; making it async would need boxed futures or a second engine (decision 153). So an async read evaluates over blocks that are in memory, and loads what was missing:
+```text
+loop {
+    result = read(over the blocks this call has pinned, and the cache)   // no I/O; a missing block is noted
+    if nothing was noted { return result }
+    load what was noted (and what the kind of read brings with it), pin it, and go round again
+}
+```
+- A **pinned** block is held by the call itself. Pins are needed besides the cache, which may be emptied between a load and the next round.
+- What a load brings depends on the read (`Prefetch`): the read of a row loads the one block; a query that misses a column block loads every block of that column of the segment (a filter goes through its column); a read of everything (`rows`, an index build) loads the whole segment.
+- **Skip and note.** In a query a missing row-heap block does not end the round: its entry is skipped and the block noted, the round goes on and finds every row-heap block the query needs, and they are loaded together. A scan of a cold segment therefore takes **three rounds**: until it misses the cells of a filter column (at its first row), then over the cells to find which row-heap blocks it needs, then with everything. Ending the round at every missing row-heap block, as first built, evaluated the segment once per block.
+- Every load pins at least one block more, so the loop ends after at most one round more than the segment has blocks (`store::tests::a_miss_is_loaded_and_retried`). An error of the file system ends it, whatever its kind.
+- **`cache_bytes` does not bound an async scan:** a query holds every block it reads of one segment while it evaluates that segment.
+
+Measured (`examples/async_vs_sync.rs`: 200,000 rows in 4 segments, the files in the page cache, the median of 7 runs on a freshly opened store, `AsyncStore<PoolFs>` against `Store<StdFs>`; macOS on Apple silicon): with 1 MiB row-heap blocks an async query or row read takes 0.96 to 1.13 times the blocking one; with 64 KiB blocks, queries 1.04 to 1.13 times and a cold row 1.28 times (block loads are awaited one at a time). Before skip-and-note, cold scans took 2.2 to 37 times as long as blocking ones.
+
+### 16.8 Writing: encode, then write; an abandoned commit
+The write side produces bytes with pure functions (`encode_segment`, the index, the heap blocks, the word table, the manifest) and writes them in short driver functions, the only ones under `io_impl!`. One encoder serves both stores; a commit from a memory buffer and one from a mapped buffer still write the same bytes (14.14).
+
+Cost, accepted (decision 144): a segment and its index are whole in memory before they are written, where 0.2.2 streamed them. By how much the peak memory of a commit rises is not yet measured (16.13).
+
+Faults fixed here (decision 156): `Store::create` now syncs `heap.bin` before the manifest that names its 8 bytes; a `heap.bin` shorter than the manifest says is `Error::Corrupt("heap file is shorter than the manifest says")`, where it was extended with zeros and appended to.
+
+**A commit future that is dropped.** The future of an async `commit`, `commit_if_due`, `commit_if_full` or `seal` that is dropped while it writes (a timeout, a `select`) leaves files written in part and the freeze done. The commit gate is poisoned (16.2): the rows stay readable, `push_row` goes on (not after a seal), and every later commit, seal and `create_frame` fails with `Error::Corrupt` until the store is opened again. The next writable open finishes the commit as after a crash (14.8, step 5a), and with `PendingMode::Mapped` no row is lost. The futures of reads may be dropped at any time. Recovering in place is possible and not built.
+
+### 16.9 Words
+`words.rs`: `Words`, shared as `Arc<Words>` by the dataframes, tokenizers and readers of a store, and `WordsWriter`. On disk nothing changed: `heap.bin` holds the words in ordinal order, and the structure below is rebuilt from it at open (5.2).
+
+- **Slots.** Word `i` lives in a slot of a bucket; bucket `k` has `1024 << k` slots (23 buckets cover every `u32` ordinal) and is allocated by the writer when its first word is published. Buckets never move, so `get` returns a `&str` that lives as long as the store. A slot is 32 bytes: the text (set once, its own allocation) and two chain links.
+- **Table.** A power-of-two array of chain heads indexed by the low bits of `xxh3(word, 0)`; a chain runs from the newest word to the oldest through the slots' links, and a lookup compares texts along it. It starts at 1,024 heads and is replaced whole by one twice as large when the words pass 3/4 of its length.
+- **Two links per slot.** Table number `s` uses link `s & 1` of every slot. The writer builds table `s + 1` over the other link, so a reader still walking table `s` is not disturbed. Building `s + 2` overwrites the links of `s`; a reader of `s` that misses a word sees that the table was replaced and looks again in the current one. One link per slot is wrong: a rebuild rewrites links that readers of the old table are walking.
+- **Readers:** `get` is wait-free; `lookup` is lock-free, with a retry bounded by the number of table replacements. Neither takes a lock.
+- **The writer** (`Words::writer`, a mutex guard) is alone. `intern` **stages** a new word (a staged word has the ordinal it will get); `publish` makes the staged words visible, in ordinal order, after the row that uses them is stored; `discard`, or dropping the writer, forgets them. The shared structure is only ever added to: nothing is rolled back, and a reader never sees a word go away. Publication order per word: the text, the byte offset of its group, the link, the chain head (release); after the batch, the count (release). A reader that loads a head, a link or the count (acquire) sees everything before it.
+- **Limits**, the thresholds of 0.2: `Error::DictionaryFull` when the words, staged ones included, reach `dictionary_bytes / 32`; `Error::HeapFull` at `u32::MAX` words or 4 GiB of word bytes. `byte_len` counts the length prefixes (the manifest's word bytes depend on it); the cumulative bytes are kept once per 64 words.
+- A `heap.bin` that holds the same word twice fails to open with `Error::Corrupt`; the crate never wrote one.
+- `Words::writer` is not re-entrant: a thread that holds a `WordsWriter` and calls `Tokenizer::encode` or `DataFrame::push_row` on the same words waits for itself. Only reachable through the public `Words` API.
+
+Measured when the structure was built (macOS on Apple silicon, words of 4 to 12 characters, bytes counted at the allocator, 0.2.2 against 0.4.0; `examples/words_memory.rs` prints the same comparison from the resident set): 65.0 against 50.0 bytes per word at 1,000,000 words; 51.7 against 58.4 (+13%) at 1,500,000, just after a bucket doubling. Interning a new word takes about twice as long (49 ns against 100 to 140 ns: a chain walk compares texts, and each word is one allocation). Packing short words into shared blocks would lower both and is not built.
+
+### 16.10 The ingest writer
+`ingest.rs`. `Frame::push_row` runs on the caller's thread under the writer token, so producing threads wait for each other. `Frame::ingest(options)` (and `AsyncFrame::ingest`) starts an `IngestWriter`: one thread, named `logsquash-ingest`, that receives owned rows (`Vec<OwnedValue>`) through a `GkTreiberChannel` and calls the same `push_row`, so the two ways of writing cannot store different things. It is started only on request, and it never commits (decision 151): the caller keeps calling `commit_if_due`.
+
+- **Senders.** `IngestWriter::sender()` gives an `IngestSender` for one producing thread (`Send`, not `Sync`). `send` hands a row over with one compare-and-swap and returns before the row is stored. The channel is first in, first out per sender; rows of different senders interleave.
+- **Lanes.** Each sender has two counters: rows `sent` (added to by the sender before the row goes to the channel) and rows `done` (added to by the ingest thread, pushed or failed). Because a sender's rows arrive in order, `done >= n` says the first `n` rows of that sender are through.
+- **`flush`** notes `sent` of every lane and waits (yielding, then sleeping between looks; it holds nothing) until each `done` has reached it. It returns the rows pushed since the writer was made, or the first error since the last flush, once. One pair of counters for all senders is wrong: rows another sender sent later would be counted for rows still in the channel.
+- **Errors.** A row that cannot be stored (wrong column count or type, a full dictionary, a sealed store) is counted (`failed()`), dropped, and its error kept if it is the first since the last flush. A panic inside a push is caught and recorded as `Error::Corrupt`. If the thread is gone, `flush` returns `Error::Corrupt("the ingest thread stopped")` and does not wait for ever.
+- **`close`** (and drop) sets a flag, waits as a flush does, stops the thread with a message and joins it. A sender adds to `sent` and then reads the flag; the close stores the flag and then reads `sent` (both sequentially consistent): either the close waits for the row or the sender refuses it. No row is accepted and then dropped. `send` after a close, a seal or the drop of the store fails with `Error::ReadOnly`.
+- **Bounded mode** (`IngestOptions { bounded: true }`): a sender waits when it has 4,096 rows on the way (the channel's slab; not configurable). Unbounded, a sender never waits and rows on the way take memory.
+- **Not crash-safe until pushed:** a row in the channel is in the memory of the process. `flush` returns when the rows sent before it are in the pending buffer.
+- `flush` and `close` block the calling thread, also from async code; there is no async flush.
+- The module has no lock: counters, the channel, a snapshot cell for the first error, `thread::park`. The ingest thread takes what `push_row` takes, in its order.
+
+### 16.11 API changes (0.4.0, breaking)
+- **Added:** `AsyncStore`, `AsyncFrame`, `AsyncRowIds`, `AsyncFrameRows`; `FsBase`, `FileSystem`, `FileHandle`, `AsyncFileSystem`, `AsyncFileHandle`, `OpenMode`, `FileStat`, `StdFs`, `StdFile`, `PoolFs`, `PoolFile`, `PoolOptions`; `Store::create_in`, `open_in`, `open_read_only_in`, `build_indexes_in`; `Frame::ingest`, `IngestWriter`, `IngestSender`, `IngestOptions`; `Words`, `WordsWriter`; `xxh3` at the crate root.
+- **Changed:** `Store`, `Frame`, `RowIds` and `FrameRows` have a type parameter for the file system, with `StdFs` as the default, so code that names them without one compiles as before. `Store::words()` returns `&Arc<Words>`. `Tokenizer` and `DataFrame` lost their heap parameter and take an `Arc<Words>`.
+- **Removed:** `WordStore`, `SharedWords`, `Checkpoint`, `Dictionary`, `Heap`, `MemHeap`, and the `heap` module.
+- **Changed behaviour:** `push_row` during a seal returns `Error::ReadOnly` instead of waiting (16.2). A `heap.bin` shorter than the manifest says, or holding a word twice, is `Error::Corrupt` at open. `Error` has no new variant: a panic inside a gate and an abandoned commit future use `Error::Corrupt`.
+
+### 16.12 Formats and compatibility
+- Nothing on disk changed: manifest format 2, `heap.bin`, segments, index files, `words.idx`, the epoch, counter and chunk files. Folders of 0.2.x open as they are. Byte-identical segments from a memory and a mapped buffer, also after recovery, are still checked (14.14).
+- The `lock` file is locked at one byte instead of whole. 0.2.2 and 0.4.0 writers exclude each other (16.3); writers of 0.2.1 and older must be stopped first, as for 0.2.2.
+- There is no 0.3.0 (decision 157).
+- MSRV 1.85: `cargo +1.85 check --all-targets`, with and without default features, type-checks (run 2026-11-30). The tests run on the pinned toolchain only.
+- Windows: `cargo xwin check --target x86_64-pc-windows-msvc` type-checks (run 2026-11-30). Nothing was run on Windows.
+
+### 16.13 Measurements
+What was measured while the version was built, each on the development machine (macOS on Apple silicon), each once:
+
+| What | Result | How |
+|---|---|---|
+| Memory per word, 0.2.2 against 0.4.0 | 65.0 against 50.0 bytes at 1,000,000 words; 51.7 against 58.4 (+13%) at 1,500,000, just after a bucket doubling | bytes counted at the allocator, words of 4 to 12 characters (16.9) |
+| Interning a new word | about 49 ns against 100 to 140 ns | the same run |
+| `AsyncStore<PoolFs>` against `Store<StdFs>`, cold reads | 0.96 to 1.13 times with 1 MiB row-heap blocks; queries 1.04 to 1.13 times and a cold row 1.28 times with 64 KiB blocks | `examples/async_vs_sync.rs`, 200,000 rows in 4 segments, median of 7 (16.7) |
+| The criterion benchmarks after the word store was replaced, 0.2.2 against the code of that day | `push_row` 5 to 21% faster, hydration 9 to 11% faster, `search phrase` and `search equals` 2 to 16% slower | `cargo bench --bench store -- --quick`, one run each. **Quick mode was noisy**: read these as a direction, not as figures. The cause of the slower searches is not confirmed (probably the cache footprint of a slot with its text in a separate allocation) |
+
+**Not yet measured.** The speed of 0.4.0 was not measured against 0.2.2 beyond the rows above; the tables of section 13 and of the README are those of 0.2.x. Left for a later session:
+- the full criterion suite (`cargo bench --bench store`, not `--quick`) on 0.2.2 and on 0.4.0, interleaved on a quiet machine;
+- the peak memory of a commit, now that a segment and its index are held whole in memory before the write (decision 144): `examples/commit_memory.rs` under a tool that reports the peak resident memory, with and without the commit, on both versions;
+- how reads scale with 1 to 8 reader threads while one thread pushes and one commits, which is what removing the locks was for: `examples/contention.rs`, on both versions. Both examples use only calls that 0.2.2 has too, so the same files build there.
+
+### 16.14 Code layout, tests and gates
+| Module | 0.4.0 | Holds | `unsafe` |
+|---|---|---|---|
+| `lock.rs` | rewritten | the writer lock and the table of locked files | no |
+| `fs.rs` | new | `FsBase`, `FileSystem`, `AsyncFileSystem`, their handles, `StdFs`, `PoolFs` | no |
+| `pool.rs` | new | the blocking pool and the completion | yes |
+| `snapshot.rs` | new | `Snapshot`, `SnapshotOption` over `arc-swap` | no |
+| `gate.rs` | new | `Gate` | no |
+| `maybe.rs` | new | `io_impl!` | no |
+| `words.rs` | rewritten | `Words`, `WordsWriter` (`heap.rs` is gone; `dictionary.rs` keeps `xxh3` and `ENTRY_COST_BYTES`) | no |
+| `ingest.rs` | new | `IngestWriter`, `IngestSender` | no |
+| `store/async_store.rs` | new | `AsyncStore`, `AsyncFrame` and their cursors: documentation and delegation only | no |
+| `sync.rs` | kept | the poison helpers of the locks that remain | no |
+| `mapped.rs` | changed | `Region` and its unique `RegionWriter` | yes |
+
+Gates: `just verify` runs `just locks` and `just unsafe-modules` with the format check, clippy and the tests of both feature sets (decision 158). `just miri` and `just loom` are run when `pool.rs` changes; each deletes its target directory when it ends. `tests/loom_pool.rs` is not in the published package.
+
+### 16.15 Risks and open points
+- **Verified on macOS only.** The byte lock, the pool and the tests ran on macOS on Apple silicon. Windows is type-checked: positional I/O through `seek_read`, the whole-file lock and the deletion of mapped files are covered by tests someone runs there by hand (decision 123). Linux was not run in this work.
+- **Lanes.** A thread keeps its pool lane until it exits. A runtime with more threads than `PoolOptions::producers` touching one pool runs the later threads' file calls on the async thread.
+- **`push_row` can block for milliseconds in async code** when the mapped buffer needs a new chunk file (created with `std`, 16.4). The ingest writer is the answer for async producers.
+- **Async scans and memory** (16.7): not bounded by `cache_bytes`.
+- **An abandoned commit future** needs a reopen (16.8).
+- **The cost of a new word** doubled, and the memory per word rises just after a bucket doubling (16.9).
+- **A read's search of pending rows** still builds an index of them per reader when they have grown (14.16);
+- **The wake-up handshake of the pool** is the queue crate's protocol; a mistake would be a lost wake-up (an async call that hangs). The loom models and the watchdog test guard it.

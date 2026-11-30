@@ -86,6 +86,66 @@ pub trait FsBase: Clone + Send + Sync + 'static {
 
 /// A blocking file system: opens files and changes directories. See the [module documentation](self) for the contract;
 /// a type that implements this should not implement [`AsyncFileSystem`] too.
+///
+/// A file system of your own, here [`StdFs`] with a count of the files it opens, is handed to a store with
+/// [`Store::create_in`](crate::Store::create_in), [`Store::open_in`](crate::Store::open_in) or
+/// [`Store::open_read_only_in`](crate::Store::open_read_only_in):
+///
+/// ```
+/// use adaptif_gatotkaca_logsquash::{FileStat, FileSystem, FsBase, OpenMode, StdFile, StdFs, Store, StoreOptions};
+/// use std::ffi::OsString;
+/// use std::io;
+/// use std::path::Path;
+/// use std::sync::Arc;
+/// use std::sync::atomic::{AtomicU64, Ordering};
+///
+/// #[derive(Clone, Default)]
+/// struct CountingFs {
+///     opened: Arc<AtomicU64>, // a clone must reach the same files and, here, the same counter
+/// }
+///
+/// impl FsBase for CountingFs {
+///     type File = StdFile; // or a type of your own that implements `FileHandle`
+/// }
+///
+/// impl FileSystem for CountingFs {
+///     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<StdFile> {
+///         self.opened.fetch_add(1, Ordering::Relaxed);
+///         StdFs.open(path, mode)
+///     }
+///     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+///         StdFs.read(path)
+///     }
+///     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+///         StdFs.rename(from, to)
+///     }
+///     fn remove_file(&self, path: &Path) -> io::Result<()> {
+///         StdFs.remove_file(path)
+///     }
+///     fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+///         StdFs.create_dir_all(path)
+///     }
+///     fn read_dir(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+///         StdFs.read_dir(dir)
+///     }
+///     fn stat(&self, path: &Path) -> io::Result<Option<FileStat>> {
+///         StdFs.stat(path)
+///     }
+///     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+///         StdFs.sync_dir(dir)
+///     }
+/// }
+///
+/// # fn main() -> Result<(), adaptif_gatotkaca_logsquash::Error> {
+/// # let dir = tempfile::tempdir()?;
+/// # let path = dir.path().join("2026-11-21");
+/// let fs = CountingFs::default();
+/// let store = Store::create_in(fs.clone(), path, StoreOptions::default())?;
+/// store.commit()?;
+/// assert!(fs.opened.load(Ordering::Relaxed) > 0);
+/// # Ok(())
+/// # }
+/// ```
 pub trait FileSystem: FsBase<File: FileHandle> {
     /// Opens the file at `path`.
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File>;

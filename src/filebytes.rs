@@ -1,6 +1,7 @@
 //! Read-only access to a whole file: memory-mapped with the `mmap` feature, read into memory without it.
 //!
-//! This is the only place in the crate that uses `unsafe`.
+//! With `mapped` and `pool`, this is the only module that uses `unsafe`: one call, the read-only map of a file (see the
+//! `SAFETY` comment there).
 
 use crate::error::Result;
 use std::ops::Deref;

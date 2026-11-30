@@ -121,6 +121,23 @@ fn entry_len(word: &str) -> u64 {
 ///
 /// A word's *ordinal* is its position in first-seen order; ordinals are what rows hold on disk. Reading takes no lock;
 /// adding goes through [`Words::writer`].
+///
+/// ```
+/// use adaptif_gatotkaca_logsquash::Words;
+///
+/// # fn main() -> Result<(), adaptif_gatotkaca_logsquash::Error> {
+/// let words = Words::new(64 << 20); // the dictionary limit in bytes, as `StoreOptions::dictionary_bytes`
+/// let mut writer = words.writer()?;
+/// let ordinal = writer.intern("timeout")?; // staged: only this writer sees it
+/// assert_eq!(words.lookup("timeout"), None);
+/// writer.publish(); // now every reader does
+/// drop(writer);
+/// assert_eq!(words.lookup("timeout"), Some(ordinal));
+/// assert_eq!(words.get(ordinal), Some("timeout"));
+/// assert_eq!(words.word_count(), 1);
+/// # Ok(())
+/// # }
+/// ```
 pub struct Words {
     buckets: [OnceLock<Bucket>; BUCKETS],
     /// Published words. Stored by the writer with `Release` after a batch; see the module documentation.

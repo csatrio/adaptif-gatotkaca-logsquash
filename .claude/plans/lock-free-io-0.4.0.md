@@ -1,7 +1,7 @@
 # Lock-free state, SQLite-style writer lock, pluggable sync and async file I/O (0.4.0)
 
 Status: specified 2026-11-30. Phase 1 built 2026-11-30 (`just verify` green: 143 tests, 117 without default
-features). Phase 2 built 2026-11-30 (149 tests, 123 without default features). Phase 3 built 2026-11-30 (166 tests, 136 without default features). Phase 4 built 2026-11-30 (173 tests, 143 without default features). Phase 5 built 2026-11-30 (195 tests, 165 without default features; `just miri` and `just loom` clean). Phase 6 built 2026-11-30 (229 tests, 196 without default features). Phase 7 built 2026-11-30 (242 tests, 209 without default features). Phase 8 not built. Phases are built in order; each ends with `just verify`.
+features). Phase 2 built 2026-11-30 (149 tests, 123 without default features). Phase 3 built 2026-11-30 (166 tests, 136 without default features). Phase 4 built 2026-11-30 (173 tests, 143 without default features). Phase 5 built 2026-11-30 (195 tests, 165 without default features; `just miri` and `just loom` clean). Phase 6 built 2026-11-30 (229 tests, 196 without default features). Phase 7 built 2026-11-30 (242 tests, 209 without default features). Phase 8 built 2026-11-30 (242 tests, 209 without default features, 4 doctests; `just miri` and `just loom` clean; the measurements of phase 8 are deferred, see "Plan changes"). **All phases are built.** Phases were built in order; each ended with `just verify`.
 Read at commit `0ed2187`. Symbols are the reference; line numbers are a convenience.
 
 ## Decisions (user Q&A, 2026-11-30)
@@ -678,6 +678,36 @@ changes; each deletes its target directory when it ends).
   the write (peak commit memory rises by the compressed segment size; measured in phase 8); existence checks
   propagate I/O errors other than not-found; `sync_dir` errors after the commit point stay ignored, and are returned
   by `build_indexes`.
+- **2026-11-30, phase 8.** As built:
+  - `DESIGN.md`: section 16 (the design as it is), decisions 141 to 158, the superseded and amended marks on 23, 27,
+    49, 64, 103, 122, 126, 130, 131, 139 and a note on 140; short corrections with pointers in sections 1, 2, 3, 4.4,
+    5.1 to 5.4, 6.7, 7, 10, 13, 14 (a note at its top, 14.4, 14.5, 14.17) and 15. Besides the sections the phase
+    named, 4.4 and 5.2/5.3 needed a correction: `Words` has no salt (words with the same hash bits share a chain).
+  - `README.md`, `AGENTS.md`, `CHANGELOG.md` (0.4.0, with "Migrating from 0.2.x"), `docs/GOTCHAS.md` (six entries),
+    `docs/README.md`, `CLAUDE.md` (the facts that changed), `Cargo.toml` 0.4.0.
+  - Gates: `just locks` (`scripts/check_locks.sh`) and `just unsafe-modules` (`scripts/check_unsafe.sh`), both in
+    `just check`. Each was shown to fail on an offending line added for the test (a `Mutex<` in `snapshot.rs`, a
+    `Condvar` in `store.rs`, an `RwLock<` in `segment.rs`; an `allow(unsafe_code)` in `varint.rs`, and `pool.rs`
+    without its own) and to pass again without it.
+  - Code: the comment of `src/filebytes.rs`; doctests on `FileSystem` (a wrapper around `StdFs`) and on `Words`;
+    `examples/async_quickstart.rs` (the async recipe of README and AGENTS.md).
+  - Run: `just verify` green; `just miri` (rc 0) and `just loom` (9 models) once each; `cargo +1.85 check
+    --all-targets` with and without default features; `cargo xwin check --target x86_64-pc-windows-msvc`
+    (type-checks only); `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`; `cargo package --list` (ships
+    `src/store/async_store.rs`, not `tests/loom_pool.rs`).
+  - **Measurements dropped from this phase by the user (2026-11-30); work for a later session:**
+    - the full criterion suite (`cargo bench --bench store`, not `--quick`) on 0.2.2 (`0ed2187`) and on 0.4.0,
+      interleaved on a quiet machine;
+    - the peak memory of a commit of 100,000 rows, now that a segment and its index are held whole in memory before
+      the write (`examples/commit_memory.rs` under `/usr/bin/time -l`, with and without the commit, both versions);
+    - reader scaling with 1 to 8 reader threads while one thread pushes and one commits
+      (`examples/contention.rs`, both versions). Both examples use only calls that 0.2.2 has, so the same files build
+      in a 0.2.2 worktree. To know before that session: a search covers the pending rows and a reader builds an index
+      of them again when they have grown, so with an unpaced writer the version that pushes faster gives its readers
+      more to search; pace the writer (second argument) and use the `row` mix (fourth argument) to see the reads that
+      depend on no pending row.
+    The documents keep the figures of phases 4 and 6 (memory per word, async against blocking) and the quick, noisy
+    criterion run of phase 4, each labelled as such; the README speed tables are labelled as measured on 0.2.x.
 
 ## Risks
 

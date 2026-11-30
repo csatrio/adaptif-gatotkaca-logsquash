@@ -5,6 +5,100 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-11-30
+
+Fewer locks, the writer lock taken as SQLite takes it, and file I/O behind traits with an async store (DESIGN.md
+section 16, decisions 141 to 158). **The on-disk formats are unchanged:** folders written by 0.2.x open as they are.
+There is no 0.3.0 release: the work planned under that number (DESIGN.md section 15) is not part of this one.
+
+### Added
+
+- `AsyncStore` and `AsyncFrame` (with the cursors `AsyncRowIds` and `AsyncFrameRows`): the same store for asynchronous
+  code. Every call that reads or writes a file returns a future; `push_row` stays synchronous. No async runtime is
+  needed and any works. The futures are `Send` with the default file system.
+- File systems as traits: `FsBase`, `FileSystem` and `FileHandle` (blocking), `AsyncFileSystem` and `AsyncFileHandle`
+  (futures), with `OpenMode` and `FileStat`. `Store<F>` and `AsyncStore<F>` are generic over them, with static
+  dispatch. The defaults are `StdFs` (`std::fs`) and `PoolFs` (`std::fs` on a pool of blocking threads). Pass another
+  with `Store::create_in`, `open_in`, `open_read_only_in`, `build_indexes_in` and the same on `AsyncStore`. An
+  implementation does I/O on local paths: the writer lock and the memory-mapped files keep using `std`.
+- `PoolFs::with_threads`, `PoolFs::with_options` and `PoolFs::configure_default` with
+  `PoolOptions { threads, producers }`: the pool has 2 threads for the whole process and room for 32 threads that
+  await file calls, unless set otherwise. It starts at the first file call.
+- `Frame::ingest` and `AsyncFrame::ingest`: an `IngestWriter`, one thread that pushes the rows any number of
+  `IngestSender`s send it, so producers do not wait for each other. `flush` and `close` wait for the rows sent and
+  return the first error; `IngestOptions { bounded: true }` gives backpressure. It does not commit, and rows on their
+  way to it are not crash-safe until pushed.
+- `Words` and `WordsWriter`: the word store of a folder, read without a lock and written through one writer that
+  stages the words of a row and publishes them with the row.
+- Examples `async_quickstart`, `async_vs_sync`, `words_memory`, `contention` and `commit_memory`.
+
+### Changed
+
+- **Reads take no lock.** `row`, `value`, `search`, `count` and the other reads no longer wait for a `push_row`, a
+  commit or a seal, and a commit holds no lock while it compresses and writes. Inside the process, what remains is
+  one short lock that `push_row` calls take in turn.
+- **Breaking:** `Store::words()` returns `&Arc<Words>` (it returned `&SharedWords`). `Tokenizer` and `DataFrame` no
+  longer have a heap type parameter, and `Tokenizer::new`, `DataFrame::new` and `DataFrame::with_options` take an
+  `Arc<Words>`.
+- **Breaking:** `Store`, `Frame`, `RowIds` and `FrameRows` have a type parameter for the file system. It defaults to
+  `StdFs`, so code that writes `Store` or `Arc<Frame>` compiles as before; code that spells out their generics, or
+  implements a trait for them, may need the parameter.
+- **`seal` no longer makes `push_row` wait.** From the moment a seal starts, pushes fail with `Error::ReadOnly`. If
+  the seal fails, the store is writable again and no row is lost.
+- The writer lock on Unix is a POSIX record lock on one byte of the `lock` file, at the offset SQLite uses for its
+  writer, where 0.2.2 locked the whole file. **A 0.2.2 writer and a 0.4.0 writer exclude each other.** Writers of 0.2.1
+  or older still have to be stopped before upgrading, as for 0.2.2. Windows is unchanged (`LockFileEx` on the whole file).
+- A commit or a seal that panics inside the crate, and (new) the future of an async commit or seal that is dropped
+  while it writes, make later commits, seals and `create_frame` fail with `Error::Corrupt` until the store is opened
+  again; rows stay readable. Opening the store finishes the commit.
+- A commit builds a segment and its index in memory and then writes them; 0.2.2 wrote them piece by piece. The peak
+  memory of a commit is higher by about the compressed size of the segment (not measured yet).
+- Dependencies: `arc-swap` and `adaptif-gatotkaca-utils` are new; on Unix `nix` replaces `rustix`. The minimum Rust
+  version is still 1.85.
+- Speed was not measured again for this release beyond these figures, each taken once on one machine (Apple Silicon)
+  while the version was built: the words in memory take 50 bytes per word instead of 65 at 1,000,000 words (58 instead
+  of 52 at 1,500,000), adding a new word takes about twice as long, and a cold read through `AsyncStore` takes 0.96 to
+  1.28 times as long as through `Store`. The full benchmark suite, the peak memory of a commit and the scaling of
+  reads with the number of reader threads are still to be measured (DESIGN.md 16.13).
+
+### Removed
+
+- **Breaking:** `WordStore`, `SharedWords`, `Checkpoint`, `Dictionary`, `Heap`, `MemHeap` and the `heap` module.
+  `Words` replaces them (see "Migrating").
+
+### Fixed
+
+- The writer lock could be lost inside one process: when a store was dropped while another thread opened the same
+  folder, the late close of the old lock's file handle released the new lock, and a second writer could then open the
+  folder.
+- The writer lock could be returned for a lock file that had just been deleted (as the lock file of the pending files
+  in a shared `pending_dir` is at a seal): the holder then excluded nobody. The path is now checked again after the
+  lock is taken.
+- A file descriptor leaked when a lock file was replaced while it was being locked.
+- `Store::create` did not sync the new `heap.bin` before the manifest that names it, so a power loss right after a
+  create could leave a manifest pointing at an empty heap file.
+- A `heap.bin` shorter than the manifest says (a damaged or truncated folder) was extended with zeros and appended to
+  at the next commit. It is now refused with `Error::Corrupt`. A `heap.bin` that holds a word twice is refused too.
+- An interrupted system call (`EINTR`) while taking the writer lock is retried instead of failing the open.
+
+### Migrating from 0.2.x
+
+1. Folders: nothing to do. Stop writers of 0.2.1 or older before a 0.4.0 writer opens their folder; 0.2.2 and 0.4.0
+   writers exclude each other.
+2. Code that uses only `Store`, `Frame`, `Schema`, `Query` and the options: nothing to do, unless it pushes rows
+   while it seals. Those pushes now get `Error::ReadOnly` instead of waiting: stop the producers first, or send such
+   rows to the next folder.
+3. `WordStore::new(MemHeap::new(), Dictionary::new(limit)).into_shared()` becomes `Words::new(limit)`.
+4. Reading words: `words.read().unwrap().get(n)` becomes `words.get(n)`, and the same for `lookup` and `word_count`.
+   There is no lock to take.
+5. Adding words: `let mut writer = words.writer()?; let n = writer.intern(word)?; writer.publish();`. In place of
+   `checkpoint` and `rollback`: words that were not published are forgotten by `discard` or when the writer is
+   dropped. Do not call `Tokenizer::encode` or `DataFrame::push_row` on the same words while you hold the writer.
+6. `Tokenizer<MemHeap>` and `DataFrame<MemHeap>` become `Tokenizer` and `DataFrame`.
+7. Async programs that wrapped calls in `spawn_blocking` can keep doing so, or move to `AsyncStore`. With
+   `AsyncStore`, never drop a commit or seal future before it is done, and set `PoolOptions::producers` if more than
+   32 threads await store calls.
+
 ## [0.2.2] - 2026-11-27
 
 Locking fixes (DESIGN.md decisions 122 and 124 to 133). The formats are unchanged.

@@ -38,7 +38,7 @@ This is a library. A server or web app calls it; neither is part of this crate.
   per-block min/max and non-null counts, per-block xxh3 checksums.
 - **A folder is a store.** One folder covers a day or any period. Its dataframes share one word heap and one
   dictionary (64 MiB limit; start a new folder when full). Sealing the folder at rotation drops the dictionary; it can
-  be rebuilt from the heap.
+  be rebuilt from the heap. In memory the two are one structure, `Words`, which readers use without a lock.
 - **Crash-safe commits.** Heap blocks, then segments, then the manifest, which is replaced by an atomic rename. A crash
   during a commit leaves the previous commit intact.
 - **Pending rows in memory-mapped files** (`PendingMode::Mapped`, the default). Rows pushed since the last commit live in
@@ -53,8 +53,18 @@ This is a library. A server or web app calls it; neither is part of this crate.
   `Store::build_indexes`. Scans and indexed paths return identical results.
 - **Word table.** At seal, a sorted word table gives `lookup_word` and `words_with_prefix` for search suggestions.
 - **Hydration.** `row`, `value`, `rows()` iterator, and `write_string` into a reusable `BytesMut` for few allocations.
-- **Many readers, one writer.** One writer per folder (a lock file, plus a mutex serializing `push_row`, `commit` and
-  `create_frame`). Readers take no lock.
+- **Many readers, one writer.** One writer per folder: a lock file between processes, and inside the process one
+  short lock that `push_row` calls take in turn. Reads take no lock at all (since 0.4.0): a `row` or a search never
+  waits for a push, a commit or a seal, and a commit holds no lock while it compresses and writes.
+- **Blocking and async.** `Store` blocks the calling thread on file I/O. `AsyncStore` is the same store, written by
+  the same code, with every call that touches a file returning a future. It needs no async runtime and works with
+  any; see [Async](#async).
+- **Pluggable file I/O.** A store is generic over the file system it reads and writes through (`FileSystem`,
+  `AsyncFileSystem`), dispatched statically. The defaults are `std::fs` and `std::fs` on a small thread pool; see
+  [File systems](#file-systems).
+- **An ingest thread, on request.** `Frame::ingest` starts one thread that pushes the rows any number of producers
+  send it, so producers do not wait for each other; see [The ingest writer](#the-ingest-writer). Otherwise the
+  library starts no thread for a blocking store.
 - **Live readers.** A read-only store in another process sees and searches the writer's pending rows, and follows its
   commits by itself: every read and query first checks a few shared counters. Row numbers stay the same when rows move
   from the pending buffer into a segment, and a running search keeps the snapshot it started with.
@@ -63,14 +73,15 @@ This is a library. A server or web app calls it; neither is part of this crate.
   over in a moment and writes them without holding up `push_row`: call `commit_if_due` from a thread of its own and
   inserts go on while it compresses.
 - **Integrity.** `Store::verify` checks every checksum; corrupt data returns `Error::Corrupt`, never a panic.
-- **Safe Rust.** `#![deny(unsafe_code)]`; `unsafe` is confined to memory mapping in `filebytes.rs` and `mapped.rs`
-  (feature `mmap`), with the rules that make it sound written at the top of `mapped.rs`.
+- **Safe Rust.** `#![deny(unsafe_code)]`; `unsafe` is confined to three modules: memory mapping in `filebytes.rs`
+  and `mapped.rs` (feature `mmap`) and the job queue of the thread pool in `pool.rs`, each with the rules that make it
+  sound written at its top. The pool is checked with Miri and with loom models.
 
 ## Quick start
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-logsquash = "0.2"
+adaptif-gatotkaca-logsquash = "0.4"
 ```
 
 ```rust
@@ -98,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         store.commit_if_due()?; // commits at `segment_rows` rows, `commit_policy.max_bytes` or `commit_policy.max_age`
     }
     store.commit()?;
-    store.seal()?; // end of the period: dictionary dropped, indexes finished
+    store.seal()?; // end of the period: dictionary dropped, indexes finished; `push_row` fails with `ReadOnly` from here
     drop(store);
 
     // Read: any number of readers, no lock.
@@ -129,6 +140,7 @@ The 1,000 rows above take about 25 KB on disk.
 | **Segment** | The rows of one frame written by one commit, stored column by column in compressed blocks. |
 | **Heap** | Append-only list of the distinct multi-character words. A word's position is its ordinal. |
 | **Dictionary** | In-memory map from a word to its ordinal, used by the writer. Limited to 64 MiB; rebuilt from the heap. |
+| **Words** | The heap and the dictionary of an open store in memory (`Store::words()`): read without a lock, added to by one writer. |
 | **Row** | A global number (0-based, across all segments of a frame, including uncommitted rows). |
 
 Typical lifecycle of a folder: `create` → `create_frame` → many `push_row` and `commit_if_due` → `commit` → `seal`
@@ -189,6 +201,116 @@ let mut buf = bytes::BytesMut::new();
 frame.write_string(42, 2, &mut buf)?;                 // append the text to a reusable buffer; false if null
 ```
 
+## Async
+
+`AsyncStore` and `AsyncFrame` have the methods of `Store` and `Frame`; those that read or write a file are `async`.
+
+```rust
+let store = AsyncStore::create(dir, StoreOptions::default()).await?;
+let logs = store.create_frame("logs", schema).await?;
+```
+```rust
+        // `push_row` is not async: it writes into the pending buffer and returns.
+        logs.push_row(&[
+            Value::TimestampMs(1_760_000_000_000 + i as i64 * 1000),
+            Value::Str(if i % 10 == 0 { "ERROR" } else { "INFO" }),
+            Value::Str(&message),
+        ])?;
+        // Await a commit to its end, not under a timeout or in a `select`: a commit dropped half way needs a reopen.
+        store.commit_if_due().await?;
+```
+```rust
+    let store = AsyncStore::open_read_only(dir, StoreOptions::default()).await?;
+    let logs = store.frame("logs").await?;
+    let query = Query::new().equals(1, Value::Str("ERROR")).word_ci(2, "REFUSED");
+    println!("{} matches", logs.count(&query).await?);
+```
+
+These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.rs)
+(`cargo run --release --example async_quickstart`), which also pages, reads rows and walks a search cursor.
+
+- **No runtime is needed, and any works.** File calls run on a pool of blocking threads (`PoolFs`, 2 threads for the
+  whole process, started by the first call); the futures are `Send`.
+- **`push_row` is synchronous.** It touches no file of the store's file system. It can block for milliseconds when the
+  mapped pending buffer needs a new chunk file; a program with many async producers uses
+  [the ingest writer](#the-ingest-writer).
+- **A call is CPU-bound between its awaits.** Compressing a commit and evaluating a query run on the task that awaits
+  them; only the file calls go to the pool. Give a commit a task of its own, as a blocking program gives it a thread.
+- **Size the pool for your runtime.** A thread that awaits a file call takes one of the pool's `producers` places
+  (32 by default) and keeps it until the thread ends. A thread that finds none runs its file calls itself, which
+  blocks that async thread. If more than 32 threads of your program await store calls, raise it once, before the first
+  store is opened: `PoolFs::configure_default(PoolOptions { threads: 2, producers: 64 })`, or give a store a pool of
+  its own with `AsyncStore::open_in(PoolFs::with_options(..), path, options)`.
+- **Do not drop a commit half way.** The future of `commit`, `commit_if_due`, `commit_if_full` or `seal` that is
+  dropped while it writes (a timeout, a `select`) leaves the store unable to commit: later commits, seals and
+  `create_frame` fail with `Error::Corrupt` until the store is opened again, which finishes the commit. Rows stay
+  readable and `push_row` goes on meanwhile, and with `PendingMode::Mapped` no row is lost. Futures of reads can be
+  dropped at any time.
+- **An async scan is not bounded by `cache_bytes`.** A query keeps every block it reads of one segment in memory
+  while it evaluates that segment.
+- A search is a cursor (`AsyncRowIds::next().await`), not an `Iterator`; so is `AsyncFrame::rows()`.
+
+## File systems
+
+`Store<F>` reads and writes the files of its folder through `F: FileSystem` (default `StdFs`, which is `std::fs`), and
+`AsyncStore<F>` through `F: AsyncFileSystem` (default `PoolFs`). Both traits have the same eight methods (`open`,
+`read`, `rename`, `remove_file`, `create_dir_all`, `read_dir`, `stat`, `sync_dir`), and their files five
+(`read_exact_at`, `write_all_at`, `stat`, `set_len`, `sync_all`); the async ones return futures. Pass your own with
+`Store::create_in(fs, path, options)`, `open_in`, `open_read_only_in` or `build_indexes_in` (the same names on
+`AsyncStore`):
+
+```rust
+let fs = CountingFs::default();
+let store = Store::create_in(fs.clone(), path, StoreOptions::default())?;
+```
+
+The documentation of `FileSystem` has this example in full (a wrapper around `StdFs` that counts the files it opens).
+
+- An implementation does I/O on **local paths**. It is not a virtual file system: the writer lock and everything
+  memory-mapped (the pending buffer, uncompressed index files, the word table) are opened with `std` on the same
+  paths, whatever is plugged in. Use it to count, trace, throttle or inject faults, or to do the I/O through another
+  interface of the same machine.
+- Reads and writes are positional, buffers are passed in and handed back owned, and a method may be called from any
+  thread, also concurrently on one file. No method may panic.
+- A type normally implements one of the two traits. One that implements both works with both stores, but its own
+  callers have to name the trait in each call, because the method names are the same.
+
+## The ingest writer
+
+`push_row` runs on the calling thread, and callers take turns. When many threads or tasks produce rows,
+`Frame::ingest` (or `AsyncFrame::ingest`) starts one thread of the library that pushes for them:
+
+```rust
+let writer = logs.ingest(IngestOptions::default())?;
+let mut producers = Vec::new();
+for producer in 0..2 {
+    let mut sender = writer.sender()?; // one per producing thread
+    producers.push(std::thread::spawn(move || {
+        for n in 0..100 {
+            sender.send(vec![OwnedValue::TimestampMs(n), OwnedValue::Str(format!("producer {producer} line {n}"))])?;
+        }
+        Ok::<(), Error>(())
+    }));
+}
+store.commit_if_due()?; // commits stay yours: call this regularly while rows come in
+for producer in producers {
+    producer.join().unwrap()?;
+}
+assert_eq!(writer.close()?, 200); // every row is pushed; an error of a row would be returned here
+store.commit()?;
+```
+
+- `send` returns before the row is stored. **A row on its way is in the memory of the process and is lost if the
+  process ends**; it is as safe as a pushed row once `flush` has returned.
+- `flush` waits until every row sent before it is pushed and returns the number of rows pushed so far, or the first
+  error since the last flush (a row with the wrong type, a full dictionary); the failed row is dropped and counted in
+  `failed()`. `close` flushes and stops the thread. Both block the calling thread.
+- **It does not commit.** Keep calling `commit_if_due`, as with `push_row`.
+- `IngestOptions { bounded: true }` makes a sender wait while it has 4,096 rows on the way; unbounded (the default) a
+  sender never waits and the rows on the way take memory.
+- The rows of one sender are stored in the order sent; rows of different senders interleave. After a seal, a close or
+  the drop of the store, `send` fails with `Error::ReadOnly`.
+
 ## Write options
 
 ```rust
@@ -228,9 +350,13 @@ builds `StoreOptions` with every field listed.
 | Feature | Default | Effect |
 |---|---|---|
 | `mmap` | on | Memory-map uncompressed index files and the pending buffer (`memmap2`). Without it index files are read into memory and pending rows stay in memory (`PendingMode::Memory`). |
+| (none) | | `AsyncStore`, the file system traits and the ingest writer are always built: they need no feature and no async runtime. |
 | `json` | off | Optional `serde` and `serde_json` dependencies, reserved for JSON helpers; no effect on the API yet. |
 
 ## Benchmarks
+
+All figures in this section were measured on 0.2.x and earlier. 0.4.0 does not change what is written to disk, so the
+sizes hold; its speed was not measured again for the release, beyond what is listed at the end of this section.
 
 Real data: 831,523 rows from 775.5 MB of Claude Code transcripts (JSON lines), all indexes on, zstd level 19.
 Every row was read back and compared with the original: 0 mismatches.
@@ -261,7 +387,8 @@ Queries on the whole corpus, indexed versus a scan of the same data without inde
 Opening a store read-only takes 80–90 ms on the whole corpus. A single-character word such as `:` cannot use an
 index usefully and takes about 0.7 s.
 
-Micro-benchmarks (`cargo bench --bench store`, synthetic rows, warm cache, Apple Silicon; relative numbers):
+Micro-benchmarks (`cargo bench --bench store`, synthetic rows, warm cache, Apple Silicon; relative numbers; measured
+on 0.1 and unchanged in this table since):
 
 | Operation | Time |
 |---|---|
@@ -274,15 +401,33 @@ Micro-benchmarks (`cargo bench --bench store`, synthetic rows, warm cache, Apple
 | indexed equality | about 160 µs |
 | page of 50 sorted by id | 0.78 ms |
 
+What was measured for 0.4.0 (each once, on Apple Silicon; details in [DESIGN.md](DESIGN.md), section 16.13):
+
+- The words in memory take 50 bytes per word instead of 65 at 1,000,000 words, and 58 instead of 52 at 1,500,000
+  (just after the structure doubled). Adding a new word takes about twice as long (100 to 140 ns instead of 49 ns).
+- A cold read through `AsyncStore` takes 0.96 to 1.13 times as long as through `Store` with the default 1 MiB
+  row-heap blocks, and up to 1.28 times with 64 KiB blocks (`cargo run --release --example async_vs_sync`).
+- One quick, noisy criterion run during development showed `push_row` 5 to 21% faster and two searches (phrase,
+  equality) 2 to 16% slower than 0.2.2. Take it as a direction only.
+
+Not measured yet: the full benchmark suite against 0.2.2, the peak memory of a commit (0.4.0 holds a segment and its
+index in memory before it writes them), and how reads scale with the number of reader threads beside a writer
+(`examples/contention.rs` and `examples/commit_memory.rs` are the harnesses for the last two).
+
 Tuning experiments that did not help (zstd level 22, a trained zstd dictionary, other block and segment sizes, other
 entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
 `cargo run --release --example tune_corpus -- <dir of .jsonl> 1 <work folder> -` (see the example's header for settings).
 
 ## Limits and semantics
 
-- One writer per folder. A second writer, in this process or another, fails with `Error::Locked`. The lock is a POSIX
-  record lock on Unix (since 0.2.2; earlier versions used `flock`, which does not see it: stop older writers before
-  upgrading) and `LockFileEx` on Windows. A `Frame` whose `Store` was dropped can no longer write (`Error::ReadOnly`).
+- One writer per folder. A second writer, in this process or another, fails with `Error::Locked`. On Unix the lock is
+  a POSIX record lock on one byte of the `lock` file, taken the way SQLite locks a database for writing (0.4.0); on
+  Windows it is `LockFileEx` on the whole file. Writers of 0.2.2 and of 0.4.0 exclude each other. Versions up to 0.2.1
+  used `flock`, which does not see either: stop those writers before upgrading. A `Frame` whose `Store` was dropped
+  can no longer write (`Error::ReadOnly`).
+- `seal` does not make `push_row` wait (0.4.0): from the moment a seal starts, pushes fail with `Error::ReadOnly`. If
+  the seal fails, the store is writable again and no row is lost. Stop your producers before you seal, or treat
+  `ReadOnly` during a seal as "this row goes to the next folder".
 - Local file systems only (or tmpfs): not NFS or other network file systems, for the folder and the `pending_dir`.
 - The dictionary is bounded (64 MiB, about 2 million words). When full, `push_row` fails with `Error::DictionaryFull`
   and no row is half-written: seal this folder and create a new one.
@@ -293,19 +438,61 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   a reader whose file was closed and then deleted or replaced gets `Error::Io` on its next read.
 - The format is versioned; a folder written with another format or splitter version fails with
   `Error::UnsupportedVersion`. 0.2 reads 0.1 folders and upgrades them at the first writable open; 0.1 cannot read
-  a folder written by 0.2.
+  a folder written by 0.2. 0.4.0 writes the same formats as 0.2: folders of 0.2.x open as they are. There is no 0.3.0.
 - Pending rows (`PendingMode::Mapped`) survive a crash of the writer process, not a power loss or kernel crash. A read-only
   store follows a writer only in that mode; with `PendingMode::Memory` it sees what was committed when it was opened.
 - Opening a store with another `pending` mode or `pending_dir` than it was written with commits its pending rows (one
   small segment) and switches. A copy of a folder (or a restored backup) that shares a `pending_dir` with its original
   does not take the original's pending rows: it opens with none (`recovery().pending_files_missing`).
-- A panic inside the crate while it holds a lock (a bug) turns later calls into `Error::Corrupt` errors, not panics: open
-  the store again.
+- A panic inside the crate while it holds a lock or runs a commit (a bug) turns later calls into `Error::Corrupt`
+  errors, not panics: open the store again. The same happens to commits after the future of an async commit or seal
+  was dropped while it wrote (see [Async](#async)); reads and `push_row` go on.
+- A `heap.bin` that is shorter than the manifest says, or that holds a word twice, fails to open with
+  `Error::Corrupt` (0.4.0; the crate never wrote either).
+- Threads: a blocking `Store` starts none. The pool of `PoolFs` (2 threads named `logsquash-io-<n>` by default)
+  starts at the first async file call; each `IngestWriter` has one thread (`logsquash-ingest`). No thread commits:
+  that stays with `commit_if_due`.
 - Text types are validated: out-of-range numbers, bad dates and over-precise times are errors.
+
+## Upgrading from 0.2.x
+
+Folders need nothing: the formats are the same. Code that only uses `Store`, `Frame`, `Query` and the options compiles
+as before. What can need a change:
+
+- **The word store types are gone**: `WordStore`, `SharedWords`, `Checkpoint`, `Dictionary`, `Heap`, `MemHeap` and the
+  `heap` module. `Store::words()` now returns `&Arc<Words>`, and `Tokenizer::new` and `DataFrame::new` take an
+  `Arc<Words>` (`Tokenizer` and `DataFrame` have no type parameter any more). `Words` is read without a lock and
+  written through one writer:
+
+  ```rust
+  let words = Words::new(64 << 20); // the dictionary limit in bytes, as `StoreOptions::dictionary_bytes`
+  let mut writer = words.writer()?;
+  let ordinal = writer.intern("timeout")?; // staged: only this writer sees it
+  writer.publish(); // now every reader does
+  drop(writer);
+  assert_eq!(words.lookup("timeout"), Some(ordinal));
+  assert_eq!(words.get(ordinal), Some("timeout"));
+  ```
+
+  Where 0.2 code wrote `words.read().unwrap().get(n)`, write `words.get(n)`; where it built
+  `WordStore::new(MemHeap::new(), Dictionary::new(limit)).into_shared()`, write `Words::new(limit)`. There is no
+  checkpoint and rollback: words that are not published are forgotten when the writer is dropped. Do not call
+  `Tokenizer::encode` or `DataFrame::push_row` on the same words while you hold a `WordsWriter`: they take it too.
+- **`push_row` during a seal** returns `Error::ReadOnly` instead of waiting (see "Limits and semantics").
+- **Code that names `Store` or `Frame` with explicit generics**, or implements a trait for them, sees one more type
+  parameter (the file system, `StdFs` by default).
+- **Writers of 0.2.1 or older** must be stopped before a 0.4.0 writer opens their folder, as for 0.2.2. A 0.2.2 writer
+  and a 0.4.0 writer exclude each other.
+
+The full list is in [CHANGELOG.md](CHANGELOG.md).
 
 ## MSRV
 
 The minimum supported Rust version is **1.85** (edition 2024). Raising the MSRV counts as a minor version bump.
+0.4.0 was type-checked on 1.85 with and without the default features (`cargo +1.85 check --all-targets`); its tests
+run on the pinned toolchain (`rust-toolchain.toml`).
+
+Dependencies added in 0.4.0: `arc-swap`, `adaptif-gatotkaca-utils` and, on Unix, `nix` (which replaces `rustix`).
 
 ## Design
 

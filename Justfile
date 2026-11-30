@@ -7,8 +7,16 @@ default:
 # Format everything.
 fmt: fmt-rust fmt-shell
 
-# Format check and lint. Writes nothing.
-check: check-rust check-shell
+# Format check, lint, and the two source checks below. Writes nothing.
+check: check-rust check-shell locks unsafe-modules
+
+# Fails if a `Mutex<`, `RwLock<` or `Condvar` is in `src/` outside the places that may hold one (DESIGN.md section 16.1).
+locks:
+    @scripts/check_locks.sh
+
+# Fails unless `unsafe` is allowed in exactly `src/mapped.rs`, `src/filebytes.rs` and `src/pool.rs`.
+unsafe-modules:
+    @scripts/check_unsafe.sh
 
 # Tests.
 test: test-rust
