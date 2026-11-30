@@ -18,7 +18,7 @@ use crate::codec::{Reader, Writer};
 use crate::dataframe::{DataFrame, DataFrameOptions, decode_value};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
-use crate::fs::{FileHandle, FileSystem, OpenMode, StdFs, exists, write_file_atomically, write_new_file};
+use crate::fs::{FileHandle, FileSystem, FsBase, OpenMode, StdFs, exists, write_file_atomically, write_new_file};
 use crate::gate::Gate;
 use crate::index::{SegmentIndex, WordTable, build_index, compress_index};
 use crate::lock::FileLock;
@@ -689,7 +689,7 @@ fn source_value(source: &impl RowSource, column: &Column, words: &Words, row: u6
 // ---------------------------------------------------------------------------------------------------------------------
 // Frames
 
-struct Segment<F: FileSystem> {
+struct Segment<F: FsBase> {
     file: String,
     rows: u64,
     start: u64,
@@ -698,7 +698,7 @@ struct Segment<F: FileSystem> {
 }
 
 /// What a frame holds at one moment. It is never changed in place: `Frame::state` is replaced by a new value.
-struct FrameState<F: FileSystem> {
+struct FrameState<F: FsBase> {
     segments: Arc<Vec<Arc<Segment<F>>>>,
     committed_rows: u64,
     next_segment: u32,
@@ -708,7 +708,7 @@ struct FrameState<F: FileSystem> {
 }
 
 // not derived: a derive would ask for `F: Clone`, which has nothing to do with it
-impl<F: FileSystem> Clone for FrameState<F> {
+impl<F: FsBase> Clone for FrameState<F> {
     fn clone(&self) -> Self {
         Self {
             segments: self.segments.clone(),
@@ -734,7 +734,7 @@ impl<F: FileSystem> FrameState<F> {
 /// A consistent snapshot of a frame for one read or query: its segments, the rows of a commit under way, and its pending
 /// buffer up to a row count.
 #[derive(Clone)]
-struct View<F: FileSystem> {
+struct View<F: FsBase> {
     segments: Arc<Vec<Arc<Segment<F>>>>,
     committed_rows: u64,
     committing: Option<(Arc<Pending>, u64)>,
@@ -776,7 +776,7 @@ impl<F: FileSystem> View<F> {
 
 /// One dataframe of a store: committed segments on disk plus the rows pushed since the last commit. `F` is the file
 /// system of its store (see [`Store`]).
-pub struct Frame<F: FileSystem = StdFs> {
+pub struct Frame<F: FsBase = StdFs> {
     id: usize,
     name: String,
     schema: Schema,
@@ -1021,7 +1021,7 @@ impl<F: FileSystem> Frame<F> {
 }
 
 /// Lazy iterator over the row numbers that match a query; see [`Frame::search`].
-pub struct RowIds<'a, F: FileSystem = StdFs> {
+pub struct RowIds<'a, F: FsBase = StdFs> {
     frame: &'a Frame<F>,
     view: View<F>,
     prepared: Vec<Prepared>,
@@ -1075,7 +1075,7 @@ impl<F: FileSystem> RowSource for SegmentReader<F> {
 }
 
 /// Iterator over the rows of a [`Frame`].
-pub struct FrameRows<'a, F: FileSystem = StdFs> {
+pub struct FrameRows<'a, F: FsBase = StdFs> {
     frame: &'a Frame<F>,
     next: u64,
 }
@@ -1294,7 +1294,7 @@ fn open_epochs(pdir: &Path, manifest: &Manifest, options: &StoreOptions, words: 
 ///
 /// A panic under the token poisons it, and a panic inside a gate is remembered by the gate (a change of several cells
 /// may be half-made): the calls that need them then fail with [`Error::Corrupt`] and the store has to be opened again.
-struct Shared<F: FileSystem> {
+struct Shared<F: FsBase> {
     /// What the files of the folder are read and written through, except the lock and the mapped files (see
     /// [`crate::fs`]).
     fs: F,
@@ -1336,7 +1336,7 @@ struct Shared<F: FileSystem> {
     pending_locks: Snapshot<Vec<Arc<PendingLock>>>,
 }
 
-impl<F: FileSystem> Drop for Shared<F> {
+impl<F: FsBase> Drop for Shared<F> {
     /// Frames can outlive their store. Their writes stop here, under the writer token, before the writer lock is
     /// released with the fields: another writer may open the folder right after (DESIGN.md decision 124).
     fn drop(&mut self) {
@@ -1354,7 +1354,7 @@ impl<F: FileSystem> Drop for Shared<F> {
 /// `F` is the [`FileSystem`] the files of the folder are read and written through: [`StdFs`] (`std::fs`) unless the
 /// store is made with [`Store::create_in`], [`Store::open_in`] or [`Store::open_read_only_in`]. The writer lock and
 /// the memory-mapped files use `std` in any case (see [`crate::fs`]).
-pub struct Store<F: FileSystem = StdFs> {
+pub struct Store<F: FsBase = StdFs> {
     shared: Arc<Shared<F>>,
 }
 
@@ -4860,9 +4860,11 @@ mod tests {
         }
     }
 
-    impl FileSystem for TestFs {
+    impl crate::fs::FsBase for TestFs {
         type File = TestFile;
+    }
 
+    impl FileSystem for TestFs {
         fn open(&self, path: &Path, mode: OpenMode) -> std::io::Result<TestFile> {
             let file = StdFs.open(path, mode)?;
             if mode != OpenMode::Read {

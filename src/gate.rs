@@ -133,7 +133,7 @@ impl Drop for GateGuard<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -153,8 +153,9 @@ mod tests {
         }
     }
 
-    /// Runs `future` on this thread. Returns its output and how often it had to wait for a wake-up.
-    fn block_on<T>(future: impl Future<Output = T>) -> (T, usize) {
+    /// Runs `future` on this thread. Returns its output and how often it had to wait for a wake-up. The executor of
+    /// every test of the crate that awaits something: there is no runtime among the dependencies.
+    pub(crate) fn block_on<T>(future: impl Future<Output = T>) -> (T, usize) {
         let mut future = std::pin::pin!(future);
         let state = Arc::new(ThreadWaker { thread: std::thread::current(), woken: AtomicBool::new(false) });
         let waker = Waker::from(state.clone());

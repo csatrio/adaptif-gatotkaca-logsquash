@@ -16,6 +16,16 @@ test: test-rust
 # The done gate: run before declaring work finished.
 verify: check test
 
+# The tests of the blocking pool under Miri (nightly): undefined behaviour, data races and leaks. Not part of `verify`
+# (slow): run it when `src/pool.rs` changes. Its target directory is deleted when it ends, also when it fails.
+miri:
+    trap 'rm -rf target/miri' EXIT; CARGO_TARGET_DIR=target/miri MIRIFLAGS="-Zmiri-many-seeds=0..8" cargo +nightly miri test --lib pool::
+
+# The loom models of the blocking pool (`tests/loom_pool.rs`). Not part of `verify` (slow): run it when `src/pool.rs`
+# changes. Its target directory is deleted when it ends, also when it fails.
+loom:
+    trap 'rm -rf target/loom' EXIT; CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg gk_loom" cargo test --release --test loom_pool
+
 # sccache and mold are used when installed, and only from here: written into Cargo.toml or .cargo/config.toml they
 # would leak into cross builds. mold: unix except Apple.
 export RUSTC_WRAPPER := `command -v sccache || true`

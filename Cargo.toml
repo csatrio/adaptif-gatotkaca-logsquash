@@ -15,6 +15,7 @@ categories = ["compression", "database-implementations", "data-structures"]
 include = ["src/**", "examples/**", "benches/**", "Cargo.toml", "/README.md", "AGENTS.md", "CHANGELOG.md", "DESIGN.md", "LICENSE-*"]
 
 [dependencies]
+adaptif-gatotkaca-utils = "0.17.0"
 arc-swap = "1.9"
 base64 = "0.23.1"
 bytes = "1.12.2"
@@ -30,6 +31,11 @@ zstd = "0.14.4"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 
+# The loom model of the blocking pool (`tests/loom_pool.rs`, `just loom`). `gk_loom` is the switch of
+# adaptif-gatotkaca-utils, never `loom` (dependencies react to that one).
+[target.'cfg(gk_loom)'.dependencies]
+loom = "0.7"
+
 [dev-dependencies]
 criterion = "0.7.0"
 proptest = "1.11.0"
@@ -40,6 +46,9 @@ tempfile = "3.27.0"
 default = ["mmap"]
 mmap = ["dep:memmap2"]
 json = ["dep:serde", "dep:serde_json"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(gk_loom)'] }
 
 [[bench]]
 name = "store"

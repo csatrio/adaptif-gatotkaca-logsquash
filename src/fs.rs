@@ -1,22 +1,32 @@
-//! The file system a [`Store`](crate::Store) reads and writes through: the [`FileSystem`] and [`FileHandle`] traits and
-//! [`StdFs`], their implementation over `std::fs`.
+//! The file system a store reads and writes through. There are two sets of traits with the same methods: the blocking
+//! [`FileSystem`] and [`FileHandle`], implemented by [`StdFs`] over `std::fs`, and [`AsyncFileSystem`] and
+//! [`AsyncFileHandle`], whose methods return futures, implemented by [`PoolFs`], which runs the `std::fs` calls on a
+//! small pool of threads. Both build on [`FsBase`], which names the type of an open file.
 //!
 //! A store is generic over its file system (`Store<F: FileSystem = StdFs>`), so the calls are dispatched statically.
 //! Everything the store keeps in its folder goes through it: the manifest, `heap.bin`, the segment files and the
 //! writing of the index files, and the listing, renaming and removal of files.
 //!
+//! **Implement one of the two sets for a type, not both**: the store offers its blocking methods for a blocking file
+//! system and methods of the same names, returning futures, for an asynchronous one, and a type that is both would make
+//! those names ambiguous.
+//!
 //! An implementation does I/O on **local paths**; it is not a virtual file system. The writer lock, the memory-mapped
 //! pending buffer and the memory-mapped reads of index files use `std` on the same paths, whatever implementation is
 //! plugged in: locks and maps are properties of the local operating system.
 //!
-//! Contract of both traits: a method may be called from any thread, and concurrently on one handle (the I/O is
+//! Contract of all four traits: a method may be called from any thread, and concurrently on one handle (the I/O is
 //! positional, there is no shared cursor); a handle closes its file when it is dropped; errors are `io::Error` (the
-//! store returns them as [`Error::Io`](crate::Error::Io)); no method panics.
+//! store returns them as [`Error::Io`](crate::Error::Io)); no method panics. Buffers are passed in and handed back
+//! owned, so that an implementation can move them to another thread or to the kernel.
 
 use crate::error::Result;
+use crate::pool::{Abandoned, BlockingPool, Completer, PoolJob, completion, pool_job_lanes};
 use std::ffi::OsString;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// How [`FileSystem::open`] opens a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,13 +71,19 @@ pub trait FileHandle: Send + Sync + 'static {
     fn sync_all(&self) -> io::Result<()>;
 }
 
-/// A file system: opens files and changes directories. See the [module documentation](self) for the contract.
+/// What a blocking and an asynchronous file system have in common: the type of their open files. A type implements
+/// this and then either [`FileSystem`] or [`AsyncFileSystem`] (see the [module documentation](self)).
 ///
-/// It is cloned freely (every segment reader keeps one), so a clone must be cheap and must reach the same files.
-pub trait FileSystem: Clone + Send + Sync + 'static {
-    /// The open files of this file system.
-    type File: FileHandle;
+/// A file system is cloned freely (every segment reader keeps one), so a clone must be cheap and must reach the same
+/// files.
+pub trait FsBase: Clone + Send + Sync + 'static {
+    /// The open files of this file system: a [`FileHandle`] or an [`AsyncFileHandle`].
+    type File: Send + Sync + 'static;
+}
 
+/// A blocking file system: opens files and changes directories. See the [module documentation](self) for the contract;
+/// a type that implements this does not implement [`AsyncFileSystem`].
+pub trait FileSystem: FsBase<File: FileHandle> {
     /// Opens the file at `path`.
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File>;
 
@@ -92,6 +108,62 @@ pub trait FileSystem: Clone + Send + Sync + 'static {
     /// Makes the renames and creations in `dir` durable. Does nothing where the operating system cannot sync a
     /// directory.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+}
+
+/// An open file of an [`AsyncFileSystem`]: the methods of [`FileHandle`], each returning a future. See the
+/// [module documentation](self) for the contract.
+///
+/// The futures are not required to be `Send`: those of [`PoolFile`] are, and an implementation for a runtime that
+/// keeps a task on one thread may return futures that are not.
+pub trait AsyncFileHandle: Send + Sync + 'static {
+    /// Fills `buf` with the bytes at `offset` and returns it. Fails with [`io::ErrorKind::UnexpectedEof`] if the file
+    /// ends before `buf` is full.
+    fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> impl Future<Output = io::Result<Vec<u8>>>;
+
+    /// Writes all of `data` at `offset`, extending the file if needed. Returns `data`, so that the caller can use the
+    /// buffer again.
+    fn write_all_at(&self, offset: u64, data: Vec<u8>) -> impl Future<Output = io::Result<Vec<u8>>>;
+
+    /// The length and identity of the file.
+    fn stat(&self) -> impl Future<Output = io::Result<FileStat>>;
+
+    /// Truncates or extends the file to `len` bytes.
+    fn set_len(&self, len: u64) -> impl Future<Output = io::Result<()>>;
+
+    /// Makes the content and the length of the file durable.
+    fn sync_all(&self) -> impl Future<Output = io::Result<()>>;
+}
+
+/// An asynchronous file system: the methods of [`FileSystem`], each returning a future. See the
+/// [module documentation](self) for the contract; a type that implements this does not implement [`FileSystem`].
+///
+/// The futures are not required to be `Send`: those of [`PoolFs`] are, and an implementation for a runtime that keeps
+/// a task on one thread may return futures that are not.
+pub trait AsyncFileSystem: FsBase<File: AsyncFileHandle> {
+    /// Opens the file at `path`.
+    fn open(&self, path: &Path, mode: OpenMode) -> impl Future<Output = io::Result<Self::File>>;
+
+    /// Reads the whole file at `path`.
+    fn read(&self, path: &Path) -> impl Future<Output = io::Result<Vec<u8>>>;
+
+    /// Renames `from` to `to`, replacing `to` atomically if it exists.
+    fn rename(&self, from: &Path, to: &Path) -> impl Future<Output = io::Result<()>>;
+
+    /// Removes the file at `path`. Fails with [`io::ErrorKind::NotFound`] if there is none.
+    fn remove_file(&self, path: &Path) -> impl Future<Output = io::Result<()>>;
+
+    /// Creates the directory `path` and its missing parents. Succeeds if it exists already.
+    fn create_dir_all(&self, path: &Path) -> impl Future<Output = io::Result<()>>;
+
+    /// The names (not the paths) of the entries of `dir`, in any order.
+    fn read_dir(&self, dir: &Path) -> impl Future<Output = io::Result<Vec<OsString>>>;
+
+    /// The length and identity of what is at `path`; `Ok(None)` if nothing is there.
+    fn stat(&self, path: &Path) -> impl Future<Output = io::Result<Option<FileStat>>>;
+
+    /// Makes the renames and creations in `dir` durable. Does nothing where the operating system cannot sync a
+    /// directory.
+    fn sync_dir(&self, dir: &Path) -> impl Future<Output = io::Result<()>>;
 }
 
 /// The file system of the operating system, through `std::fs`. The default of a [`Store`](crate::Store).
@@ -183,9 +255,11 @@ impl FileHandle for StdFile {
     }
 }
 
-impl FileSystem for StdFs {
+impl FsBase for StdFs {
     type File = StdFile;
+}
 
+impl FileSystem for StdFs {
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<StdFile> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
@@ -235,6 +309,179 @@ impl FileSystem for StdFs {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// PoolFs
+
+/// Worker threads of the pool that [`PoolFs::default`] uses.
+const DEFAULT_POOL_THREADS: usize = 2;
+
+/// One call of [`StdFs`] or [`StdFile`], with its arguments and the completer of its result: what the pool of a
+/// [`PoolFs`] runs.
+enum FsJob {
+    Open { path: PathBuf, mode: OpenMode, done: Completer<io::Result<StdFile>> },
+    Read { path: PathBuf, done: Completer<io::Result<Vec<u8>>> },
+    Rename { from: PathBuf, to: PathBuf, done: Completer<io::Result<()>> },
+    RemoveFile { path: PathBuf, done: Completer<io::Result<()>> },
+    CreateDirAll { path: PathBuf, done: Completer<io::Result<()>> },
+    ReadDir { dir: PathBuf, done: Completer<io::Result<Vec<OsString>>> },
+    Stat { path: PathBuf, done: Completer<io::Result<Option<FileStat>>> },
+    SyncDir { dir: PathBuf, done: Completer<io::Result<()>> },
+    ReadExactAt { file: Arc<StdFile>, offset: u64, buf: Vec<u8>, done: Completer<io::Result<Vec<u8>>> },
+    WriteAllAt { file: Arc<StdFile>, offset: u64, data: Vec<u8>, done: Completer<io::Result<Vec<u8>>> },
+    FileStat { file: Arc<StdFile>, done: Completer<io::Result<FileStat>> },
+    SetLen { file: Arc<StdFile>, len: u64, done: Completer<io::Result<()>> },
+    SyncAll { file: Arc<StdFile>, done: Completer<io::Result<()>> },
+}
+
+impl PoolJob for FsJob {
+    fn run(self) {
+        match self {
+            FsJob::Open { path, mode, done } => done.complete(StdFs.open(&path, mode)),
+            FsJob::Read { path, done } => done.complete(StdFs.read(&path)),
+            FsJob::Rename { from, to, done } => done.complete(StdFs.rename(&from, &to)),
+            FsJob::RemoveFile { path, done } => done.complete(StdFs.remove_file(&path)),
+            FsJob::CreateDirAll { path, done } => done.complete(StdFs.create_dir_all(&path)),
+            FsJob::ReadDir { dir, done } => done.complete(StdFs.read_dir(&dir)),
+            FsJob::Stat { path, done } => done.complete(StdFs.stat(&path)),
+            FsJob::SyncDir { dir, done } => done.complete(StdFs.sync_dir(&dir)),
+            FsJob::ReadExactAt { file, offset, buf, done } => done.complete(file.read_exact_at(offset, buf)),
+            FsJob::WriteAllAt { file, offset, data, done } => done.complete(file.write_all_at(offset, data)),
+            FsJob::FileStat { file, done } => done.complete(file.stat()),
+            FsJob::SetLen { file, len, done } => done.complete(file.set_len(len)),
+            FsJob::SyncAll { file, done } => done.complete(file.sync_all()),
+        }
+    }
+
+    pool_job_lanes!(FsJob);
+}
+
+/// Runs the job that `job` makes on `pool` and waits for its result. Nothing is submitted before the first poll.
+async fn run_on<T: Send>(pool: &BlockingPool<FsJob>, job: impl FnOnce(Completer<io::Result<T>>) -> FsJob) -> io::Result<T> {
+    let (done, result) = completion();
+    pool.submit(job(done));
+    match result.await {
+        Ok(result) => result,
+        // the job was dropped without completing: it panicked, which no call of `std::fs` is expected to do
+        Err(Abandoned) => Err(io::Error::other("the I/O worker stopped")),
+    }
+}
+
+/// The file system of the operating system for asynchronous code: each call runs the same `std::fs` call as [`StdFs`]
+/// on a pool of blocking threads and returns a future of its result. It needs no async runtime and works with any.
+///
+/// - [`PoolFs::default`] uses one pool for the whole process, with 2 threads. [`PoolFs::with_threads`] makes a pool of
+///   its own. A clone uses the pool of its original.
+/// - No thread is started before the first call is awaited. The threads are named `logsquash-io-<n>`. They sleep
+///   while there is nothing to do; those of a pool made by `with_threads` exit when the last `PoolFs` and the last
+///   file of that pool are dropped, after the calls already started.
+/// - The futures are `Send`. A call starts when its future is first polled. Dropping the future after that does not
+///   stop the call: it still runs, and its result is dropped.
+/// - A thread that awaits a call keeps a lane of the pool's queue until the thread ends, and a pool has 32 lanes. The
+///   calls of a thread that finds no lane free run on that thread itself, blocking it, and so does every call if the
+///   operating system gives the pool no thread.
+#[derive(Clone, Debug)]
+pub struct PoolFs {
+    pool: BlockingPool<FsJob>,
+}
+
+/// An open file of [`PoolFs`]. The file closes when this is dropped and the calls already started on it are done.
+#[derive(Debug)]
+pub struct PoolFile {
+    /// Shared with the jobs that run on the file.
+    file: Arc<StdFile>,
+    pool: BlockingPool<FsJob>,
+}
+
+impl PoolFs {
+    /// A file system with a pool of its own of `threads` threads (clamped to 1 to 64).
+    pub fn with_threads(threads: usize) -> Self {
+        Self { pool: BlockingPool::new(threads) }
+    }
+}
+
+impl Default for PoolFs {
+    /// The file system on the pool that the whole process shares: 2 threads, started by the first call and never
+    /// stopped.
+    fn default() -> Self {
+        static POOL: OnceLock<BlockingPool<FsJob>> = OnceLock::new();
+        Self { pool: POOL.get_or_init(|| BlockingPool::new(DEFAULT_POOL_THREADS)).clone() }
+    }
+}
+
+impl FsBase for PoolFs {
+    type File = PoolFile;
+}
+
+impl AsyncFileSystem for PoolFs {
+    async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<PoolFile> {
+        let path = path.to_path_buf();
+        let file = run_on(&self.pool, |done| FsJob::Open { path, mode, done }).await?;
+        Ok(PoolFile { file: Arc::new(file), pool: self.pool.clone() })
+    }
+
+    async fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let path = path.to_path_buf();
+        run_on(&self.pool, |done| FsJob::Read { path, done }).await
+    }
+
+    async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (from.to_path_buf(), to.to_path_buf());
+        run_on(&self.pool, |done| FsJob::Rename { from, to, done }).await
+    }
+
+    async fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let path = path.to_path_buf();
+        run_on(&self.pool, |done| FsJob::RemoveFile { path, done }).await
+    }
+
+    async fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        let path = path.to_path_buf();
+        run_on(&self.pool, |done| FsJob::CreateDirAll { path, done }).await
+    }
+
+    async fn read_dir(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        let dir = dir.to_path_buf();
+        run_on(&self.pool, |done| FsJob::ReadDir { dir, done }).await
+    }
+
+    async fn stat(&self, path: &Path) -> io::Result<Option<FileStat>> {
+        let path = path.to_path_buf();
+        run_on(&self.pool, |done| FsJob::Stat { path, done }).await
+    }
+
+    async fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        let dir = dir.to_path_buf();
+        run_on(&self.pool, |done| FsJob::SyncDir { dir, done }).await
+    }
+}
+
+impl AsyncFileHandle for PoolFile {
+    async fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> io::Result<Vec<u8>> {
+        let file = self.file.clone();
+        run_on(&self.pool, |done| FsJob::ReadExactAt { file, offset, buf, done }).await
+    }
+
+    async fn write_all_at(&self, offset: u64, data: Vec<u8>) -> io::Result<Vec<u8>> {
+        let file = self.file.clone();
+        run_on(&self.pool, |done| FsJob::WriteAllAt { file, offset, data, done }).await
+    }
+
+    async fn stat(&self) -> io::Result<FileStat> {
+        let file = self.file.clone();
+        run_on(&self.pool, |done| FsJob::FileStat { file, done }).await
+    }
+
+    async fn set_len(&self, len: u64) -> io::Result<()> {
+        let file = self.file.clone();
+        run_on(&self.pool, |done| FsJob::SetLen { file, len, done }).await
+    }
+
+    async fn sync_all(&self) -> io::Result<()> {
+        let file = self.file.clone();
+        run_on(&self.pool, |done| FsJob::SyncAll { file, done }).await
+    }
+}
+
 /// Whether something is at `path`.
 pub(crate) fn exists<F: FileSystem>(fs: &F, path: &Path) -> Result<bool> {
     Ok(fs.stat(path)?.is_some())
@@ -263,6 +510,8 @@ pub(crate) fn write_file_atomically<F: FileSystem>(fs: &F, path: &Path, bytes: V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gate::tests::block_on;
+    use std::task::{Context, Waker};
 
     #[test]
     fn std_fs_reads_and_writes_at_offsets() {
@@ -337,5 +586,171 @@ mod tests {
         assert_eq!(StdFs.remove_file(&sub.join("b")).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(StdFs.read_dir(&sub).unwrap().is_empty());
         assert!(StdFs.read_dir(&sub.join("missing")).is_err());
+    }
+
+    /// One sequence of calls, written once for both sets of traits: `$call!` is `now!` for a blocking file system and
+    /// `awaited!` for an asynchronous one. It gives what the calls returned, as text: bytes, lengths, sorted listings
+    /// and the kinds of the errors.
+    macro_rules! transcript {
+        ($fs:expr, $dir:expr, $call:ident) => {{
+            let (fs, dir) = ($fs, $dir);
+            let mut seen: Vec<String> = Vec::new();
+            let mut see = |what: &str, value: String| seen.push(format!("{what}: {value}"));
+            let kind = |e: io::Error| format!("{:?}", e.kind());
+            let (sub, a, b) = (dir.join("x").join("y"), dir.join("x").join("y").join("a"), dir.join("x").join("y").join("b"));
+
+            see("stat of a missing directory", format!("{:?}", $call!(fs.stat(&sub)).unwrap()));
+            see("read_dir of a missing directory", kind($call!(fs.read_dir(&sub)).unwrap_err()));
+            $call!(fs.create_dir_all(&sub)).unwrap();
+            $call!(fs.create_dir_all(&sub)).unwrap();
+            see("open a missing file", kind($call!(fs.open(&a, OpenMode::Read)).map(drop).unwrap_err()));
+            see("read a missing file", kind($call!(fs.read(&a)).unwrap_err()));
+            see("remove a missing file", kind($call!(fs.remove_file(&a)).unwrap_err()));
+            see("rename a missing file", kind($call!(fs.rename(&a, &b)).unwrap_err()));
+
+            let file = $call!(fs.open(&a, OpenMode::CreateNew)).unwrap();
+            see("create again", kind($call!(fs.open(&a, OpenMode::CreateNew)).map(drop).unwrap_err()));
+            see("write returns its buffer", format!("{:?}", $call!(file.write_all_at(0, b"hello world".to_vec())).unwrap()));
+            $call!(file.write_all_at(6, b"there".to_vec())).unwrap();
+            $call!(file.write_all_at(13, b"!".to_vec())).unwrap();
+            $call!(file.sync_all()).unwrap();
+            see("read at 6", format!("{:?}", $call!(file.read_exact_at(6, vec![0; 5])).unwrap()));
+            see("read nothing at the end", format!("{:?}", $call!(file.read_exact_at(14, Vec::new())).unwrap()));
+            see("read past the end", kind($call!(file.read_exact_at(10, vec![0; 5])).unwrap_err()));
+            see("whole file", format!("{:?}", $call!(fs.read(&a)).unwrap()));
+            let stat = $call!(file.stat()).unwrap();
+            see("length", stat.len.to_string());
+            see("the path is the open file", (Some(stat) == $call!(fs.stat(&a)).unwrap()).to_string());
+            $call!(file.set_len(5)).unwrap();
+            see("length after set_len", $call!(file.stat()).unwrap().len.to_string());
+            see("whole file after set_len", format!("{:?}", $call!(fs.read(&a)).unwrap()));
+
+            let read_only = $call!(fs.open(&a, OpenMode::Read)).unwrap();
+            see("write to a file opened for reading fails", $call!(read_only.write_all_at(0, b"no".to_vec())).is_err().to_string());
+            drop(read_only);
+            $call!($call!(fs.open(&a, OpenMode::Write)).unwrap().write_all_at(1, b"E".to_vec())).unwrap();
+            see("Write keeps the content", format!("{:?}", $call!(fs.read(&a)).unwrap()));
+            let created = $call!(fs.open(&b, OpenMode::Create)).unwrap();
+            $call!(created.write_all_at(0, b"second file".to_vec())).unwrap();
+            drop(created);
+            let created = $call!(fs.open(&b, OpenMode::Create)).unwrap();
+            see("Create truncates", $call!(created.stat()).unwrap().len.to_string());
+            $call!(created.write_all_at(0, b"b".to_vec())).unwrap();
+            see("another file, another identity", (cfg!(unix) && $call!(created.stat()).unwrap().id == stat.id).to_string());
+
+            let mut names = $call!(fs.read_dir(&sub)).unwrap();
+            names.sort();
+            see("names", format!("{names:?}"));
+            $call!(fs.rename(&a, &b)).unwrap();
+            $call!(fs.sync_dir(&sub)).unwrap();
+            see("names after the rename", format!("{:?}", $call!(fs.read_dir(&sub)).unwrap()));
+            see("the renamed file", format!("{:?}", $call!(fs.read(&b)).unwrap()));
+            see("the replaced file, still open", format!("{:?}", $call!(created.read_exact_at(0, vec![0; 1])).unwrap()));
+            see("the renamed file, still open", format!("{:?}", $call!(file.read_exact_at(0, vec![0; 5])).unwrap()));
+            $call!(fs.remove_file(&b)).unwrap();
+            see("names after the removal", format!("{:?}", $call!(fs.read_dir(&sub)).unwrap()));
+            see("stat of a removed file", format!("{:?}", $call!(fs.stat(&b)).unwrap()));
+            see("sync of a missing directory", $call!(fs.sync_dir(&sub.join("missing"))).is_err().to_string());
+            seen
+        }};
+    }
+
+    macro_rules! now {
+        ($call:expr) => {
+            $call
+        };
+    }
+
+    macro_rules! awaited {
+        ($call:expr) => {
+            $call.await
+        };
+    }
+
+    #[test]
+    fn pool_fs_matches_std_fs() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected: Vec<String> = transcript!(&StdFs, dir.path().join("std"), now);
+        assert!(expected.contains(&"read past the end: UnexpectedEof".to_owned()), "{expected:#?}");
+        assert!(expected.contains(&"create again: AlreadyExists".to_owned()), "{expected:#?}");
+        assert!(expected.contains(&"whole file: [104, 101, 108, 108, 111, 32, 116, 104, 101, 114, 101, 0, 0, 33]".to_owned()));
+        assert_eq!(expected.len(), 28, "{expected:#?}");
+
+        // the pool of the process, and a pool of one thread that goes with its file system
+        let shared = PoolFs::default();
+        let (seen, waits) = block_on(async { transcript!(&shared, dir.path().join("shared"), awaited) });
+        assert_eq!(seen, expected);
+        assert!(waits > 0, "the calls ran on another thread");
+        let owned = PoolFs::with_threads(1);
+        let (seen, _) = block_on(async { transcript!(&owned, dir.path().join("owned"), awaited) });
+        assert_eq!(seen, expected);
+        // a clone uses the same pool, from any thread
+        let clone = owned.clone();
+        let other = dir.path().join("clone");
+        let seen = std::thread::spawn(move || block_on(async { transcript!(&clone, other, awaited) }).0).join().unwrap();
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn pool_fs_runs_many_calls_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = PoolFs::with_threads(3);
+        let tasks: Vec<_> = (0..8u8)
+            .map(|task| {
+                let (fs, path) = (fs.clone(), dir.path().join(format!("f{task}")));
+                std::thread::spawn(move || {
+                    block_on(async {
+                        let file = fs.open(&path, OpenMode::CreateNew).await.unwrap();
+                        for at in 0..50u64 {
+                            file.write_all_at(at, vec![task; 1]).await.unwrap();
+                        }
+                        assert_eq!(file.read_exact_at(0, vec![0; 50]).await.unwrap(), vec![task; 50]);
+                        // a call that was started and then dropped still runs; one never polled does not
+                        let mut started = std::pin::pin!(file.write_all_at(50, vec![task; 1]));
+                        let waker = Waker::noop();
+                        let _ = started.as_mut().poll(&mut Context::from_waker(waker));
+                        drop(file.write_all_at(51, vec![task; 1]));
+                    });
+                })
+            })
+            .collect();
+        tasks.into_iter().for_each(|t| t.join().unwrap());
+        for task in 0..8u8 {
+            let path = dir.path().join(format!("f{task}"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            // the dropped call ends by itself
+            while StdFs.read(&path).unwrap().len() < 51 {
+                assert!(std::time::Instant::now() < deadline, "a started call was not run");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(StdFs.read(&path).unwrap(), vec![task; 51]);
+        }
+    }
+
+    #[test]
+    fn pool_fs_futures_are_send() {
+        fn is_send<T: Send>(_: &T) {}
+        fn is_send_and_sync<T: Send + Sync + 'static>() {}
+        is_send_and_sync::<PoolFs>();
+        is_send_and_sync::<PoolFile>();
+        let dir = tempfile::tempdir().unwrap();
+        let (fs, path) = (PoolFs::with_threads(1), dir.path().join("a"));
+        is_send(&fs.read(&path));
+        is_send(&fs.rename(&path, &path));
+        is_send(&fs.remove_file(&path));
+        is_send(&fs.create_dir_all(&path));
+        is_send(&fs.read_dir(&path));
+        is_send(&AsyncFileSystem::stat(&fs, &path));
+        is_send(&fs.sync_dir(&path));
+        let open = fs.open(&path, OpenMode::CreateNew);
+        is_send(&open);
+        let file = block_on(open).0.unwrap();
+        is_send(&file.read_exact_at(0, Vec::new()));
+        is_send(&file.write_all_at(0, Vec::new()));
+        is_send(&file.stat());
+        is_send(&file.set_len(0));
+        is_send(&file.sync_all());
+        // none of the futures above was polled: nothing but the open ran
+        assert_eq!(StdFs.read_dir(dir.path()).unwrap(), ["a"]);
     }
 }

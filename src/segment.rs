@@ -13,7 +13,7 @@ use crate::codec::{Reader, Writer};
 use crate::dataframe::{Inner, decode_value};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
-use crate::fs::{FileHandle, FileStat, FileSystem, OpenMode};
+use crate::fs::{FileHandle, FileStat, FileSystem, FsBase, OpenMode};
 use crate::schema::Schema;
 use crate::snapshot::{Snapshot, SnapshotOption};
 use crate::types::OwnedValue;
@@ -246,19 +246,19 @@ impl ColumnData {
 
 /// An open segment file shared by the pool and the reads that use it. Dropping it closes the file. Reads are
 /// positional, so any number of them use the handle at once.
-struct Handle<F: FileSystem> {
+struct Handle<F: FsBase> {
     file: F::File,
     live: Arc<AtomicUsize>,
 }
 
-impl<F: FileSystem> Drop for Handle<F> {
+impl<F: FsBase> Drop for Handle<F> {
     fn drop(&mut self) {
         self.live.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 /// The place of one segment reader in its [`FilePool`].
-struct ReaderSlot<F: FileSystem> {
+struct ReaderSlot<F: FsBase> {
     /// The open file of the reader; empty after the pool closed it. Stored by any thread that opens the file
     /// (`FilePool::insert`) or closes it (`FilePool::close`), with no exclusion: each is one atomic swap, and whatever
     /// order they come in, a file that was swapped out closes when the last read that uses it ends.
@@ -276,7 +276,7 @@ struct ReaderSlot<F: FileSystem> {
 /// of open files can exceed the limit by the reads in progress and by the threads that are opening a file at that
 /// moment, and two threads that open at once may close two files where one would do. When they are done at most
 /// `limit` files stay open.
-pub(crate) struct FilePool<F: FileSystem> {
+pub(crate) struct FilePool<F: FsBase> {
     /// Most files kept open (at least 1).
     limit: AtomicUsize,
     /// Counter of uses, for least-recently-used eviction.
@@ -292,7 +292,7 @@ pub(crate) struct FilePool<F: FileSystem> {
     readers: Snapshot<Vec<Weak<ReaderSlot<F>>>>,
 }
 
-impl<F: FileSystem> FilePool<F> {
+impl<F: FsBase> FilePool<F> {
     pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             limit: AtomicUsize::new(limit.max(1)),
@@ -381,7 +381,7 @@ impl<F: FileSystem> FilePool<F> {
 /// the sum of what was stored since the cells were last emptied; when it would pass `cache_limit`, every cell is
 /// emptied (the policy of the locked cache it replaces). Threads that insert and empty at the same moment can leave
 /// the sum off by the blocks they hold, so the limit is a target that is passed by at most a block per reading thread.
-pub(crate) struct SegmentReader<F: FileSystem> {
+pub(crate) struct SegmentReader<F: FsBase> {
     fs: F,
     path: PathBuf,
     /// What identified the file when it was opened, checked when it is opened again.
@@ -397,7 +397,7 @@ pub(crate) struct SegmentReader<F: FileSystem> {
     cache_limit: usize,
 }
 
-impl<F: FileSystem> Drop for SegmentReader<F> {
+impl<F: FsBase> Drop for SegmentReader<F> {
     fn drop(&mut self) {
         self.pool.close(&self.slot);
     }

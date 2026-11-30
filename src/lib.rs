@@ -8,6 +8,9 @@
 //! the design.
 
 #![deny(unsafe_code)]
+// A lock guard that lives across an `.await` blocks every other user of the lock for as long as the task is suspended,
+// and deadlocks a runtime whose other tasks want the lock on the same thread. The gates are made to be held there.
+#![deny(clippy::await_holding_lock)]
 #![allow(clippy::module_name_repetitions)]
 
 pub mod cell;
@@ -31,6 +34,13 @@ pub(crate) mod pending;
 #[cfg(not(feature = "mmap"))]
 #[path = "pending_stub.rs"]
 pub(crate) mod pending;
+// The loom models (`tests/loom_pool.rs`, built with `--cfg gk_loom` only) reach the completion and the sleepers word
+// through this path. It is no part of the API.
+#[cfg(gk_loom)]
+#[doc(hidden)]
+pub mod pool;
+#[cfg(not(gk_loom))]
+pub(crate) mod pool;
 pub mod query;
 pub mod schema;
 pub(crate) mod segment;
@@ -46,7 +56,7 @@ pub mod words;
 pub use dataframe::{DataFrame, DataFrameOptions, Rows};
 pub use dictionary::{ENTRY_COST_BYTES, xxh3};
 pub use error::{Error, Result};
-pub use fs::{FileHandle, FileStat, FileSystem, OpenMode, StdFile, StdFs};
+pub use fs::{AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode, PoolFile, PoolFs, StdFile, StdFs};
 pub use query::{Filter, OrderBy, Page, PageResult, Query};
 pub use schema::{Column, ColumnFlags, Schema};
 pub use splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter};
