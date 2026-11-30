@@ -1,0 +1,5 @@
+# Pin the toolchain so every machine and every agent builds with the same compiler, formatter and lints.
+# This is not the minimum supported version (Cargo.toml rust-version): check that with `cargo +1.85 check`.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]

@@ -5,6 +5,8 @@ is `adaptif-gatotkaca-logsquash`; the Rust import is `adaptif_gatotkaca_logsquas
 `Schema`, `Query`. It is a library: it has no server, CLI or web UI. Run `cargo run --release --example quickstart` to
 see the whole flow.
 
+Changing this crate itself? Also read `CLAUDE.md` in the repository: it holds the rules for contributors.
+
 ## 1. Mental model
 
 - A **Store** is a folder for one day or period. It holds one or more **Frames** (tables with a fixed schema) that
