@@ -13,12 +13,15 @@ use crate::codec::{Reader, Writer};
 use crate::dataframe::{Inner, decode_value};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
-use crate::fs::{FileHandle, FileStat, FileSystem, FsBase, OpenMode};
+use crate::fs::{AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode};
+use crate::maybe::io_impl;
+use crate::query::RowSource;
 use crate::schema::Schema;
 use crate::snapshot::{Snapshot, SnapshotOption};
 use crate::types::OwnedValue;
 use crate::words::Words;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -32,7 +35,7 @@ pub(crate) const DEFAULT_CACHE_BYTES: usize = 32 << 20;
 pub(crate) const DEFAULT_MAX_OPEN_SEGMENTS: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
-struct BlockRef {
+pub(crate) struct BlockRef {
     offset: u64,
     comp_len: u32,
     raw_len: u32,
@@ -48,7 +51,7 @@ struct ColumnBlock {
 }
 
 #[derive(Debug)]
-struct Index {
+pub(crate) struct Index {
     rows: u64,
     block_rows: u32,
     columns: u32,
@@ -171,7 +174,7 @@ impl SegmentInput for Inner {
 }
 
 /// The bytes of the segment file of the buffered rows of a dataframe. It does no I/O: the caller writes them with
-/// [`crate::fs::write_new_file`].
+/// [`FsExt::write_new_file`](crate::fs::FsExt::write_new_file).
 pub(crate) fn encode_segment(data: &impl SegmentInput, options: WriteOptions) -> Result<Vec<u8>> {
     let mut writer = BlockWriter { out: MAGIC.to_vec(), level: options.zstd_level };
 
@@ -233,7 +236,7 @@ pub(crate) fn encode_segment(data: &impl SegmentInput, options: WriteOptions) ->
 }
 
 /// Decoded cells of one column block.
-struct ColumnData {
+pub(crate) struct ColumnData {
     cells: Vec<u64>,
     nulls: Option<Vec<u8>>,
 }
@@ -246,7 +249,7 @@ impl ColumnData {
 
 /// An open segment file shared by the pool and the reads that use it. Dropping it closes the file. Reads are
 /// positional, so any number of them use the handle at once.
-struct Handle<F: FsBase> {
+pub(crate) struct Handle<F: FsBase> {
     file: F::File,
     live: Arc<AtomicUsize>,
 }
@@ -381,6 +384,10 @@ impl<F: FsBase> FilePool<F> {
 /// the sum of what was stored since the cells were last emptied; when it would pass `cache_limit`, every cell is
 /// emptied (the policy of the locked cache it replaces). Threads that insert and empty at the same moment can leave
 /// the sum off by the blocks they hold, so the limit is a target that is passed by at most a block per reading thread.
+///
+/// The rows are read through [`SegmentRows`]. With a blocking file system the reader itself is the source of the rows
+/// and reads a block that is not cached; with an asynchronous one the rows are read from a [`Pinned`]
+/// (`with_blocks`).
 pub(crate) struct SegmentReader<F: FsBase> {
     fs: F,
     path: PathBuf,
@@ -395,6 +402,9 @@ pub(crate) struct SegmentReader<F: FsBase> {
     heap: Box<[SnapshotOption<Vec<u8>>]>,
     cached_bytes: AtomicUsize,
     cache_limit: usize,
+    /// How often the rows were evaluated over pinned blocks (every round of every `with_blocks`).
+    #[cfg(test)]
+    pub(crate) evaluations: AtomicU64,
 }
 
 impl<F: FsBase> Drop for SegmentReader<F> {
@@ -403,25 +413,107 @@ impl<F: FsBase> Drop for SegmentReader<F> {
     }
 }
 
-impl<F: FileSystem> SegmentReader<F> {
+/// The cells of a column block, from the bytes of the block (`rows` rows).
+fn decode_column(raw: &[u8], rows: usize) -> Result<ColumnData> {
+    let (&flags, rest) = raw.split_first().ok_or(Error::Corrupt("empty column block"))?;
+    let bitmap_len = if flags == 1 { rows.div_ceil(8) } else { 0 };
+    if flags > 1 || rest.len() != bitmap_len + 8 * rows {
+        return Err(Error::Corrupt("column block size"));
+    }
+    let (bitmap, planes) = rest.split_at(bitmap_len);
+    let mut cells = vec![0u64; rows];
+    for (plane, bytes) in planes.chunks(rows.max(1)).enumerate().take(8) {
+        for (cell, &byte) in cells.iter_mut().zip(bytes) {
+            *cell |= u64::from(byte) << (8 * plane);
+        }
+    }
+    Ok(ColumnData { cells, nulls: (flags == 1).then(|| bitmap.to_vec()) })
+}
+
+impl<F: FsBase> SegmentReader<F> {
+    /// Sets how many bytes of decoded blocks the reader may keep (default 32 MiB).
+    pub(crate) fn with_cache_limit(mut self, bytes: usize) -> Self {
+        self.cache_limit = bytes;
+        self
+    }
+
+    /// Number of rows.
+    pub(crate) fn rows(&self) -> u64 {
+        self.index.rows
+    }
+
+    /// Column blocks and row-heap blocks of the segment.
+    #[cfg(test)]
+    pub(crate) fn block_count(&self) -> usize {
+        self.index.column_blocks.len() + self.index.heap_blocks.len()
+    }
+
+    /// Smallest and largest non-null cell of a column in a block, and the number of non-null cells.
+    #[cfg(test)]
+    pub(crate) fn column_block_stats(&self, block: u64, column: usize) -> (u64, u64, u32) {
+        let cb = &self.index.column_blocks[block as usize * self.index.columns as usize + column];
+        (cb.min, cb.max, cb.non_null)
+    }
+
+    /// The bytes of a block from what was read of the file: checked and decompressed.
+    fn unpack(block: &BlockRef, comp: &[u8]) -> Result<Vec<u8>> {
+        if xxh3(comp, 0) != block.checksum {
+            return Err(Error::Corrupt("block checksum"));
+        }
+        zstd::bulk::decompress(comp, block.raw_len as usize).map_err(|_| Error::Corrupt("block does not decompress"))
+    }
+
+    /// Keeps a decoded block for reuse (see the type's documentation for the policy).
+    fn remember<T>(&self, slot: &SnapshotOption<T>, value: Arc<T>, size: usize) {
+        if self.cached_bytes.load(Ordering::Relaxed) + size > self.cache_limit {
+            // only the cells that hold something: emptying a cell costs more than looking at it
+            self.columns.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
+            self.heap.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
+            self.cached_bytes.store(0, Ordering::Relaxed);
+        }
+        self.cached_bytes.fetch_add(size, Ordering::Relaxed);
+        slot.store_arc(value);
+    }
+
+    /// Decodes the column block at `at` (`block * columns + column`) from its bytes and keeps it for reuse.
+    fn keep_column(&self, at: usize, raw: &[u8]) -> Result<Arc<ColumnData>> {
+        let block_rows = u64::from(self.index.block_rows);
+        let block = (at / self.index.columns as usize) as u64;
+        let rows = (self.index.rows - block * block_rows).min(block_rows) as usize;
+        let data = Arc::new(decode_column(raw, rows)?);
+        let size = data.cells.len() * 8 + data.nulls.as_ref().map_or(0, Vec::len);
+        self.remember(&self.columns[at], Arc::clone(&data), size);
+        Ok(data)
+    }
+
+    /// Keeps the bytes of the row-heap block `index` for reuse.
+    fn keep_heap(&self, index: usize, raw: Vec<u8>) -> Arc<Vec<u8>> {
+        let data = Arc::new(raw);
+        self.remember(&self.heap[index], Arc::clone(&data), data.len());
+        data
+    }
+}
+
+io_impl! {
+impl<F> SegmentReader<F>, async pub(crate) trait SegmentReaderAsync {
     /// Opens a segment and verifies its header, footer and index. Its file stays open in `pool` until evicted.
     pub(crate) fn open(fs: &F, path: &Path, columns: usize, pool: &Arc<FilePool<F>>) -> Result<Self> {
-        let file = fs.open(path, OpenMode::Read)?;
-        let file_id = file.stat()?;
+        let file = aw!(fs.open(path, OpenMode::Read))?;
+        let file_id = aw!(file.stat())?;
         let len = file_id.len;
         if len < MAGIC.len() as u64 + FOOTER_LEN {
             return Err(Error::Corrupt("segment file is too short"));
         }
-        if file.read_exact_at(0, vec![0u8; MAGIC.len()])? != MAGIC {
+        if aw!(file.read_exact_at(0, vec![0u8; MAGIC.len()]))? != MAGIC {
             return Err(Error::Corrupt("segment magic"));
         }
-        let footer = file.read_exact_at(len - FOOTER_LEN, vec![0u8; FOOTER_LEN as usize])?;
+        let footer = aw!(file.read_exact_at(len - FOOTER_LEN, vec![0u8; FOOTER_LEN as usize]))?;
         let mut r = Reader::new(&footer);
         let (offset, comp_len, raw_len, checksum) = (r.u64()?, r.u32()?, r.u32()?, r.u64()?);
         if r.take(8)? != FOOTER_MAGIC || offset.checked_add(u64::from(comp_len)) != Some(len - FOOTER_LEN) {
             return Err(Error::Corrupt("segment footer"));
         }
-        let comp = file.read_exact_at(offset, vec![0u8; comp_len as usize])?;
+        let comp = aw!(file.read_exact_at(offset, vec![0u8; comp_len as usize]))?;
         if xxh3(&comp, 0) != checksum {
             return Err(Error::Corrupt("segment index checksum"));
         }
@@ -442,6 +534,8 @@ impl<F: FileSystem> SegmentReader<F> {
             index,
             cached_bytes: AtomicUsize::new(0),
             cache_limit: DEFAULT_CACHE_BYTES,
+            #[cfg(test)]
+            evaluations: AtomicU64::new(0),
         })
     }
 
@@ -451,8 +545,8 @@ impl<F: FileSystem> SegmentReader<F> {
         if let Some(handle) = self.pool.get(&self.slot) {
             return Ok(handle);
         }
-        let file = self.fs.open(&self.path, OpenMode::Read)?;
-        if file.stat()? != self.file_id {
+        let file = aw!(self.fs.open(&self.path, OpenMode::Read))?;
+        if aw!(file.stat())? != self.file_id {
             return Err(Error::Io(std::io::Error::other("segment file was replaced while the store was open")));
         }
         Ok(self.pool.insert(&self.slot, file))
@@ -461,91 +555,50 @@ impl<F: FileSystem> SegmentReader<F> {
     /// Reads and checks every block of the segment.
     pub(crate) fn verify(&self) -> Result<()> {
         for entry in &self.index.column_blocks {
-            self.read_block(&entry.block)?;
+            aw!(self.read_block(&entry.block))?;
         }
         for (_, block) in &self.index.heap_blocks {
-            self.read_block(block)?;
+            aw!(self.read_block(block))?;
         }
         Ok(())
     }
 
-    /// Sets how many bytes of decoded blocks the reader may keep (default 32 MiB).
-    pub(crate) fn with_cache_limit(mut self, bytes: usize) -> Self {
-        self.cache_limit = bytes;
-        self
-    }
-
-    /// Number of rows.
-    pub(crate) fn rows(&self) -> u64 {
-        self.index.rows
-    }
-
-    /// Smallest and largest non-null cell of a column in a block, and the number of non-null cells.
-    #[cfg(test)]
-    pub(crate) fn column_block_stats(&self, block: u64, column: usize) -> (u64, u64, u32) {
-        let cb = &self.index.column_blocks[block as usize * self.index.columns as usize + column];
-        (cb.min, cb.max, cb.non_null)
-    }
-
     fn read_block(&self, block: &BlockRef) -> Result<Vec<u8>> {
         // the handle keeps the file open for this read, whatever the pool does meanwhile
-        let comp = self.handle()?.file.read_exact_at(block.offset, vec![0u8; block.comp_len as usize])?;
-        if xxh3(&comp, 0) != block.checksum {
-            return Err(Error::Corrupt("block checksum"));
-        }
-        zstd::bulk::decompress(&comp, block.raw_len as usize).map_err(|_| Error::Corrupt("block does not decompress"))
+        let handle = aw!(self.handle())?;
+        let comp = aw!(handle.file.read_exact_at(block.offset, vec![0u8; block.comp_len as usize]))?;
+        Self::unpack(block, &comp)
     }
 
-    /// Keeps a decoded block for reuse (see the type's documentation for the policy).
-    fn remember<T>(&self, slot: &SnapshotOption<T>, value: Arc<T>, size: usize) {
-        if self.cached_bytes.load(Ordering::Relaxed) + size > self.cache_limit {
-            // only the cells that hold something: emptying a cell costs more than looking at it
-            self.columns.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
-            self.heap.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
-            self.cached_bytes.store(0, Ordering::Relaxed);
-        }
-        self.cached_bytes.fetch_add(size, Ordering::Relaxed);
-        slot.store_arc(value);
+    /// Reads the column block at `at` (`block * columns + column`) from the file and keeps it for reuse.
+    fn load_column(&self, at: usize) -> Result<Arc<ColumnData>> {
+        let raw = aw!(self.read_block(&self.index.column_blocks[at].block))?;
+        self.keep_column(at, &raw)
     }
 
-    fn column_data(&self, block: u64, column: u32) -> Result<Arc<ColumnData>> {
-        let at = block as usize * self.index.columns as usize + column as usize;
-        if let Some(data) = self.columns[at].load() {
-            return Ok(data);
-        }
-        let entry = &self.index.column_blocks[at];
-        let raw = self.read_block(&entry.block)?;
-        let n = (self.index.rows - block * u64::from(self.index.block_rows)).min(u64::from(self.index.block_rows)) as usize;
-        let (&flags, rest) = raw.split_first().ok_or(Error::Corrupt("empty column block"))?;
-        let bitmap_len = if flags == 1 { n.div_ceil(8) } else { 0 };
-        if flags > 1 || rest.len() != bitmap_len + 8 * n {
-            return Err(Error::Corrupt("column block size"));
-        }
-        let (bitmap, planes) = rest.split_at(bitmap_len);
-        let mut cells = vec![0u64; n];
-        for (plane, bytes) in planes.chunks(n.max(1)).enumerate().take(8) {
-            for (cell, &byte) in cells.iter_mut().zip(bytes) {
-                *cell |= u64::from(byte) << (8 * plane);
-            }
-        }
-        let data = Arc::new(ColumnData { cells, nulls: (flags == 1).then(|| bitmap.to_vec()) });
-        let size = data.cells.len() * 8 + data.nulls.as_ref().map_or(0, Vec::len);
-        self.remember(&self.columns[at], Arc::clone(&data), size);
-        Ok(data)
+    /// Reads the row-heap block `index` from the file and keeps it for reuse.
+    fn load_heap(&self, index: usize) -> Result<Arc<Vec<u8>>> {
+        let raw = aw!(self.read_block(&self.index.heap_blocks[index].1))?;
+        Ok(self.keep_heap(index, raw))
     }
+}
+}
 
-    fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>> {
-        if let Some(data) = self.heap[index].load() {
-            return Ok(data);
-        }
-        let data = Arc::new(self.read_block(&self.index.heap_blocks[index].1)?);
-        self.remember(&self.heap[index], Arc::clone(&data), data.len());
-        Ok(data)
-    }
+/// The rows of a segment, read from its decoded blocks. Whoever implements it says where the blocks come from; the
+/// reading is written once, here, and does no I/O of its own.
+pub(crate) trait SegmentRows {
+    /// The index of the segment: its rows and the places of its blocks.
+    fn index(&self) -> &Index;
+
+    /// The decoded column block at `at` (`block * columns + column`, in range).
+    fn column_data(&self, at: usize) -> Result<Arc<ColumnData>>;
+
+    /// The bytes of the row-heap block `index` (in range).
+    fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>>;
 
     /// The row-heap block holding `offset`, and the position of `offset` inside it.
     fn heap_at(&self, offset: u64) -> Result<(Arc<Vec<u8>>, usize)> {
-        let blocks = &self.index.heap_blocks;
+        let blocks = &self.index().heap_blocks;
         let i = blocks.partition_point(|(start, _)| *start <= offset).checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?;
         let block = self.heap_block(i)?;
         let pos = usize::try_from(offset - blocks[i].0).map_err(|_| Error::Corrupt("row heap offset"))?;
@@ -555,36 +608,40 @@ impl<F: FileSystem> SegmentReader<F> {
         Ok((block, pos))
     }
 
-    pub(crate) fn cell(&self, row: u64, column: usize) -> Result<(u64, bool)> {
-        if row >= self.index.rows || column >= self.index.columns as usize {
+    /// The cell of a row and whether it is null.
+    fn cell(&self, row: u64, column: usize) -> Result<(u64, bool)> {
+        let index = self.index();
+        if row >= index.rows || column >= index.columns as usize {
             return Err(Error::RowOutOfRange);
         }
-        let block_rows = u64::from(self.index.block_rows);
-        let data = self.column_data(row / block_rows, column as u32)?;
+        let block_rows = u64::from(index.block_rows);
+        let data = self.column_data((row / block_rows) as usize * index.columns as usize + column)?;
         let i = (row % block_rows) as usize;
         Ok((data.cells[i], data.is_null(i)))
     }
 
     /// Calls `f` with the row-heap bytes starting at the entry of a string cell.
-    pub(crate) fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let (block, pos) = self.heap_at(cell - 1)?;
+    fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let (block, pos) = self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?;
         f(&block[pos..])
     }
 
     /// Rows whose non-null cell in `column` lies in `lo..=hi`, skipping blocks by their minimum and maximum.
-    pub(crate) fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
-        let columns = self.index.columns as usize;
+    fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
+        let index = self.index();
+        let columns = index.columns as usize;
         if column >= columns {
             return Err(Error::ColumnOutOfRange);
         }
-        let block_rows = u64::from(self.index.block_rows);
+        let block_rows = u64::from(index.block_rows);
         let mut rows = Vec::new();
-        for block in 0..self.index.rows.div_ceil(block_rows) {
-            let stats = &self.index.column_blocks[block as usize * columns + column];
+        for block in 0..index.rows.div_ceil(block_rows) {
+            let at = block as usize * columns + column;
+            let stats = &index.column_blocks[at];
             if stats.non_null == 0 || stats.max < lo || stats.min > hi {
                 continue;
             }
-            let data = self.column_data(block, column as u32)?;
+            let data = self.column_data(at)?;
             for (i, &c) in data.cells.iter().enumerate() {
                 if !data.is_null(i) && (lo..=hi).contains(&c) {
                     rows.push((block * block_rows) as u32 + i as u32);
@@ -595,11 +652,11 @@ impl<F: FileSystem> SegmentReader<F> {
     }
 
     /// Reads one value.
-    pub(crate) fn value(&self, schema: &Schema, words: &Words, row: u64, column: usize) -> Result<OwnedValue> {
+    fn value(&self, schema: &Schema, words: &Words, row: u64, column: usize) -> Result<OwnedValue> {
         let ty = schema.columns().get(column).ok_or(Error::ColumnOutOfRange)?.ty;
         let (cell, null) = self.cell(row, column)?;
         if ty.is_variable() && !null {
-            let (block, pos) = self.heap_at(cell - 1)?;
+            let (block, pos) = self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?;
             decode_value(ty, null, cell, &block[pos..], words)
         } else {
             decode_value(ty, null, cell, &[], words)
@@ -607,19 +664,282 @@ impl<F: FileSystem> SegmentReader<F> {
     }
 
     /// Writes the text of a string cell into `out`; `false` for null.
-    pub(crate) fn write_string(&self, words: &Words, row: u64, column: usize, out: &mut impl bytes::BufMut) -> Result<bool> {
+    fn write_string(&self, words: &Words, row: u64, column: usize, out: &mut impl bytes::BufMut) -> Result<bool> {
         let (cell, null) = self.cell(row, column)?;
         if null {
             return Ok(false);
         }
-        let (block, pos) = self.heap_at(cell - 1)?;
+        let (block, pos) = self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?;
         crate::tokenizer::decode_with(words, &block[pos..], out)?;
         Ok(true)
     }
 
     /// Reads one row.
-    pub(crate) fn row(&self, schema: &Schema, words: &Words, row: u64) -> Result<Vec<OwnedValue>> {
+    fn row(&self, schema: &Schema, words: &Words, row: u64) -> Result<Vec<OwnedValue>> {
         (0..schema.len()).map(|column| self.value(schema, words, row, column)).collect()
+    }
+}
+
+/// With a blocking file system the reader is the source of its rows: a block that is not cached is read on the spot.
+impl<F: FileSystem> SegmentRows for SegmentReader<F> {
+    fn index(&self) -> &Index {
+        &self.index
+    }
+
+    fn column_data(&self, at: usize) -> Result<Arc<ColumnData>> {
+        match self.columns[at].load() {
+            Some(data) => Ok(data),
+            None => self.load_column(at),
+        }
+    }
+
+    fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>> {
+        match self.heap[index].load() {
+            Some(data) => Ok(data),
+            None => self.load_heap(index),
+        }
+    }
+}
+
+/// How a read over a [`Pinned`] goes on when a block is missing, and how much is loaded then. A blocking reader reads
+/// block by block and ignores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prefetch {
+    /// The read ends at the first missing block, and that block is loaded: for the read of a row.
+    Block,
+    /// For a query. A missing column block ends the round and brings every block of its column (a filter goes through
+    /// its column). A missing row-heap block does not end the round: its entry is skipped (see
+    /// [`RowSource::skipped`]) and the round goes on, so that it finds every row-heap block the query needs; they are
+    /// loaded together. Ending the round at each of them would evaluate the segment once per row-heap block.
+    Column,
+    /// As [`Prefetch::Column`], and the first missing block brings every block of the segment: for what reads all of
+    /// it (the build of an index).
+    All,
+}
+
+/// The rows of a segment for a read that must not do I/O (the asynchronous path, decision D6 of the 0.4.0 plan): the
+/// blocks it gives are those this read has loaded (pinned) and those in the cache of the reader. A block that is in
+/// neither is noted as missing; the caller loads what was noted with [`Pinned::load`] and runs the read again
+/// (`with_blocks`). Whether a block was missed is told by these notes alone, never by the kind of an error.
+///
+/// The pins are needed besides the cache: the cache may drop a block between its load and the next round (its limit
+/// may even be zero), and a read that held nothing would then never end.
+pub(crate) struct Pinned<'a, F: FsBase> {
+    reader: &'a SegmentReader<F>,
+    /// By the place of the block, as `SegmentReader::columns`.
+    columns: Vec<Option<Arc<ColumnData>>>,
+    /// By the number of the block, as `SegmentReader::heap`.
+    heap: Vec<Option<Arc<Vec<u8>>>>,
+    /// The first column block (its place) the current round could not get.
+    missing_column: Cell<Option<usize>>,
+    /// The row-heap blocks the current round could not get, by the number of the block.
+    missing_heap: Box<[Cell<bool>]>,
+    /// How often the current round was refused a block.
+    misses: Cell<u64>,
+    prefetch: Prefetch,
+}
+
+impl<'a, F: FsBase> Pinned<'a, F> {
+    fn new(reader: &'a SegmentReader<F>, prefetch: Prefetch) -> Self {
+        Self {
+            reader,
+            columns: vec![None; reader.columns.len()],
+            heap: vec![None; reader.heap.len()],
+            missing_column: Cell::new(None),
+            missing_heap: reader.heap.iter().map(|_| Cell::new(false)).collect(),
+            misses: Cell::new(0),
+            prefetch,
+        }
+    }
+
+    /// What a read gets in place of a block that is not here. The caller of the read looks at the notes, not at this
+    /// error, so an error of the file system with the same kind is never taken for a miss.
+    fn miss<T>(&self) -> Result<T> {
+        self.misses.set(self.misses.get() + 1);
+        Err(Error::Io(std::io::ErrorKind::WouldBlock.into()))
+    }
+}
+
+impl<F: FsBase> SegmentRows for Pinned<'_, F> {
+    fn index(&self) -> &Index {
+        &self.reader.index
+    }
+
+    fn column_data(&self, at: usize) -> Result<Arc<ColumnData>> {
+        if let Some(data) = &self.columns[at] {
+            return Ok(Arc::clone(data));
+        }
+        if let Some(data) = self.reader.columns[at].load() {
+            return Ok(data);
+        }
+        if self.missing_column.get().is_none() {
+            self.missing_column.set(Some(at));
+        }
+        self.miss()
+    }
+
+    fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>> {
+        if let Some(data) = &self.heap[index] {
+            return Ok(Arc::clone(data));
+        }
+        if let Some(data) = self.reader.heap[index].load() {
+            return Ok(data);
+        }
+        self.missing_heap[index].set(true);
+        self.miss()
+    }
+
+    /// As the provided one, but a query does not end at an entry whose row-heap block is missing: `f` is not called
+    /// for it, and the round goes on (see [`Prefetch::Column`]).
+    fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let misses = self.misses.get();
+        match self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?) {
+            Ok((block, pos)) => f(&block[pos..]),
+            Err(_) if self.prefetch != Prefetch::Block && self.misses.get() != misses => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<F: AsyncFileSystem> Pinned<'_, F> {
+    /// Pins the column block at `at`, from the cache or the file.
+    async fn pin_column(&mut self, at: usize) -> Result<()> {
+        if self.columns[at].is_none() {
+            let data = match self.reader.columns[at].load() {
+                Some(data) => data,
+                None => self.reader.load_column(at).await?,
+            };
+            self.columns[at] = Some(data);
+        }
+        Ok(())
+    }
+
+    /// Pins the row-heap block `index`, from the cache or the file.
+    async fn pin_heap(&mut self, index: usize) -> Result<()> {
+        if self.heap[index].is_none() {
+            let data = match self.reader.heap[index].load() {
+                Some(data) => data,
+                None => self.reader.load_heap(index).await?,
+            };
+            self.heap[index] = Some(data);
+        }
+        Ok(())
+    }
+
+    /// Whether the round that just ended was refused a block: its result is then not to be used.
+    fn missed(&self) -> bool {
+        self.misses.get() > 0
+    }
+
+    /// Loads the blocks the round missed and what the [`Prefetch`] of this read brings with them, and clears the
+    /// notes for the next round. A block that was noted is not pinned (a pinned block is never refused), so every call
+    /// after a round that missed pins at least one more block.
+    async fn load(&mut self) -> Result<()> {
+        let column = self.missing_column.take();
+        self.misses.set(0);
+        if self.prefetch == Prefetch::All {
+            self.missing_heap.iter().for_each(|missing| missing.set(false));
+            for at in 0..self.columns.len() {
+                self.pin_column(at).await?;
+            }
+            for index in 0..self.heap.len() {
+                self.pin_heap(index).await?;
+            }
+            return Ok(());
+        }
+        match column {
+            Some(at) if self.prefetch == Prefetch::Column => {
+                // a segment that has a column block has a column
+                let columns = self.reader.index.columns as usize;
+                for at in (at % columns..self.columns.len()).step_by(columns) {
+                    self.pin_column(at).await?;
+                }
+            }
+            Some(at) => self.pin_column(at).await?,
+            None => {}
+        }
+        for index in 0..self.heap.len() {
+            if self.missing_heap[index].replace(false) {
+                self.pin_heap(index).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<F: FileSystem> SegmentReader<F> {
+    /// Runs `read` on the rows of the segment. With a blocking file system that is all: `read` reads the blocks it
+    /// needs as it goes. The asynchronous version of this function ([`SegmentReaderPinned`]) is where the two differ.
+    pub(crate) fn with_blocks<R>(&self, _prefetch: Prefetch, mut read: impl FnMut(&Self) -> Result<R>) -> Result<R> {
+        read(self)
+    }
+}
+
+/// `SegmentReader::with_blocks` for an asynchronous file system: the one function of the read path that is written
+/// twice, because here the two paths differ in what they do, not only in where they wait.
+pub(crate) trait SegmentReaderPinned<F: AsyncFileSystem> {
+    /// Runs `read` on the rows of the segment, over the blocks that are pinned or cached; when it missed a block, loads
+    /// it (see [`Prefetch`]) and runs `read` again from the start. `read` must therefore be free to run more than
+    /// once. It runs at most once more than the segment has blocks: every load pins at least one more block.
+    ///
+    /// An error of the file system ends the loop and is returned, whatever its kind: only the notes of the `Pinned`
+    /// say that a block was missed. They are looked at after a successful `read` too, because `read` may have gone on
+    /// after a block it could not get.
+    async fn with_blocks<R>(&self, prefetch: Prefetch, read: impl FnMut(&Pinned<'_, F>) -> Result<R>) -> Result<R>;
+}
+
+impl<F: AsyncFileSystem> SegmentReaderPinned<F> for SegmentReader<F> {
+    async fn with_blocks<R>(&self, prefetch: Prefetch, mut read: impl FnMut(&Pinned<'_, F>) -> Result<R>) -> Result<R> {
+        let mut pins = Pinned::new(self, prefetch);
+        loop {
+            #[cfg(test)]
+            self.evaluations.fetch_add(1, Ordering::Relaxed);
+            let result = read(&pins);
+            if !pins.missed() {
+                return result;
+            }
+            pins.load().await?;
+        }
+    }
+}
+
+impl<F: FileSystem> RowSource for SegmentReader<F> {
+    fn row_count(&self) -> u64 {
+        self.rows()
+    }
+
+    fn cell(&self, row: u64, column: usize) -> Result<(u64, bool)> {
+        SegmentRows::cell(self, row, column)
+    }
+
+    fn with_entry(&self, cell: u64, f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        SegmentRows::with_entry(self, cell, f)
+    }
+
+    fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
+        SegmentRows::range(self, column, lo, hi)
+    }
+}
+
+impl<F: FsBase> RowSource for Pinned<'_, F> {
+    fn row_count(&self) -> u64 {
+        self.reader.rows()
+    }
+
+    fn cell(&self, row: u64, column: usize) -> Result<(u64, bool)> {
+        SegmentRows::cell(self, row, column)
+    }
+
+    fn with_entry(&self, cell: u64, f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        SegmentRows::with_entry(self, cell, f)
+    }
+
+    fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
+        SegmentRows::range(self, column, lo, hi)
+    }
+
+    fn skipped(&self) -> u64 {
+        self.misses.get()
     }
 }
 
@@ -672,7 +992,7 @@ mod tests {
     fn write(frame: &DataFrame, dir: &Path, block_rows: usize) -> std::path::PathBuf {
         let path = dir.join("a.seg");
         let bytes = frame.with_inner(|inner| encode_segment(inner, WriteOptions { block_rows, zstd_level: 3 })).unwrap();
-        crate::fs::write_new_file(&StdFs, &path, bytes).unwrap();
+        crate::fs::FsExt::write_new_file(&StdFs, &path, bytes).unwrap();
         path
     }
 

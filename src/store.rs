@@ -18,16 +18,20 @@ use crate::codec::{Reader, Writer};
 use crate::dataframe::{DataFrame, DataFrameOptions, decode_value};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
-use crate::fs::{FileHandle, FileSystem, FsBase, OpenMode, StdFs, exists, write_file_atomically, write_new_file};
+use crate::fs::{AsyncFileHandle, AsyncFsExt, FileHandle, FileSystem, FsBase, FsExt, OpenMode, StdFs};
 use crate::gate::Gate;
 use crate::index::{SegmentIndex, WordTable, build_index, compress_index};
 use crate::lock::FileLock;
+use crate::maybe::io_impl;
 use crate::pending::{
     ChunkSizes, Epoch, EpochWriter, FrameWriter, MappedFrame, MappedSource, SEALED, now_unix_ms, remove_epoch, remove_other_epochs,
 };
 use crate::query::{self, BufferSource, Page, PageResult, Prepared, Query, RowSource};
 use crate::schema::{Column, ColumnFlags, Schema};
-use crate::segment::{DEFAULT_MAX_OPEN_SEGMENTS, FilePool, SegmentInput, SegmentReader, WriteOptions, encode_segment};
+use crate::segment::{
+    DEFAULT_MAX_OPEN_SEGMENTS, FilePool, Prefetch, SegmentInput, SegmentReader, SegmentReaderAsync, SegmentReaderPinned, SegmentRows,
+    WriteOptions, encode_segment,
+};
 use crate::snapshot::{Snapshot, SnapshotOption};
 use crate::sync::Unpoison;
 use crate::tokenizer::{TokenizerOptions, decode_with};
@@ -40,6 +44,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
+
+mod async_store;
+pub use async_store::{AsyncFrame, AsyncFrameRows, AsyncRowIds, AsyncStore};
 
 const MANIFEST_MAGIC: &[u8; 8] = b"LSQMANI1";
 const HEAP_MAGIC: &[u8; 8] = b"LSQHEAP1";
@@ -343,48 +350,10 @@ impl Manifest {
     }
 }
 
-/// Makes the renames in `dir` durable where the file system can. A failure is not reported (as before the store had a
-/// file system to plug in): the renamed file is complete and in place, so the caller's work is done and visible, and
-/// reporting an error after the commit point would make a commit that happened look like one that did not.
-fn sync_dir_quietly<F: FileSystem>(fs: &F, dir: &Path) {
-    let _ = fs.sync_dir(dir);
-}
-
-/// Replaces the manifest atomically: write a temporary file, sync it, rename it over the old one.
-fn write_manifest<F: FileSystem>(fs: &F, dir: &Path, manifest: &Manifest) -> Result<()> {
-    let tmp = dir.join("manifest.tmp");
-    let file = fs.open(&tmp, OpenMode::Create)?;
-    file.write_all_at(0, manifest.encode())?;
-    file.sync_all()?;
-    drop(file);
-    fs.rename(&tmp, &dir.join("manifest"))?;
-    sync_dir_quietly(fs, dir);
-    Ok(())
-}
-
-fn read_manifest<F: FileSystem>(fs: &F, dir: &Path) -> Result<Manifest> {
-    Manifest::decode(&fs.read(&dir.join("manifest"))?)
-}
-
 // ---------------------------------------------------------------------------------------------------------------------
 // heap.bin
 
-/// Reads the committed part of `heap.bin` (to be decoded with [`decode_heap`]).
-fn read_heap<F: FileSystem>(fs: &F, path: &Path, committed_bytes: u64) -> Result<Vec<u8>> {
-    let corrupt = || Error::Corrupt("heap file header or length");
-    let file = fs.open(path, OpenMode::Read)?;
-    // the length first: a damaged manifest must not make this allocate more than the file holds
-    if file.stat()?.len < committed_bytes {
-        return Err(corrupt());
-    }
-    let bytes = file.read_exact_at(0, vec![0u8; usize::try_from(committed_bytes).map_err(|_| corrupt())?])?;
-    if bytes.get(..8) != Some(HEAP_MAGIC.as_slice()) {
-        return Err(corrupt());
-    }
-    Ok(bytes)
-}
-
-/// Checks the bytes of `heap.bin` ([`read_heap`]) block by block and hands every word to `each` with its ordinal, in
+/// Checks the bytes of `heap.bin` ([`StoreFs::read_heap`]) block by block and hands every word to `each` with its ordinal, in
 /// ordinal order. It does no I/O. `each` may have taken words when this fails.
 fn decode_heap(bytes: &[u8], committed_words: u32, mut each: impl FnMut(u32, &str) -> Result<()>) -> Result<()> {
     let mut ordinal = 0u32;
@@ -417,23 +386,6 @@ fn decode_heap(bytes: &[u8], committed_words: u32, mut each: impl FnMut(u32, &st
     Ok(())
 }
 
-/// Reads the committed words of `heap.bin` into `words`, which must be empty, and publishes them: word `i` of the file
-/// gets ordinal `i`. The file is read before the writer of the words is taken.
-fn load_heap<F: FileSystem>(fs: &F, path: &Path, committed_bytes: u64, committed_words: u32, words: &Words) -> Result<()> {
-    let bytes = read_heap(fs, path, committed_bytes)?;
-    let mut words = words.writer()?;
-    words.reserve(committed_words);
-    decode_heap(&bytes, committed_words, |ordinal, word| {
-        // a word that is in the file twice gets its first ordinal back
-        if words.intern(word)? != ordinal {
-            return Err(Error::Corrupt("heap word ordinal"));
-        }
-        // published one by one: nothing piles up in the staging area, and no reader has this store yet
-        words.publish();
-        Ok(())
-    })
-}
-
 /// The bytes of `words` as heap blocks, as they are appended to `heap.bin`. It does no I/O. The words are borrowed from
 /// the word store, which takes no lock, so a commit compresses them while rows are pushed (DESIGN.md 14.17).
 fn encode_heap_blocks(words: &[&str], block_bytes: usize, level: i32) -> Result<Vec<u8>> {
@@ -458,28 +410,6 @@ fn encode_heap_blocks(words: &[&str], block_bytes: usize, level: i32) -> Result<
         out.extend_from_slice(&comp);
     }
     Ok(out)
-}
-
-/// Writes `blocks` (see [`encode_heap_blocks`]) after byte `at` of `heap.bin`, dropping anything after `at`, and syncs
-/// the file; returns the new length. A file that is shorter than `at` (the committed length) is damaged:
-/// [`Error::Corrupt`], and nothing is written.
-fn append_heap<F: FileSystem>(fs: &F, path: &Path, at: u64, blocks: Vec<u8>) -> Result<u64> {
-    // `OpenMode::Write` creates a missing file, and a heap that starts with `at` zero bytes would follow
-    if !exists(fs, path)? {
-        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "heap.bin is missing")));
-    }
-    let file = fs.open(path, OpenMode::Write)?;
-    // `set_len` would fill a file that lost its end with zeros, and the words of this commit would follow them
-    if file.stat()?.len < at {
-        return Err(Error::Corrupt("heap file is shorter than the manifest says"));
-    }
-    file.set_len(at)?;
-    let length = at + blocks.len() as u64;
-    if !blocks.is_empty() {
-        file.write_all_at(at, blocks)?;
-    }
-    file.sync_all()?;
-    Ok(length)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -720,7 +650,7 @@ impl<F: FsBase> Clone for FrameState<F> {
     }
 }
 
-impl<F: FileSystem> FrameState<F> {
+impl<F: FsBase> FrameState<F> {
     fn new(segments: Vec<Arc<Segment<F>>>, committed_rows: u64, next_segment: u32, pending: Pending) -> Self {
         Self { segments: Arc::new(segments), committed_rows, next_segment, committing: None, pending: Arc::new(pending) }
     }
@@ -742,7 +672,7 @@ struct View<F: FsBase> {
     pending_rows: u64,
 }
 
-impl<F: FileSystem> View<F> {
+impl<F: FsBase> View<F> {
     fn committing_rows(&self) -> u64 {
         self.committing.as_ref().map_or(0, |(_, rows)| *rows)
     }
@@ -775,7 +705,8 @@ impl<F: FileSystem> View<F> {
 }
 
 /// One dataframe of a store: committed segments on disk plus the rows pushed since the last commit. `F` is the file
-/// system of its store (see [`Store`]).
+/// system of its store (see [`Store`]). The reads are methods of the dataframe of a blocking store; the dataframe of an
+/// [`AsyncStore`] is an [`AsyncFrame`], whose reads return futures.
 pub struct Frame<F: FsBase = StdFs> {
     id: usize,
     name: String,
@@ -792,7 +723,7 @@ pub struct Frame<F: FsBase = StdFs> {
     shared: OnceLock<Weak<Shared<F>>>,
 }
 
-impl<F: FileSystem> Frame<F> {
+impl<F: FsBase> Frame<F> {
     /// The name given when the dataframe was created.
     pub fn name(&self) -> &str {
         &self.name
@@ -803,48 +734,21 @@ impl<F: FileSystem> Frame<F> {
         &self.schema
     }
 
-    /// A snapshot for one read or query. A read-only store first picks up new commits and pending rows of the writer.
-    fn view(&self) -> Result<View<F>> {
-        let shared = self.shared.get().and_then(Weak::upgrade);
-        if let Some(shared) = &shared {
-            shared.refresh()?;
-        }
-        let view = {
-            let state = self.state.load();
-            let committing = match &state.committing {
-                Some(buffer) => Some((buffer.clone(), buffer.rows()?)),
-                None => None,
-            };
-            let pending_rows = state.pending.rows()?;
-            View {
-                segments: state.segments.clone(),
-                committed_rows: state.committed_rows,
-                committing,
-                pending: state.pending.clone(),
-                pending_rows,
-            }
+    /// What the frame holds now, as a snapshot for one read or query. It does not look for news of a writer (see `view`).
+    fn snapshot(&self) -> Result<View<F>> {
+        let state = self.state.load();
+        let committing = match &state.committing {
+            Some(buffer) => Some((buffer.clone(), buffer.rows()?)),
+            None => None,
         };
-        // after the row counts: the words of those rows are published before them
-        if let Some(shared) = &shared {
-            shared.load_pending_words()?;
-        }
-        Ok(view)
-    }
-
-    /// Number of rows, committed and pending.
-    pub fn len(&self) -> u64 {
-        self.view().map_or(0, |v| v.committed_rows + v.buffered_rows())
-    }
-
-    /// Whether there are no rows.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Rows not committed yet: pushed since the last commit, including those of a commit under way. A read-only store
-    /// counts the rows the writer has published.
-    pub fn pending_rows(&self) -> u64 {
-        self.view().map_or(0, |v| v.buffered_rows())
+        let pending_rows = state.pending.rows()?;
+        Ok(View {
+            segments: state.segments.clone(),
+            committed_rows: state.committed_rows,
+            committing,
+            pending: state.pending.clone(),
+            pending_rows,
+        })
     }
 
     /// Bytes the pending rows of this dataframe take (cells and row heap), including those of a commit under way.
@@ -880,11 +784,52 @@ impl<F: FileSystem> Frame<F> {
         Ok(before + state.pending.push_row(frame_writer, epoch.as_mut(), row)?)
     }
 
+    fn search_in(&self, view: View<F>, query: &Query) -> Result<RowIds<'_, F>> {
+        let prepared = query::prepare(query, &self.schema, &self.words)?;
+        Ok(RowIds { frame: self, view, prepared, unit: 0, pending: Vec::new().into_iter(), done: false })
+    }
+}
+
+io_impl! {
+impl<F> Frame<F>, async trait FrameAsync {
+    /// A snapshot for one read or query. A read-only store first picks up new commits and pending rows of the writer.
+    fn view(&self) -> Result<View<F>> {
+        let shared = self.shared.get().and_then(Weak::upgrade);
+        if let Some(shared) = &shared {
+            aw!(shared.refresh())?;
+        }
+        let view = self.snapshot()?;
+        // after the row counts: the words of those rows are published before them
+        if let Some(shared) = &shared {
+            shared.load_pending_words()?;
+        }
+        Ok(view)
+    }
+
+    /// Number of rows, committed and pending.
+    pub fn len(&self) -> u64 {
+        aw!(self.view()).map_or(0, |v| v.committed_rows + v.buffered_rows())
+    }
+
+    /// Whether there are no rows.
+    pub fn is_empty(&self) -> bool {
+        aw!(self.len()) == 0
+    }
+
+    /// Rows not committed yet: pushed since the last commit, including those of a commit under way. A read-only store
+    /// counts the rows the writer has published.
+    pub fn pending_rows(&self) -> u64 {
+        aw!(self.view()).map_or(0, |v| v.buffered_rows())
+    }
+
     /// Reads one row.
     pub fn row(&self, row: u64) -> Result<Vec<OwnedValue>> {
-        let view = self.view()?;
+        let view = aw!(self.view())?;
         match view.locate(row) {
-            Some((segment, local)) => view.segments[segment].reader.row(&self.schema, &self.words, local),
+            Some((segment, local)) => {
+                let reader = &view.segments[segment].reader;
+                aw!(reader.with_blocks(Prefetch::Block, |rows| rows.row(&self.schema, &self.words, local)))
+            }
             None => {
                 let (buffer, rows, local) = view.buffer_row(row)?;
                 buffer.with_source(rows, |source| {
@@ -897,9 +842,12 @@ impl<F: FileSystem> Frame<F> {
 
     /// Reads one value.
     pub fn value(&self, row: u64, column: usize) -> Result<OwnedValue> {
-        let view = self.view()?;
+        let view = aw!(self.view())?;
         match view.locate(row) {
-            Some((segment, local)) => view.segments[segment].reader.value(&self.schema, &self.words, local, column),
+            Some((segment, local)) => {
+                let reader = &view.segments[segment].reader;
+                aw!(reader.with_blocks(Prefetch::Block, |rows| rows.value(&self.schema, &self.words, local, column)))
+            }
             None => {
                 let (buffer, rows, local) = view.buffer_row(row)?;
                 let col = self.schema.columns().get(column).ok_or(Error::ColumnOutOfRange)?;
@@ -914,9 +862,14 @@ impl<F: FileSystem> Frame<F> {
         if col.ty != ColumnType::String {
             return Err(Error::TypeMismatch { column: col.name.clone() });
         }
-        let view = self.view()?;
+        let view = aw!(self.view())?;
         match view.locate(row) {
-            Some((segment, local)) => view.segments[segment].reader.write_string(&self.words, local, column, out),
+            Some((segment, local)) => {
+                let reader = &view.segments[segment].reader;
+                // run again after a missing block (see `with_blocks`), it has written nothing yet: the text is decoded
+                // when the cell and its row-heap block are there
+                aw!(reader.with_blocks(Prefetch::Block, |rows| rows.write_string(&self.words, local, column, out)))
+            }
             None => {
                 let (buffer, rows, local) = view.buffer_row(row)?;
                 buffer.with_source(rows, |source| {
@@ -934,39 +887,39 @@ impl<F: FileSystem> Frame<F> {
     /// The row numbers that match `query`, in insertion order, evaluated one segment at a time and then over the pending
     /// rows. The search works on a snapshot taken when it starts: rows pushed or committed later are not seen.
     pub fn search(&self, query: &Query) -> Result<RowIds<'_, F>> {
-        let view = self.view()?;
+        let view = aw!(self.view())?;
         self.search_in(view, query)
-    }
-
-    fn search_in(&self, view: View<F>, query: &Query) -> Result<RowIds<'_, F>> {
-        let prepared = query::prepare(query, &self.schema, &self.words)?;
-        Ok(RowIds { frame: self, view, prepared, unit: 0, pending: Vec::new().into_iter(), done: false })
     }
 
     /// The number of rows that match `query`.
     pub fn count(&self, query: &Query) -> Result<u64> {
-        let mut n = 0;
-        for row in self.search(query)? {
-            row?;
-            n += 1;
+        let view = aw!(self.view())?;
+        let prepared = query::prepare(query, &self.schema, &self.words)?;
+        let (mut n, mut unit) = (0, 0);
+        while let Some(rows) = aw!(self.search_unit(&view, &prepared, unit))? {
+            n += rows.len() as u64;
+            unit += 1;
         }
         Ok(n)
     }
 
     /// One page of the rows that match `query`, optionally sorted by a fixed-size column (nulls last).
     pub fn search_page(&self, query: &Query, page: &Page) -> Result<PageResult> {
-        let view = self.view()?;
-        let mut rows: Vec<u64> = self.search_in(view.clone(), query)?.collect::<Result<_>>()?;
+        let view = aw!(self.view())?;
+        let prepared = query::prepare(query, &self.schema, &self.words)?;
+        let (mut rows, mut unit): (Vec<u64>, usize) = (Vec::new(), 0);
+        while let Some(found) = aw!(self.search_unit(&view, &prepared, unit))? {
+            rows.extend(found);
+            unit += 1;
+        }
         let total = rows.len() as u64;
         if let Some(order) = page.order_by {
             let column = self.schema.columns().get(order.column).ok_or(Error::ColumnOutOfRange)?;
             if column.ty.is_variable() {
                 return Err(Error::TypeMismatch { column: column.name.clone() });
             }
-            let mut keyed: Vec<(Option<u64>, u64)> = Vec::with_capacity(rows.len());
-            for &row in &rows {
-                keyed.push((self.sort_key(&view, row, order.column)?, row));
-            }
+            let keys = aw!(self.sort_keys(&view, &rows, order.column))?;
+            let mut keyed: Vec<(Option<u64>, u64)> = keys.into_iter().zip(rows).collect();
             keyed.sort_by(|a, b| match (a.0, b.0) {
                 (Some(x), Some(y)) => (if order.descending { y.cmp(&x) } else { x.cmp(&y) }).then(a.1.cmp(&b.1)),
                 (Some(_), None) => std::cmp::Ordering::Less,
@@ -978,22 +931,37 @@ impl<F: FileSystem> Frame<F> {
         Ok(PageResult { total, rows: rows.into_iter().skip(page.offset).take(page.limit).collect() })
     }
 
-    fn sort_key(&self, view: &View<F>, row: u64, column: usize) -> Result<Option<u64>> {
-        let (cell, null) = match view.locate(row) {
-            Some((segment, local)) => view.segments[segment].reader.cell(local, column)?,
-            None => {
-                let (buffer, rows, local) = view.buffer_row(row)?;
-                buffer.with_source(rows, |source| source.cell(local, column))?
+    /// The cells of `column` to sort `rows` by (`None` for null), in the order of `rows`: ascending row numbers of
+    /// `view`, as a search gives them. The rows of one segment are read together.
+    fn sort_keys(&self, view: &View<F>, rows: &[u64], column: usize) -> Result<Vec<Option<u64>>> {
+        let mut keys = Vec::with_capacity(rows.len());
+        let mut rest = rows;
+        for segment in view.segments.iter() {
+            let (inside, after) = rest.split_at(rest.partition_point(|&row| row < segment.start + segment.rows));
+            rest = after;
+            if inside.is_empty() {
+                continue;
             }
-        };
-        Ok((!null).then_some(cell))
+            let found: Vec<Option<u64>> = aw!(segment.reader.with_blocks(Prefetch::Column, |blocks| {
+                let key = |&row: &u64| SegmentRows::cell(blocks, row - segment.start, column).map(|(cell, null)| (!null).then_some(cell));
+                inside.iter().map(key).collect()
+            }))?;
+            keys.extend(found);
+        }
+        for &row in rest {
+            let (buffer, readable, local) = view.buffer_row(row)?;
+            let (cell, null) = buffer.with_source(readable, |source| source.cell(local, column))?;
+            keys.push((!null).then_some(cell));
+        }
+        Ok(keys)
     }
 
     /// The matches of `prepared` in one unit of `view`: the segments in order, then the rows of a commit under way, then
     /// the pending rows. `None` after the last.
     fn search_unit(&self, view: &View<F>, prepared: &[Prepared], unit: usize) -> Result<Option<Vec<u64>>> {
         if let Some(segment) = view.segments.get(unit) {
-            let rows = query::evaluate(&segment.reader, segment.index.as_ref(), &self.words, prepared)?;
+            let index = segment.index.as_ref();
+            let rows = aw!(segment.reader.with_blocks(Prefetch::Column, |blocks| query::evaluate(blocks, index, &self.words, prepared)))?;
             return Ok(Some(rows.into_iter().map(|r| segment.start + u64::from(r)).collect()));
         }
         let (buffer, rows, base) = match unit - view.segments.len() {
@@ -1013,7 +981,10 @@ impl<F: FileSystem> Frame<F> {
         })?;
         Ok(Some(found.into_iter().map(|r| base + u64::from(r)).collect()))
     }
+}
+}
 
+impl<F: FileSystem> Frame<F> {
     /// An iterator over all rows in insertion order.
     pub fn rows(&self) -> FrameRows<'_, F> {
         FrameRows { frame: self, next: 0 }
@@ -1030,10 +1001,11 @@ pub struct RowIds<'a, F: FsBase = StdFs> {
     done: bool,
 }
 
-impl<F: FileSystem> Iterator for RowIds<'_, F> {
-    type Item = Result<u64>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+io_impl! {
+impl<F> RowIds<'_, F>, async trait RowIdsAsync {
+    /// The next match: `Iterator::next`, and the `next` of an [`AsyncRowIds`]. One unit is evaluated per call that
+    /// finds no match left from the unit before.
+    fn next_row(&mut self) -> Option<Result<u64>> {
         loop {
             if let Some(row) = self.pending.next() {
                 return Some(Ok(row));
@@ -1041,7 +1013,7 @@ impl<F: FileSystem> Iterator for RowIds<'_, F> {
             if self.done {
                 return None;
             }
-            match self.frame.search_unit(&self.view, &self.prepared, self.unit) {
+            match aw!(self.frame.search_unit(&self.view, &self.prepared, self.unit)) {
                 Ok(Some(rows)) => {
                     self.unit += 1;
                     self.pending = rows.into_iter();
@@ -1055,22 +1027,13 @@ impl<F: FileSystem> Iterator for RowIds<'_, F> {
         }
     }
 }
+}
 
-impl<F: FileSystem> RowSource for SegmentReader<F> {
-    fn row_count(&self) -> u64 {
-        self.rows()
-    }
+impl<F: FileSystem> Iterator for RowIds<'_, F> {
+    type Item = Result<u64>;
 
-    fn cell(&self, row: u64, column: usize) -> Result<(u64, bool)> {
-        SegmentReader::cell(self, row, column)
-    }
-
-    fn with_entry(&self, cell: u64, f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        SegmentReader::with_entry(self, cell, f)
-    }
-
-    fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
-        SegmentReader::range(self, column, lo, hi)
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_row()
     }
 }
 
@@ -1080,15 +1043,24 @@ pub struct FrameRows<'a, F: FsBase = StdFs> {
     next: u64,
 }
 
+io_impl! {
+impl<F> FrameRows<'_, F>, async trait FrameRowsAsync {
+    /// The next row: `Iterator::next`, and the `next` of an [`AsyncFrameRows`].
+    fn next_row(&mut self) -> Option<Result<Vec<OwnedValue>>> {
+        if self.next >= aw!(self.frame.len()) {
+            return None;
+        }
+        self.next += 1;
+        Some(aw!(self.frame.row(self.next - 1)))
+    }
+}
+}
+
 impl<F: FileSystem> Iterator for FrameRows<'_, F> {
     type Item = Result<Vec<OwnedValue>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.next >= self.frame.len() {
-            return None;
-        }
-        self.next += 1;
-        Some(self.frame.row(self.next - 1))
+        self.next_row()
     }
 }
 
@@ -1178,6 +1150,20 @@ enum CommitKind {
     Switch,
 }
 
+/// Armed while the second step of a commit runs (`Shared::finish`), and forgotten when that returns. It is dropped only
+/// when the step does not return: its future was dropped at an await (or it panicked, which the gate records by
+/// itself). The files of the commit may then be written in part, the manifest may or may not be replaced, and nothing
+/// in memory was switched over, so the next commit could not tell what to do: the commit gate is poisoned, and commits,
+/// seals and new dataframes fail with [`Error::Corrupt`] until the store is opened again. Opening it finishes the
+/// commit from the files, as after a crash. A blocking store never drops it.
+struct Unfinished<'a>(&'a Gate);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        self.0.poison();
+    }
+}
+
 /// What the writer token guards: the writers of the pending buffers that take new rows. Readers never need it.
 #[derive(Default)]
 struct WriterState {
@@ -1205,38 +1191,6 @@ enum Claim {
     Ours(PendingLock),
     /// Another store has the same id: this one is a copy of it (`cp -r`, or a backup restored next to it).
     Copy,
-}
-
-/// Takes the pending files of `store_id` in `pdir` for the store in `store_dir` (the lock file and the directory through
-/// `std`, as all pending files: see [`crate::fs`]), unless they belong to another store
-/// with the same id: one that holds them now, or the one whose path the lock file names if a store with that id is still
-/// there. A store moved to another path (the lock file names a path without that store) takes them over.
-fn claim_pending<F: FileSystem>(fs: &F, pdir: &Path, store_id: u128, store_dir: &Path) -> Result<Claim> {
-    std::fs::create_dir_all(pdir)?;
-    let path = pdir.join(format!("p-{store_id:032x}.lock"));
-    let me = std::fs::canonicalize(store_dir)?.to_string_lossy().into_owned();
-    let lock = match FileLock::try_lock(&path) {
-        Ok(lock) => lock,
-        Err(Error::Locked) => return Ok(Claim::Copy),
-        Err(e) => return Err(e),
-    };
-    let mut owner = String::new();
-    // through the lock's handle: another handle would release the lock when closed (see crate::lock)
-    let mut file = lock.file();
-    file.read_to_string(&mut owner)?;
-    if !owner.is_empty() && owner != me {
-        let still_there = read_manifest(fs, Path::new(&owner)).is_ok_and(|m| m.store_id == store_id);
-        if still_there {
-            return Ok(Claim::Copy);
-        }
-    }
-    if owner != me {
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(me.as_bytes())?;
-        file.sync_all()?;
-    }
-    Ok(Claim::Ours(PendingLock { dir: pdir.to_path_buf(), store_id, lock }))
 }
 
 /// What opening the epochs of a manifest found.
@@ -1354,6 +1308,9 @@ impl<F: FsBase> Drop for Shared<F> {
 /// `F` is the [`FileSystem`] the files of the folder are read and written through: [`StdFs`] (`std::fs`) unless the
 /// store is made with [`Store::create_in`], [`Store::open_in`] or [`Store::open_read_only_in`]. The writer lock and
 /// the memory-mapped files use `std` in any case (see [`crate::fs`]).
+///
+/// The calls block the thread while they read or write files. [`AsyncStore`] is the same store for asynchronous code:
+/// the same files, written by the same code, behind an [`AsyncFileSystem`](crate::fs::AsyncFileSystem).
 pub struct Store<F: FsBase = StdFs> {
     shared: Arc<Shared<F>>,
 }
@@ -1363,22 +1320,136 @@ fn acquire_writer_lock(dir: &Path) -> Result<FileLock> {
     FileLock::try_lock(&dir.join("lock"))
 }
 
-fn open_segment<F: FileSystem>(
-    fs: &F,
-    dir: &Path,
-    meta: &SegmentMeta,
-    columns: usize,
-    start: u64,
-    options: &StoreOptions,
-    pool: &Arc<FilePool<F>>,
-) -> Result<Segment<F>> {
-    let reader = SegmentReader::open(fs, &dir.join(&meta.file), columns, pool)?.with_cache_limit(options.cache_bytes);
-    if reader.rows() != meta.rows {
-        return Err(Error::Corrupt("segment row count differs from the manifest"));
+io_impl! {
+impl<F> F, trait StoreFs, async trait AsyncStoreFs {
+    /// Makes the renames in `dir` durable where the file system can. A failure is not reported (as before the store had a
+    /// file system to plug in): the renamed file is complete and in place, so the caller's work is done and visible, and
+    /// reporting an error after the commit point would make a commit that happened look like one that did not.
+    fn sync_dir_quietly(&self, dir: &Path) {
+        let _ = aw!(self.sync_dir(dir));
     }
-    let index_path = dir.join(meta.file.replace(".seg", ".idx"));
-    let index = if exists(fs, &index_path)? { Some(SegmentIndex::open(&index_path)?) } else { None };
-    Ok(Segment { file: meta.file.clone(), rows: meta.rows, start, reader, index })
+
+    /// Replaces the manifest atomically: write a temporary file, sync it, rename it over the old one.
+    fn write_manifest(&self, dir: &Path, manifest: &Manifest) -> Result<()> {
+        let tmp = dir.join("manifest.tmp");
+        let file = aw!(self.open(&tmp, OpenMode::Create))?;
+        aw!(file.write_all_at(0, manifest.encode()))?;
+        aw!(file.sync_all())?;
+        drop(file);
+        aw!(self.rename(&tmp, &dir.join("manifest")))?;
+        aw!(self.sync_dir_quietly(dir));
+        Ok(())
+    }
+
+    fn read_manifest(&self, dir: &Path) -> Result<Manifest> {
+        Manifest::decode(&aw!(self.read(&dir.join("manifest")))?)
+    }
+
+    /// Reads the committed part of `heap.bin` (to be decoded with [`decode_heap`]).
+    fn read_heap(&self, path: &Path, committed_bytes: u64) -> Result<Vec<u8>> {
+        let corrupt = || Error::Corrupt("heap file header or length");
+        let file = aw!(self.open(path, OpenMode::Read))?;
+        // the length first: a damaged manifest must not make this allocate more than the file holds
+        if aw!(file.stat())?.len < committed_bytes {
+            return Err(corrupt());
+        }
+        let bytes = aw!(file.read_exact_at(0, vec![0u8; usize::try_from(committed_bytes).map_err(|_| corrupt())?]))?;
+        if bytes.get(..8) != Some(HEAP_MAGIC.as_slice()) {
+            return Err(corrupt());
+        }
+        Ok(bytes)
+    }
+
+    /// Reads the committed words of `heap.bin` into `words`, which must be empty, and publishes them: word `i` of the file
+    /// gets ordinal `i`. The file is read before the writer of the words is taken.
+    fn load_heap(&self, path: &Path, committed_bytes: u64, committed_words: u32, words: &Words) -> Result<()> {
+        let bytes = aw!(self.read_heap(path, committed_bytes))?;
+        let mut words = words.writer()?;
+        words.reserve(committed_words);
+        decode_heap(&bytes, committed_words, |ordinal, word| {
+            // a word that is in the file twice gets its first ordinal back
+            if words.intern(word)? != ordinal {
+                return Err(Error::Corrupt("heap word ordinal"));
+            }
+            // published one by one: nothing piles up in the staging area, and no reader has this store yet
+            words.publish();
+            Ok(())
+        })
+    }
+
+    /// Writes `blocks` (see [`encode_heap_blocks`]) after byte `at` of `heap.bin`, dropping anything after `at`, and syncs
+    /// the file; returns the new length. A file that is shorter than `at` (the committed length) is damaged:
+    /// [`Error::Corrupt`], and nothing is written.
+    fn append_heap(&self, path: &Path, at: u64, blocks: Vec<u8>) -> Result<u64> {
+        // `OpenMode::Write` creates a missing file, and a heap that starts with `at` zero bytes would follow
+        if !aw!(self.exists(path))? {
+            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "heap.bin is missing")));
+        }
+        let file = aw!(self.open(path, OpenMode::Write))?;
+        // `set_len` would fill a file that lost its end with zeros, and the words of this commit would follow them
+        if aw!(file.stat())?.len < at {
+            return Err(Error::Corrupt("heap file is shorter than the manifest says"));
+        }
+        aw!(file.set_len(at))?;
+        let length = at + blocks.len() as u64;
+        if !blocks.is_empty() {
+            aw!(file.write_all_at(at, blocks))?;
+        }
+        aw!(file.sync_all())?;
+        Ok(length)
+    }
+
+    /// Takes the pending files of `store_id` in `pdir` for the store in `store_dir` (the lock file and the directory through
+    /// `std`, as all pending files: see [`crate::fs`]), unless they belong to another store
+    /// with the same id: one that holds them now, or the one whose path the lock file names if a store with that id is still
+    /// there. A store moved to another path (the lock file names a path without that store) takes them over.
+    fn claim_pending(&self, pdir: &Path, store_id: u128, store_dir: &Path) -> Result<Claim> {
+        std::fs::create_dir_all(pdir)?;
+        let path = pdir.join(format!("p-{store_id:032x}.lock"));
+        let me = std::fs::canonicalize(store_dir)?.to_string_lossy().into_owned();
+        let lock = match FileLock::try_lock(&path) {
+            Ok(lock) => lock,
+            Err(Error::Locked) => return Ok(Claim::Copy),
+            Err(e) => return Err(e),
+        };
+        let mut owner = String::new();
+        // through the lock's handle: another handle would release the lock when closed (see crate::lock)
+        let mut file = lock.file();
+        file.read_to_string(&mut owner)?;
+        if !owner.is_empty() && owner != me {
+            let still_there = aw!(self.read_manifest(Path::new(&owner))).is_ok_and(|m| m.store_id == store_id);
+            if still_there {
+                return Ok(Claim::Copy);
+            }
+        }
+        if owner != me {
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(me.as_bytes())?;
+            file.sync_all()?;
+        }
+        Ok(Claim::Ours(PendingLock { dir: pdir.to_path_buf(), store_id, lock }))
+    }
+
+    /// Opens the segment `meta` of the folder `dir`, and its index file if there is one.
+    fn open_segment(
+        &self,
+        dir: &Path,
+        meta: &SegmentMeta,
+        columns: usize,
+        start: u64,
+        options: &StoreOptions,
+        pool: &Arc<FilePool<Self>>,
+    ) -> Result<Segment<Self>> {
+        let reader = aw!(SegmentReader::<Self>::open(self, &dir.join(&meta.file), columns, pool))?.with_cache_limit(options.cache_bytes);
+        if reader.rows() != meta.rows {
+            return Err(Error::Corrupt("segment row count differs from the manifest"));
+        }
+        let index_path = dir.join(meta.file.replace(".seg", ".idx"));
+        let index = if aw!(self.exists(&index_path))? { Some(SegmentIndex::open(&index_path)?) } else { None };
+        Ok(Segment { file: meta.file.clone(), rows: meta.rows, start, reader, index })
+    }
+}
 }
 
 impl Store {
@@ -1413,25 +1484,82 @@ impl Store {
     }
 }
 
-impl<F: FileSystem> Store<F> {
+impl<F: FsBase> Store<F> {
+    fn with_me(self) -> Self {
+        let _ = self.shared.me.set(Arc::downgrade(&self.shared));
+        self
+    }
+
+    /// The word store shared by all dataframes.
+    pub fn words(&self) -> &Arc<Words> {
+        &self.shared.words
+    }
+
+    /// The folder.
+    pub fn path(&self) -> &Path {
+        &self.shared.dir
+    }
+
+    /// What opening the store found in its pending buffer: rows recovered from a process that ended without committing,
+    /// and whether the pending files were missing.
+    pub fn recovery(&self) -> RecoveryReport {
+        self.shared.recovery
+    }
+
+    /// The most segment files the store keeps open at once (default 64). Each committed segment is read from its own
+    /// file; when more segments than this are read, the least recently used file is closed and opened again on its next
+    /// read. Files that a read is using at that moment are closed when the read ends, so the count can briefly exceed
+    /// the limit by the number of reads in progress.
+    pub fn max_open_segments(&self) -> usize {
+        self.shared.segment_files.limit()
+    }
+
+    /// Changes the most segment files the store keeps open (at least 1; see [`Store::max_open_segments`]). Lowering it
+    /// closes the least recently used files at once. Read results do not depend on it, only how often a file is reopened.
+    pub fn set_max_open_segments(&self, limit: usize) {
+        self.shared.segment_files.set_limit(limit);
+    }
+
+    /// Segment files the store has open now.
+    pub fn open_segment_files(&self) -> usize {
+        self.shared.segment_files.open_files()
+    }
+
+    /// Whether rows can still be added.
+    pub fn is_writable(&self) -> bool {
+        self.shared.writable.load(Ordering::Acquire)
+    }
+
+    /// Bytes the pending rows take: the cells and row heaps of all dataframes and the words added since the last commit
+    /// (including those of a commit under way).
+    pub fn pending_bytes(&self) -> u64 {
+        let s = &self.shared;
+        let frames: u64 = s.frames.load().iter().map(|f| f.pending_bytes()).sum();
+        let word_bytes = s.committed.load().word_bytes;
+        frames + s.words.byte_len().saturating_sub(word_bytes)
+    }
+}
+
+io_impl! {
+impl<F> Store<F>, async trait StoreAsync {
     /// [`Store::create`] through the file system `fs`.
     pub fn create_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
         let dir = path.as_ref().to_path_buf();
-        fs.create_dir_all(&dir)?;
+        aw!(fs.create_dir_all(&dir))?;
         let manifest_path = dir.join("manifest");
         let already = || Error::Io(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a store exists in this folder"));
-        if exists(&fs, &manifest_path)? {
+        if aw!(fs.exists(&manifest_path))? {
             return Err(already());
         }
         let lock = acquire_writer_lock(&dir)?;
         // again under the lock: a create that ran between the check and the lock made a store here (DESIGN.md decision 127)
-        if exists(&fs, &manifest_path)? {
+        if aw!(fs.exists(&manifest_path))? {
             return Err(already());
         }
         // durable before the manifest that names its 8 bytes: a manifest without its heap is a store that cannot open
-        let heap = fs.open(&dir.join("heap.bin"), OpenMode::Create)?;
-        heap.write_all_at(0, HEAP_MAGIC.to_vec())?;
-        heap.sync_all()?;
+        let heap = aw!(fs.open(&dir.join("heap.bin"), OpenMode::Create))?;
+        aw!(heap.write_all_at(0, HEAP_MAGIC.to_vec()))?;
+        aw!(heap.sync_all())?;
         drop(heap);
         let store_id = new_store_id(&dir);
         let mapped = options.mapped();
@@ -1440,7 +1568,7 @@ impl<F: FileSystem> Store<F> {
         let (epoch, epoch_writer) = if mapped {
             let pdir = pending_dir(&dir, &pending_text);
             if !pending_text.is_empty() {
-                match claim_pending(&fs, &pdir, store_id, &dir)? {
+                match aw!(fs.claim_pending(&pdir, store_id, &dir))? {
                     Claim::Ours(lock) => pending_locks.push(Arc::new(lock)),
                     // a new random id that another store has: practically impossible
                     Claim::Copy => return Err(Error::Locked),
@@ -1461,7 +1589,7 @@ impl<F: FileSystem> Store<F> {
             mapped,
             pending_dir: pending_text,
         };
-        write_manifest(&fs, &dir, &manifest)?;
+        aw!(fs.write_manifest(&dir, &manifest))?;
         let words = Words::new(options.dictionary_bytes);
         Ok(Self {
             shared: Arc::new(Shared {
@@ -1489,19 +1617,14 @@ impl<F: FileSystem> Store<F> {
         .with_me())
     }
 
-    fn with_me(self) -> Self {
-        let _ = self.shared.me.set(Arc::downgrade(&self.shared));
-        self
-    }
-
     /// [`Store::open`] through the file system `fs`.
     pub fn open_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Self::open_with(&fs, path.as_ref(), options, true)
+        aw!(Self::open_with(&fs, path.as_ref(), options, true))
     }
 
     /// [`Store::open_read_only`] through the file system `fs`.
     pub fn open_read_only_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Self::open_with(&fs, path.as_ref(), options, false)
+        aw!(Self::open_with(&fs, path.as_ref(), options, false))
     }
 
     fn open_with(fs: &F, dir: &Path, options: StoreOptions, writable: bool) -> Result<Self> {
@@ -1510,15 +1633,16 @@ impl<F: FileSystem> Store<F> {
         // it starts over from the new manifest (DESIGN.md decision 128). The writer lock keeps the manifest of a writer.
         let mut tries = 0;
         loop {
-            let manifest = read_manifest(fs, dir)?;
-            let outdated = |tries: usize| -> Result<bool> {
-                Ok(!writable && tries < READER_RETRIES && read_manifest(fs, dir)?.epoch != manifest.epoch)
-            };
-            match Self::open_from(fs, dir, &options, &mut lock, manifest.clone()) {
-                Ok(Some(store)) => return Ok(store),
-                Ok(None) if outdated(tries)? => {}
-                Ok(None) => return Err(Error::Corrupt("the pending files of the manifest keep disappearing")),
-                Err(_) if outdated(tries)? => {}
+            let manifest = aw!(fs.read_manifest(dir))?;
+            let epoch = manifest.epoch;
+            let opened = aw!(Self::open_from(fs, dir, &options, &mut lock, manifest));
+            if let Ok(Some(store)) = opened {
+                return Ok(store);
+            }
+            let outdated = !writable && tries < READER_RETRIES && aw!(fs.read_manifest(dir))?.epoch != epoch;
+            match opened {
+                _ if outdated => {}
+                Ok(_) => return Err(Error::Corrupt("the pending files of the manifest keep disappearing")),
                 Err(e) => return Err(e),
             }
             tries += 1;
@@ -1527,7 +1651,8 @@ impl<F: FileSystem> Store<F> {
 
     /// Opens the store as `manifest` describes it. A reader gets `None` if the pending files are gone because the
     /// manifest is outdated.
-    fn open_from(fs: &F, dir: &Path, options: &StoreOptions, lock: &mut Option<FileLock>, mut manifest: Manifest) -> Result<Option<Self>> {
+    fn open_from(fs: &F, dir: &Path, options: &StoreOptions, lock: &mut Option<FileLock>, manifest: Manifest) -> Result<Option<Self>> {
+        let mut manifest = manifest;
         let writable = lock.is_some();
         if writable && manifest.sealed {
             return Err(Error::ReadOnly);
@@ -1538,21 +1663,22 @@ impl<F: FileSystem> Store<F> {
                 .iter()
                 .flat_map(|f| f.segments.iter().flat_map(|s| [s.file.clone(), s.file.replace(".seg", ".idx")]))
                 .collect();
-            for entry in fs.read_dir(dir)? {
+            for entry in aw!(fs.read_dir(dir))? {
                 let name = entry.to_string_lossy().into_owned();
                 let stray = (name.ends_with(".seg") || (name.ends_with(".idx") && name != "words.idx")) && !known.contains(&name);
                 if name == "manifest.tmp" || name.ends_with(".idx.tmp") || stray {
-                    fs.remove_file(&dir.join(&entry))?;
+                    aw!(fs.remove_file(&dir.join(&entry)))?;
                 }
             }
         }
         let heap_path = dir.join("heap.bin");
         let limit = if writable { options.dictionary_bytes } else { usize::MAX };
         let words = Words::new(limit);
-        load_heap(fs, &heap_path, manifest.heap_bytes, manifest.heap_words, &words)?;
+        aw!(fs.load_heap(&heap_path, manifest.heap_bytes, manifest.heap_words, &words))?;
         // what an interrupted commit appended (the file was just read, so it is there)
-        if writable && fs.stat(&heap_path)?.is_some_and(|stat| stat.len > manifest.heap_bytes) {
-            fs.open(&heap_path, OpenMode::Write)?.set_len(manifest.heap_bytes)?;
+        if writable && aw!(fs.stat(&heap_path))?.is_some_and(|stat| stat.len > manifest.heap_bytes) {
+            let heap = aw!(fs.open(&heap_path, OpenMode::Write))?;
+            aw!(heap.set_len(manifest.heap_bytes))?;
         }
         let word_bytes = words.byte_len();
 
@@ -1563,7 +1689,7 @@ impl<F: FileSystem> Store<F> {
         let mut pending_locks = Vec::new();
         let mut copy = false;
         if writable && in_use && !manifest.pending_dir.is_empty() {
-            match claim_pending(fs, &pdir, manifest.store_id, dir)? {
+            match aw!(fs.claim_pending(&pdir, manifest.store_id, dir))? {
                 Claim::Ours(lock) => pending_locks.push(Arc::new(lock)),
                 Claim::Copy => copy = true,
             }
@@ -1571,7 +1697,7 @@ impl<F: FileSystem> Store<F> {
         let opened = if copy { OpenedEpochs::default() } else { open_epochs(&pdir, &manifest, options, &words, writable)? };
         if opened.missing && !writable {
             // gone with a tmpfs pending_dir, or deleted by a commit that came after this manifest
-            if read_manifest(fs, dir)?.epoch != manifest.epoch {
+            if aw!(fs.read_manifest(dir))?.epoch != manifest.epoch {
                 return Ok(None);
             }
         }
@@ -1597,7 +1723,7 @@ impl<F: FileSystem> Store<F> {
             let mut segments = Vec::new();
             let mut start = 0;
             for segment in &meta.segments {
-                segments.push(Arc::new(open_segment(fs, dir, segment, meta.schema.len(), start, options, &segment_files)?));
+                segments.push(Arc::new(aw!(fs.open_segment(dir, segment, meta.schema.len(), start, options, &segment_files))?));
                 start += segment.rows;
             }
             let (pending, frame_writer) = Pending::open(epochs.live.as_ref(), id, &meta.schema, &words, options)?;
@@ -1635,7 +1761,7 @@ impl<F: FileSystem> Store<F> {
             .collect();
         let table_path = dir.join("words.idx");
         let word_table = OnceLock::new();
-        if manifest.sealed && exists(fs, &table_path)? {
+        if manifest.sealed && aw!(fs.exists(&table_path))? {
             let _ = word_table.set(WordTable::open(&table_path)?);
         }
         // a commit that a crash interrupted after its freeze: finished below
@@ -1684,56 +1810,16 @@ impl<F: FileSystem> Store<F> {
                 remove_other_epochs(live.dir(), manifest.store_id, &keep, base)?;
             }
             // nobody else has the store yet: the gate is taken because what follows stores what it guards
-            let _gate = shared.commit.enter();
+            let _gate = enter!(shared.commit);
             // a failure leaves the commit for the next one; its rows stay readable meanwhile
-            let _ = shared.flush_backlog();
+            let _ = aw!(shared.flush_backlog());
             // The only commit that changes the pending mode, directory or store id: the options and what the manifest
             // says can differ here and nowhere else, because every later commit writes what the options say.
             if shared.needs_switch()? {
-                shared.commit_gated(CommitKind::Switch)?;
+                aw!(shared.commit_gated(CommitKind::Switch))?;
             }
         }
-        Ok(Some(Store { shared }))
-    }
-
-    /// The word store shared by all dataframes.
-    pub fn words(&self) -> &Arc<Words> {
-        &self.shared.words
-    }
-
-    /// The folder.
-    pub fn path(&self) -> &Path {
-        &self.shared.dir
-    }
-
-    /// What opening the store found in its pending buffer: rows recovered from a process that ended without committing,
-    /// and whether the pending files were missing.
-    pub fn recovery(&self) -> RecoveryReport {
-        self.shared.recovery
-    }
-
-    /// The most segment files the store keeps open at once (default 64). Each committed segment is read from its own
-    /// file; when more segments than this are read, the least recently used file is closed and opened again on its next
-    /// read. Files that a read is using at that moment are closed when the read ends, so the count can briefly exceed
-    /// the limit by the number of reads in progress.
-    pub fn max_open_segments(&self) -> usize {
-        self.shared.segment_files.limit()
-    }
-
-    /// Changes the most segment files the store keeps open (at least 1; see [`Store::max_open_segments`]). Lowering it
-    /// closes the least recently used files at once. Read results do not depend on it, only how often a file is reopened.
-    pub fn set_max_open_segments(&self, limit: usize) {
-        self.shared.segment_files.set_limit(limit);
-    }
-
-    /// Segment files the store has open now.
-    pub fn open_segment_files(&self) -> usize {
-        self.shared.segment_files.open_files()
-    }
-
-    /// Whether rows can still be added.
-    pub fn is_writable(&self) -> bool {
-        self.shared.writable.load(Ordering::Acquire)
+        Ok(Some(Self { shared }))
     }
 
     /// Adds a dataframe. It is recorded in the manifest at once, so read-only stores see it; its rows are pending until
@@ -1743,13 +1829,13 @@ impl<F: FileSystem> Store<F> {
         if s.read_only {
             return Err(Error::ReadOnly);
         }
-        let _gate = s.commit.enter();
+        let _gate = enter!(s.commit);
         s.commit_intact()?;
         if !self.is_writable() {
             return Err(Error::ReadOnly);
         }
         // a new dataframe has no rows in the commit: that commit is finished first
-        s.flush_backlog()?;
+        aw!(s.flush_backlog())?;
         let frames = s.frames.load();
         let id = frames.len();
         let pending = {
@@ -1780,7 +1866,7 @@ impl<F: FileSystem> Store<F> {
         let mut all: Vec<Arc<Frame<F>>> = frames.to_vec();
         all.push(frame.clone());
         // Without the token: nobody has the frame yet, so no row reaches its buffer, and the gate keeps commits out.
-        if let Err(e) = write_manifest(&s.fs, &s.dir, &s.manifest_now(&s.committed.load(), &all)) {
+        if let Err(e) = aw!(s.fs.write_manifest(&s.dir, &s.manifest_now(&s.committed.load(), &all))) {
             s.writer.lock().ignore_poison().frames.truncate(id);
             return Err(e);
         }
@@ -1791,14 +1877,14 @@ impl<F: FileSystem> Store<F> {
     /// The dataframe with the given name.
     pub fn frame(&self, name: &str) -> Result<Arc<Frame<F>>> {
         let s = &self.shared;
-        s.refresh()?;
+        aw!(s.refresh())?;
         let find = || s.frames.load().iter().find(|f| f.name == name).cloned();
         if let Some(frame) = find() {
             return Ok(frame);
         }
         if s.follows_writer() {
             // the writer may have created it since this store was opened
-            s.reload()?;
+            aw!(s.reload())?;
         }
         find().ok_or(Error::UnknownFrame)
     }
@@ -1807,31 +1893,29 @@ impl<F: FileSystem> Store<F> {
     pub fn frame_names(&self) -> Vec<String> {
         let s = &self.shared;
         if s.follows_writer() {
-            let _ = s.reload();
+            let _ = aw!(s.reload());
         }
         s.frames.load().iter().map(|f| f.name.clone()).collect()
     }
 
     /// Rows not committed yet in all dataframes, including those of a commit under way.
     pub fn pending_rows(&self) -> u64 {
-        self.shared.frames.load().iter().map(|f| f.pending_rows()).sum()
-    }
-
-    /// Bytes the pending rows take: the cells and row heaps of all dataframes and the words added since the last commit
-    /// (including those of a commit under way).
-    pub fn pending_bytes(&self) -> u64 {
-        let s = &self.shared;
-        let frames: u64 = s.frames.load().iter().map(|f| f.pending_bytes()).sum();
-        let word_bytes = s.committed.load().word_bytes;
-        frames + s.words.byte_len().saturating_sub(word_bytes)
+        let mut rows = 0;
+        for frame in self.shared.frames.load().iter() {
+            rows += aw!(frame.pending_rows());
+        }
+        rows
     }
 
     /// Commits if any dataframe has at least `segment_rows` pending rows. Returns whether it committed.
     pub fn commit_if_full(&self) -> Result<bool> {
         let rows = self.shared.options.segment_rows as u64;
-        let full = self.shared.frames.load().iter().any(|f| f.pending_rows() >= rows);
+        let mut full = false;
+        for frame in self.shared.frames.load().iter() {
+            full = full || aw!(frame.pending_rows()) >= rows;
+        }
         if full {
-            self.commit()?;
+            aw!(self.commit())?;
         }
         Ok(full)
     }
@@ -1851,9 +1935,9 @@ impl<F: FileSystem> Store<F> {
         if !self.is_writable() {
             return Err(Error::ReadOnly);
         }
-        let trigger = self.due();
+        let trigger = aw!(self.due());
         if trigger.is_some() {
-            s.commit_gated(CommitKind::Commit)?;
+            aw!(s.commit_gated(CommitKind::Commit))?;
         }
         Ok(trigger)
     }
@@ -1862,8 +1946,10 @@ impl<F: FileSystem> Store<F> {
         let s = &self.shared;
         let policy = &s.options.commit_policy;
         let frames = s.frames.load();
-        if frames.iter().any(|f| f.pending_rows() >= s.options.segment_rows as u64) {
-            return Some(CommitTrigger::Rows);
+        for frame in frames.iter() {
+            if aw!(frame.pending_rows()) >= s.options.segment_rows as u64 {
+                return Some(CommitTrigger::Rows);
+            }
         }
         if self.pending_bytes() >= policy.max_bytes {
             return Some(CommitTrigger::Bytes);
@@ -1877,23 +1963,23 @@ impl<F: FileSystem> Store<F> {
     /// pushed from other threads meanwhile go to the next commit; `push_row` waits only while the pending rows are taken
     /// over, not while they are compressed and written (DESIGN.md 14.17).
     pub fn commit(&self) -> Result<()> {
-        self.shared.commit(CommitKind::Commit)
+        aw!(self.shared.commit(CommitKind::Commit))
     }
 
     /// Commits and closes the store for writing; it can only be opened read-only afterwards (log rotation). While it
     /// runs, `push_row` fails with [`Error::ReadOnly`] instead of waiting; if the seal fails, the store is writable
     /// again and no row is lost. The writer lock is released at once, so [`Store::build_indexes`] can run on the folder.
     pub fn seal(&self) -> Result<()> {
-        self.shared.commit(CommitKind::Seal)
+        aw!(self.shared.commit(CommitKind::Seal))
     }
 
     /// [`Store::build_indexes`] through the file system `fs`.
     pub fn build_indexes_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<IndexReport> {
         let dir = path.as_ref();
         let _lock = acquire_writer_lock(dir)?;
-        let manifest = read_manifest(&fs, dir)?;
+        let manifest = aw!(fs.read_manifest(dir))?;
         let words = Words::new(usize::MAX);
-        load_heap(&fs, &dir.join("heap.bin"), manifest.heap_bytes, manifest.heap_words, &words)?;
+        aw!(fs.load_heap(&dir.join("heap.bin"), manifest.heap_bytes, manifest.heap_words, &words))?;
         let mut report = IndexReport { segments_indexed: 0, word_table_written: false };
         let segment_files = FilePool::new(1);
         for frame in &manifest.frames {
@@ -1903,28 +1989,29 @@ impl<F: FileSystem> Store<F> {
             }
             for segment in &frame.segments {
                 let index_path = dir.join(segment.file.replace(".seg", ".idx"));
-                if exists(&fs, &index_path)? {
+                if aw!(fs.exists(&index_path))? {
                     continue;
                 }
-                let reader = SegmentReader::open(&fs, &dir.join(&segment.file), frame.schema.len(), &segment_files)?;
-                let bytes = encode_index(&options, &frame.schema, &reader, &words)?;
-                write_file_atomically(&fs, &index_path, bytes)?;
+                let reader = aw!(SegmentReader::<F>::open(&fs, &dir.join(&segment.file), frame.schema.len(), &segment_files))?;
+                // every block of the segment goes into the index
+                let bytes = aw!(reader.with_blocks(Prefetch::All, |rows| encode_index(&options, &frame.schema, rows, &words)))?;
+                aw!(fs.write_file_atomically(&index_path, bytes))?;
                 report.segments_indexed += 1;
             }
         }
         let table = dir.join("words.idx");
-        if manifest.sealed && !exists(&fs, &table)? {
-            write_file_atomically(&fs, &table, WordTable::encode(&words))?;
+        if manifest.sealed && !aw!(fs.exists(&table))? {
+            aw!(fs.write_file_atomically(&table, WordTable::encode(&words)))?;
             report.word_table_written = true;
         }
-        sync_dir_quietly(&fs, dir);
+        aw!(fs.sync_dir_quietly(dir));
         Ok(report)
     }
 
     /// The ordinal of a word in the shared heap (including the words of pending rows).
     pub fn lookup_word(&self, word: &str) -> Option<u32> {
         let s = &self.shared;
-        if s.refresh().and_then(|()| s.load_pending_words()).is_err() {
+        if aw!(s.refresh()).and_then(|()| s.load_pending_words()).is_err() {
             return None;
         }
         match s.word_table.get() {
@@ -1937,7 +2024,7 @@ impl<F: FileSystem> Store<F> {
     /// memory-mapped word table; otherwise the heap is scanned.
     pub fn words_with_prefix(&self, prefix: &str, limit: usize) -> Vec<String> {
         let s = &self.shared;
-        let _ = s.refresh().and_then(|()| s.load_pending_words());
+        let _ = aw!(s.refresh()).and_then(|()| s.load_pending_words());
         let words = &s.words;
         if let Some(table) = s.word_table.get() {
             return table.prefix(words, prefix, limit);
@@ -1952,14 +2039,14 @@ impl<F: FileSystem> Store<F> {
     /// Checks every stored checksum (all blocks of the heap, the segment indexes and the word table). Reads every file.
     pub fn verify(&self) -> Result<()> {
         let s = &self.shared;
-        let manifest = read_manifest(&s.fs, &s.dir)?;
-        let heap = read_heap(&s.fs, &s.dir.join("heap.bin"), manifest.heap_bytes)?;
+        let manifest = aw!(s.fs.read_manifest(&s.dir))?;
+        let heap = aw!(s.fs.read_heap(&s.dir.join("heap.bin"), manifest.heap_bytes))?;
         decode_heap(&heap, manifest.heap_words, |_, _| Ok(()))?;
         drop(heap);
         for frame in s.frames.load().iter() {
             let segments = frame.state.load().segments.clone();
             for segment in segments.iter() {
-                segment.reader.verify()?;
+                aw!(segment.reader.verify())?;
                 if let Some(index) = &segment.index {
                     index.verify()?;
                 }
@@ -1975,18 +2062,19 @@ impl<F: FileSystem> Store<F> {
     pub fn disk_bytes(&self) -> Result<u64> {
         let s = &self.shared;
         let mut total = 0;
-        for entry in s.fs.read_dir(&s.dir)? {
+        for entry in aw!(s.fs.read_dir(&s.dir))? {
             let name = entry.to_string_lossy();
             if name == "manifest" || name == "heap.bin" || name.ends_with(".seg") || name.ends_with(".idx") {
                 // a file removed since the listing (a manifest being replaced, an index being rebuilt) takes no space
-                total += s.fs.stat(&s.dir.join(&entry))?.map_or(0, |stat| stat.len);
+                total += aw!(s.fs.stat(&s.dir.join(&entry)))?.map_or(0, |stat| stat.len);
             }
         }
         Ok(total)
     }
 }
+}
 
-impl<F: FileSystem> Shared<F> {
+impl<F: FsBase> Shared<F> {
     fn is_writable(&self) -> bool {
         self.writable.load(Ordering::Acquire)
     }
@@ -2016,74 +2104,10 @@ impl<F: FileSystem> Shared<F> {
         }
     }
 
-    /// A commit or a seal: waits for the commit gate (a commit running on another thread), then runs.
-    fn commit(&self, kind: CommitKind) -> Result<()> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
-        }
-        let _gate = self.commit.enter();
-        self.commit_gated(kind)
-    }
-
-    /// Commits (DESIGN.md 7 and 14.17), with the commit gate held: finishes an earlier commit that failed, freezes the
-    /// pending rows under the writer token (short, no file I/O through `fs`), then writes them without it.
-    ///
-    /// A commit that fails after its freeze leaves the frozen rows readable and to the next commit. A seal clears
-    /// `writable` in its freeze, so that pushes fail at once instead of waiting for its file I/O, and a seal that
-    /// fails is undone: the frozen buffers take rows again and the store is writable again. The switch commit of a
-    /// writable open is undone the same way.
-    fn commit_gated(&self, kind: CommitKind) -> Result<()> {
-        self.commit_intact()?;
-        // after the gate: a seal that was running when this call came has succeeded or been undone by now
-        if !self.is_writable() {
-            return Err(Error::ReadOnly);
-        }
-        self.flush_backlog()?;
-        if kind == CommitKind::Commit && self.needs_switch()? {
-            // only a writable open sees options that differ from the manifest (see `Store::open_from`)
-            return Err(Error::Corrupt("the pending settings changed after open"));
-        }
-        let seal = kind == CommitKind::Seal;
-        let target = self.pending_target(seal)?;
-        let (frozen, replaced) = {
-            let mut writer = self.writer.lock().or_poisoned()?;
-            let (frozen, replaced) = self.freeze(&mut writer, &target, seal, kind == CommitKind::Commit)?;
-            if seal {
-                self.writable.store(false, Ordering::Release);
-            }
-            // a commit never gives the frozen buffers back: their writers (and dedup maps) go now
-            (frozen, (kind != CommitKind::Commit).then_some(replaced))
-        };
-        let Err(e) = self.finish(&frozen) else { return Ok(()) };
-        match replaced {
-            // the frozen rows stay readable; the next commit finishes this one first
-            None => drop(self.backlog.store(frozen)),
-            Some(replaced) => {
-                // No push went on since the freeze of a seal (`writable` was clear). After that of a switch commit
-                // nobody else has the store. A poisoned token was refused at the freeze, and no push ran since.
-                let mut writer = self.writer.lock().ignore_poison();
-                self.unfreeze(&mut writer, &frozen, replaced);
-                if seal {
-                    self.writable.store(true, Ordering::Release);
-                }
-            }
-        }
-        Err(e)
-    }
-
     /// With the commit gate held: an error if a commit, a seal or a `create_frame` panicked before (it may have switched
     /// part of the state over), as a poisoned commit lock was.
     fn commit_intact(&self) -> Result<()> {
         if self.commit.panicked() { Err(Error::Corrupt(crate::sync::POISONED)) } else { Ok(()) }
-    }
-
-    /// Finishes a commit whose rows were frozen before (one that failed, or that a crash interrupted). Commit gate.
-    fn flush_backlog(&self) -> Result<()> {
-        if let Some(frozen) = self.backlog.load() {
-            self.finish(&frozen)?;
-            self.backlog.take();
-        }
-        Ok(())
     }
 
     /// Whether the options ask for another pending mode or directory than the manifest names, or the store has no id
@@ -2092,41 +2116,6 @@ impl<F: FileSystem> Shared<F> {
         let wanted = if self.options.mapped() { self.options.pending_dir_text()? } else { String::new() };
         let committed = self.committed.load();
         Ok(committed.store_id == 0 || committed.mapped != self.options.mapped() || committed.pending_dir != wanted)
-    }
-
-    /// Where the next epoch goes, with the lock of its files taken if they are in a shared directory. Commit gate, and
-    /// before the writer token: taking that lock can read another store's manifest.
-    fn pending_target(&self, seal: bool) -> Result<PendingTarget> {
-        let old_id = self.committed.load().store_id;
-        let mut store_id = if old_id == 0 { new_store_id(&self.dir) } else { old_id };
-        let mapped = !seal && self.options.mapped();
-        let pending_text = if mapped { self.options.pending_dir_text()? } else { String::new() };
-        if mapped && !pending_text.is_empty() {
-            store_id = self.hold_pending_lock(&pending_dir(&self.dir, &pending_text), store_id)?;
-        }
-        Ok(PendingTarget { store_id, mapped, pending_text })
-    }
-
-    /// Takes the lock of the pending files of `store_id` in the shared directory `dir` (DESIGN.md 14.18). Returns the id
-    /// to use: a new one if another store holds `store_id` there. Commit gate.
-    fn hold_pending_lock(&self, dir: &Path, store_id: u128) -> Result<u128> {
-        let locks = self.pending_locks.load();
-        if locks.iter().any(|l| l.dir == dir && l.store_id == store_id) {
-            return Ok(store_id);
-        }
-        let mut id = store_id;
-        for _ in 0..3 {
-            match claim_pending(&self.fs, dir, id, &self.dir)? {
-                Claim::Ours(lock) => {
-                    let mut held: Vec<Arc<PendingLock>> = locks.to_vec();
-                    held.push(Arc::new(lock));
-                    self.pending_locks.store(held);
-                    return Ok(id);
-                }
-                Claim::Copy => id = new_store_id(&self.dir),
-            }
-        }
-        Err(Error::Locked)
     }
 
     /// Releases (and deletes) the pending locks other than the one of the files in use. Commit gate.
@@ -2236,103 +2225,181 @@ impl<F: FileSystem> Shared<F> {
         self.keep_pending_lock(committed.mapped, &committed.pending_dir, committed.store_id);
     }
 
+    /// Whether this is a read-only store that follows a writer with a mapped pending buffer.
+    fn follows_writer(&self) -> bool {
+        if !self.read_only {
+            return false;
+        }
+        let committed = self.committed.load();
+        committed.mapped && !committed.sealed
+    }
+
+    /// Read-only stores: loads the words of pending rows published since the last call (cheap when there are none).
+    fn load_pending_words(&self) -> Result<()> {
+        if !self.read_only {
+            return Ok(());
+        }
+        let has_new = self.epochs.load().all().any(|e| e.has_new_words());
+        if has_new {
+            // the writer of the words first, then the epochs: advance and reload switch them while they hold it
+            let mut words = self.words.writer()?;
+            let epochs = self.epochs.load();
+            for epoch in epochs.all() {
+                epoch.load_words(&mut words)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// With the reload gate held: an error if a reload panicked before, as a poisoned reload lock was.
+    fn reload_intact(&self) -> Result<()> {
+        if self.reload.panicked() { Err(Error::Corrupt(crate::sync::POISONED)) } else { Ok(()) }
+    }
+}
+
+io_impl! {
+impl<F> Shared<F>, async trait SharedAsync {
+    /// A commit or a seal: waits for the commit gate (a commit running on another thread), then runs.
+    fn commit(&self, kind: CommitKind) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let _gate = enter!(self.commit);
+        aw!(self.commit_gated(kind))
+    }
+
+    /// Commits (DESIGN.md 7 and 14.17), with the commit gate held: finishes an earlier commit that failed, freezes the
+    /// pending rows under the writer token (short, no file I/O through `fs`), then writes them without it.
+    ///
+    /// A commit that fails after its freeze leaves the frozen rows readable and to the next commit. A seal clears
+    /// `writable` in its freeze, so that pushes fail at once instead of waiting for its file I/O, and a seal that
+    /// fails is undone: the frozen buffers take rows again and the store is writable again. The switch commit of a
+    /// writable open is undone the same way.
+    fn commit_gated(&self, kind: CommitKind) -> Result<()> {
+        self.commit_intact()?;
+        // after the gate: a seal that was running when this call came has succeeded or been undone by now
+        if !self.is_writable() {
+            return Err(Error::ReadOnly);
+        }
+        aw!(self.flush_backlog())?;
+        if kind == CommitKind::Commit && self.needs_switch()? {
+            // only a writable open sees options that differ from the manifest (see `Store::open_from`)
+            return Err(Error::Corrupt("the pending settings changed after open"));
+        }
+        let seal = kind == CommitKind::Seal;
+        let target = aw!(self.pending_target(seal))?;
+        let (frozen, replaced) = {
+            let mut writer = self.writer.lock().or_poisoned()?;
+            let (frozen, replaced) = self.freeze(&mut writer, &target, seal, kind == CommitKind::Commit)?;
+            if seal {
+                self.writable.store(false, Ordering::Release);
+            }
+            // a commit never gives the frozen buffers back: their writers (and dedup maps) go now
+            (frozen, (kind != CommitKind::Commit).then_some(replaced))
+        };
+        let Err(e) = aw!(self.finish(&frozen)) else { return Ok(()) };
+        match replaced {
+            // the frozen rows stay readable; the next commit finishes this one first
+            None => drop(self.backlog.store(frozen)),
+            Some(replaced) => {
+                // No push went on since the freeze of a seal (`writable` was clear). After that of a switch commit
+                // nobody else has the store. A poisoned token was refused at the freeze, and no push ran since.
+                let mut writer = self.writer.lock().ignore_poison();
+                self.unfreeze(&mut writer, &frozen, replaced);
+                if seal {
+                    self.writable.store(true, Ordering::Release);
+                }
+            }
+        }
+        Err(e)
+    }
+
+    /// Finishes a commit whose rows were frozen before (one that failed, or that a crash interrupted). Commit gate.
+    fn flush_backlog(&self) -> Result<()> {
+        if let Some(frozen) = self.backlog.load() {
+            aw!(self.finish(&frozen))?;
+            self.backlog.take();
+        }
+        Ok(())
+    }
+
+    /// Where the next epoch goes, with the lock of its files taken if they are in a shared directory. Commit gate, and
+    /// before the writer token: taking that lock can read another store's manifest.
+    fn pending_target(&self, seal: bool) -> Result<PendingTarget> {
+        let old_id = self.committed.load().store_id;
+        let mut store_id = if old_id == 0 { new_store_id(&self.dir) } else { old_id };
+        let mapped = !seal && self.options.mapped();
+        let pending_text = if mapped { self.options.pending_dir_text()? } else { String::new() };
+        if mapped && !pending_text.is_empty() {
+            store_id = aw!(self.hold_pending_lock(&pending_dir(&self.dir, &pending_text), store_id))?;
+        }
+        Ok(PendingTarget { store_id, mapped, pending_text })
+    }
+
+    /// Takes the lock of the pending files of `store_id` in the shared directory `dir` (DESIGN.md 14.18). Returns the id
+    /// to use: a new one if another store holds `store_id` there. Commit gate.
+    fn hold_pending_lock(&self, dir: &Path, store_id: u128) -> Result<u128> {
+        let locks = self.pending_locks.load();
+        if locks.iter().any(|l| l.dir == dir && l.store_id == store_id) {
+            return Ok(store_id);
+        }
+        let mut id = store_id;
+        for _ in 0..3 {
+            match aw!(self.fs.claim_pending(dir, id, &self.dir))? {
+                Claim::Ours(lock) => {
+                    let mut held: Vec<Arc<PendingLock>> = locks.to_vec();
+                    held.push(Arc::new(lock));
+                    self.pending_locks.store(held);
+                    return Ok(id);
+                }
+                Claim::Copy => id = new_store_id(&self.dir),
+            }
+        }
+        Err(Error::Locked)
+    }
+
     /// Step 2 of a commit, under the commit gate and without the writer token: the new words and one segment per
     /// dataframe from the committing buffers, then the manifest, then the switch-over. Everything that can fail comes
     /// before the manifest, so a failure changes nothing in memory and the commit can be finished later (DESIGN.md
     /// decision 126). No lock is held while a file is read or written.
+    ///
+    /// It has to run to its end once it has begun: see [`Unfinished`].
     fn finish(&self, frozen: &Frozen) -> Result<()> {
+        let unfinished = Unfinished(&self.commit);
+        let result = aw!(self.finish_steps(frozen));
+        // it returned: whatever it says, it left nothing half-done
+        std::mem::forget(unfinished);
+        result
+    }
+
+    /// The steps of [`Shared::finish`].
+    fn finish_steps(&self, frozen: &Frozen) -> Result<()> {
         let committed = self.committed.load();
-        let (heap_bytes, heap_words, old_id, sealed) = (committed.heap_bytes, committed.heap_words, committed.store_id, committed.sealed);
+        let (heap_bytes, heap_words, old_id) = (committed.heap_bytes, committed.heap_words, committed.store_id);
         let o = &self.options;
         let new_words: Vec<&str> =
             (heap_words..frozen.words).map(|i| self.words.get(i).ok_or(Error::Corrupt("missing word"))).collect::<Result<_>>()?;
         let blocks = encode_heap_blocks(&new_words, o.heap_block_bytes, o.zstd_level)?;
         drop(new_words);
-        let heap_len = append_heap(&self.fs, &self.dir.join("heap.bin"), heap_bytes, blocks)?;
+        let heap_len = aw!(self.fs.append_heap(&self.dir.join("heap.bin"), heap_bytes, blocks))?;
 
         let frames = self.frames.load();
         // the states do not change until the switch-over below: only the holder of the commit gate stores them
         let states: Vec<Arc<FrameState<F>>> = frames.iter().map(|frame| frame.state.load()).collect();
         let mut new_segments: Vec<Option<Segment<F>>> = frames.iter().map(|_| None).collect();
-        let discard = |new_segments: &mut Vec<Option<Segment<F>>>| {
-            for segment in new_segments.iter_mut().filter_map(Option::take) {
-                let file = segment.file.clone();
-                drop(segment);
-                self.remove_segment_files(&file);
+        let written = aw!(self.write_commit(frozen, heap_len, committed.sealed, &frames, &states, &mut new_segments));
+        let (manifest, table) = match written {
+            Ok(written) => written,
+            Err(e) => {
+                // the segments that were written before the step that failed
+                for segment in new_segments.into_iter().flatten() {
+                    let file = segment.file.clone();
+                    drop(segment);
+                    aw!(self.remove_segment_files(&file));
+                }
+                return Err(e);
             }
         };
-        for (i, (frame, state)) in frames.iter().zip(&states).enumerate() {
-            let Some(committing) = &state.committing else { continue };
-            let written = committing.rows().and_then(|rows| {
-                if rows == 0 {
-                    return Ok(None);
-                }
-                let meta = SegmentMeta { file: format!("f{}-{:06}.seg", frame.id, state.next_segment), rows };
-                let start = state.committed_rows;
-                let made = committing
-                    .encode_segment(&frame.schema, &self.words, o)
-                    .and_then(|(segment, index)| self.write_segment_files(&meta.file, segment, index))
-                    .and_then(|()| open_segment(&self.fs, &self.dir, &meta, frame.schema.len(), start, o, &self.segment_files));
-                if made.is_err() {
-                    self.remove_segment_files(&meta.file);
-                }
-                made.map(Some)
-            });
-            match written {
-                Ok(segment) => new_segments[i] = segment,
-                Err(e) => {
-                    discard(&mut new_segments);
-                    return Err(e);
-                }
-            }
-        }
-        let table = if frozen.seal {
-            let made = (|| {
-                let path = self.dir.join("words.idx");
-                let bytes = WordTable::encode(&self.words);
-                write_file_atomically(&self.fs, &path, bytes)?;
-                WordTable::open(&path)
-            })();
-            match made {
-                Ok(table) => Some(table),
-                Err(e) => {
-                    discard(&mut new_segments);
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
-
-        let manifest = Manifest {
-            sealed: frozen.seal || sealed,
-            heap_bytes: heap_len,
-            heap_words: frozen.words,
-            frames: frames
-                .iter()
-                .zip(&states)
-                .zip(&new_segments)
-                .map(|((frame, state), new)| {
-                    let mut segments: Vec<SegmentMeta> =
-                        state.segments.iter().map(|s| SegmentMeta { file: s.file.clone(), rows: s.rows }).collect();
-                    segments.extend(new.as_ref().map(|s| SegmentMeta { file: s.file.clone(), rows: s.rows }));
-                    FrameMeta {
-                        name: frame.name.clone(),
-                        schema: frame.schema.clone(),
-                        segments,
-                        next_segment: state.next_segment + u32::from(new.is_some()),
-                    }
-                })
-                .collect(),
-            epoch: frozen.next,
-            store_id: frozen.store_id,
-            mapped: frozen.mapped,
-            pending_dir: frozen.pending_text.clone(),
-        };
-        if let Err(e) = write_manifest(&self.fs, &self.dir, &manifest) {
-            discard(&mut new_segments);
-            return Err(e);
-        }
 
         // The manifest is replaced: the commit happened. Now switch the in-memory state over (nothing fails here).
         for ((frame, state), new) in frames.iter().zip(&states).zip(new_segments) {
@@ -2379,11 +2446,81 @@ impl<F: FileSystem> Shared<F> {
         Ok(())
     }
 
+    /// The files of a commit after the heap: one segment (and its index) per dataframe with committing rows, put into
+    /// `new_segments` as they are made, the word table of a seal, and last the manifest, which is the commit point.
+    /// When it fails, the caller removes the files of `new_segments`. `states` are the states of `frames`.
+    fn write_commit(
+        &self,
+        frozen: &Frozen,
+        heap_len: u64,
+        sealed: bool,
+        frames: &[Arc<Frame<F>>],
+        states: &[Arc<FrameState<F>>],
+        new_segments: &mut [Option<Segment<F>>],
+    ) -> Result<(Manifest, Option<WordTable>)> {
+        for (i, (frame, state)) in frames.iter().zip(states).enumerate() {
+            let Some(committing) = &state.committing else { continue };
+            let rows = committing.rows()?;
+            if rows == 0 {
+                continue;
+            }
+            let meta = SegmentMeta { file: format!("f{}-{:06}.seg", frame.id, state.next_segment), rows };
+            let made = aw!(self.write_segment(frame, committing, &meta, state.committed_rows));
+            if made.is_err() {
+                aw!(self.remove_segment_files(&meta.file));
+            }
+            new_segments[i] = Some(made?);
+        }
+        let table = if frozen.seal {
+            let path = self.dir.join("words.idx");
+            aw!(self.fs.write_file_atomically(&path, WordTable::encode(&self.words)))?;
+            Some(WordTable::open(&path)?)
+        } else {
+            None
+        };
+
+        let manifest = Manifest {
+            sealed: frozen.seal || sealed,
+            heap_bytes: heap_len,
+            heap_words: frozen.words,
+            frames: frames
+                .iter()
+                .zip(states)
+                .zip(new_segments.iter())
+                .map(|((frame, state), new)| {
+                    let mut segments: Vec<SegmentMeta> =
+                        state.segments.iter().map(|s| SegmentMeta { file: s.file.clone(), rows: s.rows }).collect();
+                    segments.extend(new.as_ref().map(|s| SegmentMeta { file: s.file.clone(), rows: s.rows }));
+                    FrameMeta {
+                        name: frame.name.clone(),
+                        schema: frame.schema.clone(),
+                        segments,
+                        next_segment: state.next_segment + u32::from(new.is_some()),
+                    }
+                })
+                .collect(),
+            epoch: frozen.next,
+            store_id: frozen.store_id,
+            mapped: frozen.mapped,
+            pending_dir: frozen.pending_text.clone(),
+        };
+        aw!(self.fs.write_manifest(&self.dir, &manifest))?;
+        Ok((manifest, table))
+    }
+
+    /// Encodes the rows of `committing` as the segment `meta` of `frame`, writes its files and opens it; `start` is the
+    /// number of its first row.
+    fn write_segment(&self, frame: &Frame<F>, committing: &Pending, meta: &SegmentMeta, start: u64) -> Result<Segment<F>> {
+        let (segment, index) = committing.encode_segment(&frame.schema, &self.words, &self.options)?;
+        aw!(self.write_segment_files(&meta.file, segment, index))?;
+        aw!(self.fs.open_segment(&self.dir, meta, frame.schema.len(), start, &self.options, &self.segment_files))
+    }
+
     /// Writes the bytes of the segment `file` and of its index (`.seg` -> `.idx`) into the folder.
     fn write_segment_files(&self, file: &str, segment: Vec<u8>, index: Option<Vec<u8>>) -> Result<()> {
-        write_new_file(&self.fs, &self.dir.join(file), segment)?;
+        aw!(self.fs.write_new_file(&self.dir.join(file), segment))?;
         if let Some(index) = index {
-            write_file_atomically(&self.fs, &self.dir.join(file.replace(".seg", ".idx")), index)?;
+            aw!(self.fs.write_file_atomically(&self.dir.join(file.replace(".seg", ".idx")), index))?;
         }
         Ok(())
     }
@@ -2392,17 +2529,8 @@ impl<F: FileSystem> Shared<F> {
     /// commit already returns its own error, files that were never written are the usual case, and whatever stays is
     /// removed when the store is next opened for writing (`Store::open_from`).
     fn remove_segment_files(&self, file: &str) {
-        let _ = self.fs.remove_file(&self.dir.join(file));
-        let _ = self.fs.remove_file(&self.dir.join(file.replace(".seg", ".idx")));
-    }
-
-    /// Whether this is a read-only store that follows a writer with a mapped pending buffer.
-    fn follows_writer(&self) -> bool {
-        if !self.read_only {
-            return false;
-        }
-        let committed = self.committed.load();
-        committed.mapped && !committed.sealed
+        let _ = aw!(self.fs.remove_file(&self.dir.join(file)));
+        let _ = aw!(self.fs.remove_file(&self.dir.join(file.replace(".seg", ".idx"))));
     }
 
     /// Read-only stores: picks up a commit of the writer, and follows it into the next epoch when it starts one
@@ -2419,16 +2547,16 @@ impl<F: FileSystem> Shared<F> {
                 // new ones (the manifest is read only in this state).
                 let committed = self.committed.load();
                 let (dir, id, number) = (pending_dir(&self.dir, &committed.pending_dir), committed.store_id, committed.epoch);
-                crate::pending::epoch_exists(&dir, id, number) || read_manifest(&self.fs, &self.dir)?.epoch != number
+                crate::pending::epoch_exists(&dir, id, number) || aw!(self.fs.read_manifest(&self.dir))?.epoch != number
             }
         };
         if reload {
-            self.reload()?;
+            aw!(self.reload())?;
         }
         let epochs = self.epochs.load();
         let starts_next = epochs.committing.is_none() && epochs.live.as_ref().is_some_and(|e| e.next() != 0 && e.superseded_by() == 0);
         if starts_next {
-            self.advance()?;
+            aw!(self.advance())?;
         }
         Ok(())
     }
@@ -2436,7 +2564,7 @@ impl<F: FileSystem> Shared<F> {
     /// Read-only stores: the writer froze the current epoch for a commit; its buffers become the committing ones and the
     /// next epoch's take the new rows.
     fn advance(&self) -> Result<()> {
-        let _reload = self.reload.enter();
+        let _reload = enter!(self.reload);
         self.reload_intact()?;
         let epochs = self.epochs.load();
         let Some(current) = epochs.live.clone() else { return Ok(()) };
@@ -2445,7 +2573,7 @@ impl<F: FileSystem> Shared<F> {
             return Ok(()); // another thread did it
         }
         if current.superseded_by() != 0 {
-            return self.reload_gated();
+            return aw!(self.reload_gated());
         }
         let store_id = self.committed.load().store_id;
         // The frozen epoch gets no more words: all of them, then the next epoch's words come after them.
@@ -2456,7 +2584,7 @@ impl<F: FileSystem> Shared<F> {
         };
         let Some((next, _)) = Epoch::open(current.dir(), store_id, number, base_words, self.options.chunk_sizes(), false)? else {
             // the commit is over and the writer deleted it already
-            return self.reload_gated();
+            return aw!(self.reload_gated());
         };
         let frames = self.frames.load();
         let pending: Vec<Arc<Pending>> = frames
@@ -2476,50 +2604,28 @@ impl<F: FileSystem> Shared<F> {
         Ok(())
     }
 
-    /// Read-only stores: loads the words of pending rows published since the last call (cheap when there are none).
-    fn load_pending_words(&self) -> Result<()> {
-        if !self.read_only {
-            return Ok(());
-        }
-        let has_new = self.epochs.load().all().any(|e| e.has_new_words());
-        if has_new {
-            // the writer of the words first, then the epochs: advance and reload switch them while they hold it
-            let mut words = self.words.writer()?;
-            let epochs = self.epochs.load();
-            for epoch in epochs.all() {
-                epoch.load_words(&mut words)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Read-only stores: re-reads the manifest and takes over what changed: new words, new segments, new dataframes and
     /// the pending buffers of a new epoch.
     fn reload(&self) -> Result<()> {
-        let _reload = self.reload.enter();
+        let _reload = enter!(self.reload);
         self.reload_intact()?;
-        self.reload_gated()
-    }
-
-    /// With the reload gate held: an error if a reload panicked before, as a poisoned reload lock was.
-    fn reload_intact(&self) -> Result<()> {
-        if self.reload.panicked() { Err(Error::Corrupt(crate::sync::POISONED)) } else { Ok(()) }
+        aw!(self.reload_gated())
     }
 
     /// [`Shared::reload`] with the reload gate held.
     fn reload_gated(&self) -> Result<()> {
         let mut tries = 0;
         loop {
-            let manifest = read_manifest(&self.fs, &self.dir)?;
-            let outdated = |tries: usize| -> Result<bool> {
-                Ok(tries < READER_RETRIES && read_manifest(&self.fs, &self.dir)?.epoch != manifest.epoch)
-            };
-            match self.reload_from(&manifest) {
-                Ok(true) => return Ok(()),
-                Ok(false) if outdated(tries)? => {}
-                Ok(false) => return Err(Error::Corrupt("the pending files of the manifest keep disappearing")),
-                // the writer committed again and deleted what this manifest names: start over (DESIGN.md decision 128)
-                Err(_) if outdated(tries)? => {}
+            let manifest = aw!(self.fs.read_manifest(&self.dir))?;
+            let reloaded = aw!(self.reload_from(&manifest));
+            if let Ok(true) = reloaded {
+                return Ok(());
+            }
+            // the writer committed again and deleted what this manifest names: start over (DESIGN.md decision 128)
+            let outdated = tries < READER_RETRIES && aw!(self.fs.read_manifest(&self.dir))?.epoch != manifest.epoch;
+            match reloaded {
+                _ if outdated => {}
+                Ok(_) => return Err(Error::Corrupt("the pending files of the manifest keep disappearing")),
                 Err(e) => return Err(e),
             }
             tries += 1;
@@ -2548,8 +2654,12 @@ impl<F: FileSystem> Shared<F> {
             let sizes = self.options.chunk_sizes();
             match Epoch::open(&pdir, manifest.store_id, manifest.epoch, manifest.heap_words, sizes, false)? {
                 Some((epoch, _)) => Plan::Fresh(Some(epoch)),
-                None if read_manifest(&self.fs, &self.dir)?.epoch != manifest.epoch => return Ok(false),
-                None => Plan::Fresh(None),
+                None => {
+                    if aw!(self.fs.read_manifest(&self.dir))?.epoch != manifest.epoch {
+                        return Ok(false);
+                    }
+                    Plan::Fresh(None)
+                }
             }
         } else {
             Plan::Fresh(None)
@@ -2579,15 +2689,9 @@ impl<F: FileSystem> Shared<F> {
                 let mut all: Vec<Arc<Segment<F>>> = segments.iter().cloned().collect();
                 let mut start = committed_rows;
                 for segment in &meta.segments[segments.len()..] {
-                    all.push(Arc::new(open_segment(
-                        &self.fs,
-                        &self.dir,
-                        segment,
-                        meta.schema.len(),
-                        start,
-                        &self.options,
-                        &self.segment_files,
-                    )?));
+                    let columns = meta.schema.len();
+                    let opened = aw!(self.fs.open_segment(&self.dir, segment, columns, start, &self.options, &self.segment_files))?;
+                    all.push(Arc::new(opened));
                     start += segment.rows;
                 }
                 Some((Arc::new(all), start))
@@ -2613,7 +2717,7 @@ impl<F: FileSystem> Shared<F> {
         let have = self.words.word_count();
         let heap: Option<Vec<Box<str>>> = match &plan {
             Plan::Fresh(_) if have < manifest.heap_words => {
-                let bytes = read_heap(&self.fs, &self.dir.join("heap.bin"), manifest.heap_bytes)?;
+                let bytes = aw!(self.fs.read_heap(&self.dir.join("heap.bin"), manifest.heap_bytes))?;
                 let mut tail = Vec::new();
                 decode_heap(&bytes, manifest.heap_words, |ordinal, word| {
                     if ordinal >= have {
@@ -2626,7 +2730,7 @@ impl<F: FileSystem> Shared<F> {
             _ => None,
         };
         let table_path = self.dir.join("words.idx");
-        let table = match manifest.sealed && self.word_table.get().is_none() && exists(&self.fs, &table_path)? {
+        let table = match manifest.sealed && self.word_table.get().is_none() && aw!(self.fs.exists(&table_path))? {
             true => Some(WordTable::open(&table_path)?),
             false => None,
         };
@@ -2704,6 +2808,7 @@ impl<F: FileSystem> Shared<F> {
         Ok(true)
     }
 }
+}
 
 /// The bytes of the index file of a segment, built from its rows in `src`. It does no I/O.
 fn encode_index(options: &StoreOptions, schema: &Schema, src: &impl RowSource, words: &Words) -> Result<Vec<u8>> {
@@ -2724,9 +2829,11 @@ pub struct IndexReport {
 mod tests {
     use super::*;
     use crate::dataframe::decode_value;
+    use crate::fs::{AsyncFileSystem, PoolFile, PoolFs};
+    use crate::gate::tests::block_on;
 
     fn read_manifest(dir: &Path) -> Result<Manifest> {
-        super::read_manifest(&StdFs, dir)
+        StdFs.read_manifest(dir)
     }
 
     fn options() -> StoreOptions {
@@ -2753,15 +2860,206 @@ mod tests {
         .unwrap()
     }
 
-    fn push<F: FileSystem>(frame: &Frame<F>, id: u64) -> u64 {
+    fn push(frame: &impl Probe, id: u64) -> u64 {
         let msg = format!("request {} from host-{} finished with status {}", id % 13, id % 5, 200 + id % 3);
         let data = format!(r#"{{"id":{id},"text":"line one\nline {}","tags":["a","b"]}}"#, id % 9);
         let score = if id % 4 == 0 { Value::Null } else { Value::F64(id as f64 * 0.5) };
-        frame.push_row(&[Value::U64(id), Value::Str(&msg), Value::Str(&data), Value::Blob(&[id as u8; 4]), score]).unwrap()
+        frame.push_values(&[Value::U64(id), Value::Str(&msg), Value::Str(&data), Value::Blob(&[id as u8; 4]), score]).unwrap()
     }
 
-    fn all_rows<F: FileSystem>(frame: &Frame<F>) -> Vec<Vec<OwnedValue>> {
-        frame.rows().map(|r| r.unwrap()).collect()
+    fn all_rows(frame: &impl Probe) -> Vec<Vec<OwnedValue>> {
+        frame.all_rows()
+    }
+
+    // ---- one scenario, both stores --------------------------------------------------------------------------------------
+
+    /// What the helpers of these tests need of a dataframe, whichever store it belongs to: the dataframe of an
+    /// [`AsyncStore`] answers by running its futures to their end on the calling thread.
+    trait Probe {
+        fn push_values(&self, row: &[Value<'_>]) -> Result<u64>;
+        fn row_count(&self) -> u64;
+        fn read_row(&self, row: u64) -> Result<Vec<OwnedValue>>;
+        fn all_rows(&self) -> Vec<Vec<OwnedValue>>;
+        fn ids(&self, query: &Query) -> Vec<u64>;
+        fn matches(&self, query: &Query) -> u64;
+    }
+
+    impl<F: FileSystem> Probe for Frame<F> {
+        fn push_values(&self, row: &[Value<'_>]) -> Result<u64> {
+            self.push_row(row)
+        }
+
+        fn row_count(&self) -> u64 {
+            self.len()
+        }
+
+        fn read_row(&self, row: u64) -> Result<Vec<OwnedValue>> {
+            self.row(row)
+        }
+
+        fn all_rows(&self) -> Vec<Vec<OwnedValue>> {
+            self.rows().map(|r| r.unwrap()).collect()
+        }
+
+        fn ids(&self, query: &Query) -> Vec<u64> {
+            self.search(query).unwrap().map(|r| r.unwrap()).collect()
+        }
+
+        fn matches(&self, query: &Query) -> u64 {
+            self.count(query).unwrap()
+        }
+    }
+
+    impl<F: AsyncFileSystem> Probe for AsyncFrame<F> {
+        fn push_values(&self, row: &[Value<'_>]) -> Result<u64> {
+            self.push_row(row)
+        }
+
+        fn row_count(&self) -> u64 {
+            block_on(self.len()).0
+        }
+
+        fn read_row(&self, row: u64) -> Result<Vec<OwnedValue>> {
+            block_on(self.row(row)).0
+        }
+
+        fn all_rows(&self) -> Vec<Vec<OwnedValue>> {
+            block_on(async {
+                let (mut rows, mut all) = (self.rows(), Vec::new());
+                while let Some(row) = rows.next().await {
+                    all.push(row.unwrap());
+                }
+                all
+            })
+            .0
+        }
+
+        fn ids(&self, query: &Query) -> Vec<u64> {
+            block_on(async { asynchronous::next_ids_of(&mut self.search(query).await.unwrap(), usize::MAX).await }).0
+        }
+
+        fn matches(&self, query: &Query) -> u64 {
+            block_on(self.count(query)).0.unwrap()
+        }
+    }
+
+    impl<T: Probe> Probe for Arc<T> {
+        fn push_values(&self, row: &[Value<'_>]) -> Result<u64> {
+            (**self).push_values(row)
+        }
+
+        fn row_count(&self) -> u64 {
+            (**self).row_count()
+        }
+
+        fn read_row(&self, row: u64) -> Result<Vec<OwnedValue>> {
+            (**self).read_row(row)
+        }
+
+        fn all_rows(&self) -> Vec<Vec<OwnedValue>> {
+            (**self).all_rows()
+        }
+
+        fn ids(&self, query: &Query) -> Vec<u64> {
+            (**self).ids(query)
+        }
+
+        fn matches(&self, query: &Query) -> u64 {
+            (**self).matches(query)
+        }
+    }
+
+    /// What a scenario of [`both_stores!`] sees when it runs on a blocking store.
+    mod blocking {
+        use super::*;
+
+        /// The store of the scenario.
+        pub(super) type S<F = StdFs> = Store<F>;
+        /// The file system of the scenarios that count calls or inject failures.
+        pub(super) type Fs = TestFs;
+
+        /// A call of the store or of a dataframe, run to its end: here the call itself.
+        macro_rules! run_blocking {
+            ($call:expr) => {
+                $call
+            };
+        }
+        pub(super) use run_blocking as run;
+
+        pub(super) fn shared<F: FsBase>(store: &Store<F>) -> &Arc<Shared<F>> {
+            &store.shared
+        }
+
+        /// The next `n` matches of a running search.
+        #[cfg(feature = "mmap")]
+        pub(super) fn next_ids<F: FileSystem>(ids: &mut RowIds<'_, F>, n: usize) -> Vec<u64> {
+            ids.by_ref().take(n).map(|r| r.unwrap()).collect()
+        }
+    }
+
+    /// What a scenario of [`both_stores!`] sees when it runs on an asynchronous store.
+    mod asynchronous {
+        use super::*;
+
+        pub(super) type S<F = PoolFs> = AsyncStore<F>;
+        pub(super) type Fs = AsyncTestFs;
+
+        /// A call of the store or of a dataframe, run to its end: its future, polled on this thread until it is ready.
+        macro_rules! run_asynchronous {
+            ($call:expr) => {
+                crate::gate::tests::block_on($call).0
+            };
+        }
+        pub(super) use run_asynchronous as run;
+
+        pub(super) fn shared<F: AsyncFileSystem>(store: &AsyncStore<F>) -> &Arc<Shared<F>> {
+            &store.store.shared
+        }
+
+        pub(super) async fn next_ids_of<F: AsyncFileSystem>(ids: &mut AsyncRowIds<'_, F>, n: usize) -> Vec<u64> {
+            let mut found = Vec::new();
+            while found.len() < n {
+                match ids.next().await {
+                    Some(row) => found.push(row.unwrap()),
+                    None => break,
+                }
+            }
+            found
+        }
+
+        #[cfg(feature = "mmap")]
+        pub(super) fn next_ids<F: AsyncFileSystem>(ids: &mut AsyncRowIds<'_, F>, n: usize) -> Vec<u64> {
+            block_on(next_ids_of(ids, n)).0
+        }
+    }
+
+    /// One scenario for both stores: makes a module `$name` with the tests `blocking` and `asynchronous`, which run the
+    /// same body. In the body `S` is the store ([`Store`] or [`AsyncStore`]), `Fs` its fault-injecting file system, and
+    /// `run!(call)` runs a call of the store or of a dataframe to its end (the call itself, or its future under
+    /// `block_on`); `shared` and `next_ids` are the functions of the modules above.
+    macro_rules! both_stores {
+        ($(#[$meta:meta])* fn $name:ident() $body:block) => {
+            $(#[$meta])*
+            mod $name {
+                // not every scenario names something of the tests module
+                #[allow(unused_imports)]
+                use super::*;
+
+                #[test]
+                fn blocking() {
+                    #[allow(unused_imports)]
+                    use super::blocking::*;
+                    $body
+                }
+
+                #[test]
+                fn asynchronous() {
+                    #[allow(unused_imports)]
+                    use super::asynchronous::*;
+                    $body
+                }
+            }
+        };
     }
 
     /// A search over the buffered rows while another thread pushes rows with new words (and a third commits) must not
@@ -2823,157 +3121,167 @@ mod tests {
         assert_eq!(store.frame("events").unwrap().len(), 3000);
     }
 
-    #[test]
-    fn commit_and_reopen_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let before;
-        {
-            let store = Store::create(dir.path(), options()).unwrap();
-            let frame = store.create_frame("logs", schema()).unwrap();
-            for id in 0..100 {
-                assert_eq!(push(&frame, id), id);
+    both_stores! {
+        fn commit_and_reopen_round_trip() {
+            let dir = tempfile::tempdir().unwrap();
+            let before;
+            {
+                let store = run!(S::create(dir.path(), options())).unwrap();
+                let frame = run!(store.create_frame("logs", schema())).unwrap();
+                for id in 0..100 {
+                    assert_eq!(push(&frame, id), id);
+                }
+                run!(store.commit()).unwrap();
+                for id in 100..150 {
+                    assert_eq!(push(&frame, id), id);
+                }
+                run!(store.commit()).unwrap();
+                assert_eq!((run!(frame.len()), run!(frame.pending_rows()), run!(store.pending_rows())), (150, 0, 0));
+                before = all_rows(&frame);
             }
-            store.commit().unwrap();
-            for id in 100..150 {
-                assert_eq!(push(&frame, id), id);
-            }
-            store.commit().unwrap();
-            assert_eq!((frame.len(), frame.pending_rows()), (150, 0));
-            before = all_rows(&frame);
+            let store = run!(S::open(dir.path(), options())).unwrap();
+            let frame = run!(store.frame("logs")).unwrap();
+            assert_eq!((run!(frame.len()), run!(frame.is_empty())), (150, false));
+            assert_eq!(all_rows(&frame), before);
+            assert_eq!(run!(frame.row(120)).unwrap()[0], OwnedValue::U64(120));
+            assert_eq!(run!(frame.value(120, 0)).unwrap(), OwnedValue::U64(120));
+            assert_eq!(run!(frame.value(120, 1)).unwrap(), before[120][1]);
+            let mut out = BytesMut::from(&b"> "[..]);
+            assert!(run!(frame.write_string(7, 1, &mut out)).unwrap());
+            assert_eq!(&out[..], b"> request 7 from host-2 finished with status 201");
+            assert_eq!(run!(store.frame_names()), ["logs"]);
+            assert!(matches!(run!(store.frame("nope")), Err(Error::UnknownFrame)));
+            assert!(matches!(run!(frame.row(150)), Err(Error::RowOutOfRange)));
+            assert!(run!(store.disk_bytes()).unwrap() > 0);
+            assert_eq!((frame.name(), frame.schema().len(), store.path(), store.is_writable()), ("logs", 5, dir.path(), true));
         }
-        let store = Store::open(dir.path(), options()).unwrap();
-        let frame = store.frame("logs").unwrap();
-        assert_eq!(frame.len(), 150);
-        assert_eq!(all_rows(&frame), before);
-        assert_eq!(frame.row(120).unwrap()[0], OwnedValue::U64(120));
-        let mut out = BytesMut::new();
-        assert!(frame.write_string(7, 1, &mut out).unwrap());
-        assert_eq!(&out[..], b"request 7 from host-2 finished with status 201");
-        assert_eq!(store.frame_names(), ["logs"]);
-        assert!(matches!(store.frame("nope"), Err(Error::UnknownFrame)));
-        assert!(matches!(frame.row(150), Err(Error::RowOutOfRange)));
     }
 
-    #[test]
-    fn uncommitted_rows_are_readable_but_lost_on_close_in_memory_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let options = || StoreOptions { pending: PendingMode::Memory, ..options() };
-        {
-            let store = Store::create(dir.path(), options()).unwrap();
-            let frame = store.create_frame("logs", schema()).unwrap();
-            for id in 0..10 {
-                push(&frame, id);
+    both_stores! {
+        fn uncommitted_rows_are_readable_but_lost_on_close_in_memory_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            let options = || StoreOptions { pending: PendingMode::Memory, ..options() };
+            {
+                let store = run!(S::create(dir.path(), options())).unwrap();
+                let frame = run!(store.create_frame("logs", schema())).unwrap();
+                for id in 0..10 {
+                    push(&frame, id);
+                }
+                run!(store.commit()).unwrap();
+                for id in 10..15 {
+                    push(&frame, id);
+                }
+                assert_eq!(run!(frame.len()), 15);
+                assert_eq!(frame.read_row(12).unwrap()[0], OwnedValue::U64(12)); // from the buffer
+                assert_eq!(frame.read_row(3).unwrap()[0], OwnedValue::U64(3)); // from a segment
             }
-            store.commit().unwrap();
-            for id in 10..15 {
-                push(&frame, id);
-            }
-            assert_eq!(frame.len(), 15);
-            assert_eq!(frame.row(12).unwrap()[0], OwnedValue::U64(12)); // from the buffer
-            assert_eq!(frame.row(3).unwrap()[0], OwnedValue::U64(3)); // from a segment
-        }
-        let store = Store::open(dir.path(), options()).unwrap();
-        assert_eq!(store.frame("logs").unwrap().len(), 10);
-        assert_eq!(store.recovery(), RecoveryReport::default());
+            let store = run!(S::open(dir.path(), options())).unwrap();
+            assert_eq!(run!(store.frame("logs")).unwrap().row_count(), 10);
+            assert_eq!(store.recovery(), RecoveryReport::default());
+    }
     }
 
-    #[cfg(feature = "mmap")]
-    #[test]
-    fn uncommitted_rows_survive_a_close_in_mapped_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let expected = {
-            let store = Store::create(dir.path(), options()).unwrap();
-            let frame = store.create_frame("logs", schema()).unwrap();
-            for id in 0..10 {
-                push(&frame, id);
-            }
-            store.commit().unwrap();
-            for id in 10..15 {
-                push(&frame, id);
-            }
-            all_rows(&frame)
-        };
-        let store = Store::open(dir.path(), options()).unwrap();
-        assert_eq!(store.recovery(), RecoveryReport { pending_rows: 5, pending_files_missing: false });
-        let frame = store.frame("logs").unwrap();
-        assert_eq!((frame.len(), frame.pending_rows()), (15, 5));
-        assert_eq!(all_rows(&frame), expected);
-        // writing goes on after the recovered rows
-        push(&frame, 15);
-        store.commit().unwrap();
-        drop(store);
-        let frame = Store::open_read_only(dir.path(), options()).unwrap().frame("logs").unwrap();
-        assert_eq!((frame.len(), frame.pending_rows()), (16, 0));
-        assert_eq!(&all_rows(&frame)[..15], &expected[..]);
+    both_stores! {
+        #[cfg(feature = "mmap")]
+        fn uncommitted_rows_survive_a_close_in_mapped_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            let expected = {
+                let store = run!(S::create(dir.path(), options())).unwrap();
+                let frame = run!(store.create_frame("logs", schema())).unwrap();
+                for id in 0..10 {
+                    push(&frame, id);
+                }
+                run!(store.commit()).unwrap();
+                for id in 10..15 {
+                    push(&frame, id);
+                }
+                all_rows(&frame)
+            };
+            let store = run!(S::open(dir.path(), options())).unwrap();
+            assert_eq!(store.recovery(), RecoveryReport { pending_rows: 5, pending_files_missing: false });
+            let frame = run!(store.frame("logs")).unwrap();
+            assert_eq!((run!(frame.len()), run!(frame.pending_rows())), (15, 5));
+            assert_eq!(all_rows(&frame), expected);
+            // writing goes on after the recovered rows
+            push(&frame, 15);
+            run!(store.commit()).unwrap();
+            drop(store);
+            let frame = run!(run!(S::open_read_only(dir.path(), options())).unwrap().frame("logs")).unwrap();
+            assert_eq!((run!(frame.len()), run!(frame.pending_rows())), (16, 0));
+            assert_eq!(&all_rows(&frame)[..15], &expected[..]);
+    }
     }
 
-    #[test]
-    fn the_dictionary_survives_a_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let count;
-        {
-            let store = Store::create(dir.path(), options()).unwrap();
-            let frame = store.create_frame("logs", schema()).unwrap();
+    both_stores! {
+        fn the_dictionary_survives_a_reopen() {
+            let dir = tempfile::tempdir().unwrap();
+            let count;
+            {
+                let store = run!(S::create(dir.path(), options())).unwrap();
+                let frame = run!(store.create_frame("logs", schema())).unwrap();
+                for id in 0..50 {
+                    push(&frame, id);
+                }
+                run!(store.commit()).unwrap();
+                count = store.words().word_count();
+            }
+            let store = run!(S::open(dir.path(), options())).unwrap();
+            let frame = run!(store.frame("logs")).unwrap();
+            assert_eq!(store.words().word_count(), count);
             for id in 0..50 {
+                push(&frame, id); // the same words again
+            }
+            assert_eq!(store.words().word_count(), count);
+            run!(store.commit()).unwrap();
+            drop(store);
+            let store = run!(S::open(dir.path(), options())).unwrap();
+            assert_eq!(run!(store.frame("logs")).unwrap().row_count(), 100);
+            assert_eq!(run!(store.frame("logs")).unwrap().read_row(77).unwrap()[0], OwnedValue::U64(27));
+    }
+    }
+
+    both_stores! {
+        fn two_dataframes_share_one_heap() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = run!(S::create(dir.path(), options())).unwrap();
+            let a = run!(store.create_frame("a", schema())).unwrap();
+            let b = run!(store.create_frame("b", schema())).unwrap();
+            assert!(matches!(run!(store.create_frame("a", schema())), Err(Error::FrameExists)));
+            push(&a, 1);
+            let count = store.words().word_count();
+            push(&b, 1);
+            assert_eq!(store.words().word_count(), count);
+            run!(store.commit()).unwrap();
+            drop(store);
+            let store = run!(S::open(dir.path(), options())).unwrap();
+            assert_eq!(run!(store.frame("b")).unwrap().read_row(0).unwrap(), run!(store.frame("a")).unwrap().read_row(0).unwrap());
+    }
+    }
+
+    both_stores! {
+        fn a_second_writer_is_refused_but_readers_see_committed_data() {
+            let dir = tempfile::tempdir().unwrap();
+            let options = || StoreOptions { pending: PendingMode::Memory, ..options() };
+            let store = run!(S::create(dir.path(), options())).unwrap();
+            let frame = run!(store.create_frame("logs", schema())).unwrap();
+            for id in 0..20 {
                 push(&frame, id);
             }
-            store.commit().unwrap();
-            count = store.words().word_count();
-        }
-        let store = Store::open(dir.path(), options()).unwrap();
-        let frame = store.frame("logs").unwrap();
-        assert_eq!(store.words().word_count(), count);
-        for id in 0..50 {
-            push(&frame, id); // the same words again
-        }
-        assert_eq!(store.words().word_count(), count);
-        store.commit().unwrap();
-        drop(store);
-        let store = Store::open(dir.path(), options()).unwrap();
-        assert_eq!(store.frame("logs").unwrap().len(), 100);
-        assert_eq!(store.frame("logs").unwrap().row(77).unwrap()[0], OwnedValue::U64(27));
+            run!(store.commit()).unwrap();
+            for id in 20..30 {
+                push(&frame, id); // not committed
+            }
+            assert!(matches!(run!(S::open(dir.path(), options())), Err(Error::Locked)));
+            let reader = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let seen = run!(reader.frame("logs")).unwrap();
+            assert_eq!(run!(seen.len()), 20);
+            assert_eq!(seen.read_row(19).unwrap()[0], OwnedValue::U64(19));
+            assert!(matches!(seen.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)));
+            assert!(matches!(run!(reader.commit()), Err(Error::ReadOnly)));
+            assert!(matches!(run!(reader.create_frame("x", schema())), Err(Error::ReadOnly)));
+            run!(store.commit()).unwrap();
+            assert_eq!(run!(run!(S::open_read_only(dir.path(), options())).unwrap().frame("logs")).unwrap().row_count(), 30);
     }
-
-    #[test]
-    fn two_dataframes_share_one_heap() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(dir.path(), options()).unwrap();
-        let a = store.create_frame("a", schema()).unwrap();
-        let b = store.create_frame("b", schema()).unwrap();
-        assert!(matches!(store.create_frame("a", schema()), Err(Error::FrameExists)));
-        push(&a, 1);
-        let count = store.words().word_count();
-        push(&b, 1);
-        assert_eq!(store.words().word_count(), count);
-        store.commit().unwrap();
-        drop(store);
-        let store = Store::open(dir.path(), options()).unwrap();
-        assert_eq!(store.frame("b").unwrap().row(0).unwrap(), store.frame("a").unwrap().row(0).unwrap());
-    }
-
-    #[test]
-    fn a_second_writer_is_refused_but_readers_see_committed_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let options = || StoreOptions { pending: PendingMode::Memory, ..options() };
-        let store = Store::create(dir.path(), options()).unwrap();
-        let frame = store.create_frame("logs", schema()).unwrap();
-        for id in 0..20 {
-            push(&frame, id);
-        }
-        store.commit().unwrap();
-        for id in 20..30 {
-            push(&frame, id); // not committed
-        }
-        assert!(matches!(Store::open(dir.path(), options()), Err(Error::Locked)));
-        let reader = Store::open_read_only(dir.path(), options()).unwrap();
-        let seen = reader.frame("logs").unwrap();
-        assert_eq!(seen.len(), 20);
-        assert_eq!(seen.row(19).unwrap()[0], OwnedValue::U64(19));
-        assert!(matches!(seen.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)));
-        assert!(matches!(reader.commit(), Err(Error::ReadOnly)));
-        assert!(matches!(reader.create_frame("x", schema()), Err(Error::ReadOnly)));
-        store.commit().unwrap();
-        assert_eq!(Store::open_read_only(dir.path(), options()).unwrap().frame("logs").unwrap().len(), 30);
     }
 
     /// A child process forked by another thread holds a copy of the lock file until it executes; dropping a store must
@@ -3006,47 +3314,49 @@ mod tests {
         assert_eq!(locked, 0, "spurious Error::Locked on reopen");
     }
 
-    #[test]
-    fn sealing_ends_writing() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let store = Store::create(dir.path(), options()).unwrap();
-            let frame = store.create_frame("logs", schema()).unwrap();
-            for id in 0..5 {
-                push(&frame, id);
+    both_stores! {
+        fn sealing_ends_writing() {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let store = run!(S::create(dir.path(), options())).unwrap();
+                let frame = run!(store.create_frame("logs", schema())).unwrap();
+                for id in 0..5 {
+                    push(&frame, id);
+                }
+                run!(store.seal()).unwrap();
+                assert!(!store.is_writable());
+                assert!(matches!(frame.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)));
+                assert!(matches!(run!(store.commit()), Err(Error::ReadOnly)));
             }
-            store.seal().unwrap();
-            assert!(!store.is_writable());
-            assert!(matches!(frame.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)));
-            assert!(matches!(store.commit(), Err(Error::ReadOnly)));
-        }
-        assert!(matches!(Store::open(dir.path(), options()), Err(Error::ReadOnly)));
-        assert_eq!(Store::open_read_only(dir.path(), options()).unwrap().frame("logs").unwrap().len(), 5);
+            assert!(matches!(run!(S::open(dir.path(), options())), Err(Error::ReadOnly)));
+            assert_eq!(run!(run!(S::open_read_only(dir.path(), options())).unwrap().frame("logs")).unwrap().row_count(), 5);
+    }
     }
 
-    #[test]
-    fn leftovers_of_an_interrupted_commit_are_cleaned_up() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let store = Store::create(dir.path(), options()).unwrap();
-            let frame = store.create_frame("logs", schema()).unwrap();
-            for id in 0..40 {
-                push(&frame, id);
+    both_stores! {
+        fn leftovers_of_an_interrupted_commit_are_cleaned_up() {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let store = run!(S::create(dir.path(), options())).unwrap();
+                let frame = run!(store.create_frame("logs", schema())).unwrap();
+                for id in 0..40 {
+                    push(&frame, id);
+                }
+                run!(store.commit()).unwrap();
             }
-            store.commit().unwrap();
-        }
-        let committed = std::fs::metadata(dir.path().join("heap.bin")).unwrap().len();
-        let mut heap = std::fs::OpenOptions::new().append(true).open(dir.path().join("heap.bin")).unwrap();
-        heap.write_all(b"half written words").unwrap();
-        std::fs::write(dir.path().join("f0-000099.seg"), b"stray segment").unwrap();
-        std::fs::write(dir.path().join("manifest.tmp"), b"stray manifest").unwrap();
-        let store = Store::open(dir.path(), options()).unwrap();
-        assert_eq!(store.frame("logs").unwrap().len(), 40);
-        assert_eq!(std::fs::metadata(dir.path().join("heap.bin")).unwrap().len(), committed);
-        assert!(!dir.path().join("f0-000099.seg").exists() && !dir.path().join("manifest.tmp").exists());
-        push(&store.frame("logs").unwrap(), 40);
-        store.commit().unwrap();
-        assert_eq!(store.frame("logs").unwrap().len(), 41);
+            let committed = std::fs::metadata(dir.path().join("heap.bin")).unwrap().len();
+            let mut heap = std::fs::OpenOptions::new().append(true).open(dir.path().join("heap.bin")).unwrap();
+            heap.write_all(b"half written words").unwrap();
+            std::fs::write(dir.path().join("f0-000099.seg"), b"stray segment").unwrap();
+            std::fs::write(dir.path().join("manifest.tmp"), b"stray manifest").unwrap();
+            let store = run!(S::open(dir.path(), options())).unwrap();
+            assert_eq!(run!(store.frame("logs")).unwrap().row_count(), 40);
+            assert_eq!(std::fs::metadata(dir.path().join("heap.bin")).unwrap().len(), committed);
+            assert!(!dir.path().join("f0-000099.seg").exists() && !dir.path().join("manifest.tmp").exists());
+            push(&run!(store.frame("logs")).unwrap(), 40);
+            run!(store.commit()).unwrap();
+            assert_eq!(run!(store.frame("logs")).unwrap().row_count(), 41);
+    }
     }
 
     #[test]
@@ -3104,7 +3414,7 @@ mod tests {
         };
         let load = |len: u64, count: u32, limit: usize| {
             let words = Words::new(limit);
-            load_heap(&StdFs, &path, len, count, &words).map(|()| words)
+            StdFs.load_heap(&path, len, count, &words).map(|()| words)
         };
         let len = write(&["aa", "bb", "cc", "dddd", "ee"]);
         let words = load(len, 5, usize::MAX).unwrap();
@@ -3147,35 +3457,36 @@ mod tests {
         assert_eq!(all_rows(&reopened.frame("logs").unwrap()).len() as u64, stored);
     }
 
-    #[test]
-    fn commit_if_full_and_concurrent_writers() {
-        let dir = tempfile::tempdir().unwrap();
-        let small = StoreOptions { segment_rows: 50, ..options() };
-        let store = Store::create(dir.path(), small.clone()).unwrap();
-        let frame = store.create_frame("logs", schema()).unwrap();
-        std::thread::scope(|scope| {
-            for thread in 0..4u64 {
-                let (frame, store) = (&frame, &store);
-                scope.spawn(move || {
-                    for i in 0..100u64 {
-                        push(frame, thread * 1000 + i);
-                        if i % 10 == 0 {
-                            store.commit_if_full().unwrap();
+    both_stores! {
+        fn commit_if_full_and_concurrent_writers() {
+            let dir = tempfile::tempdir().unwrap();
+            let small = StoreOptions { segment_rows: 50, ..options() };
+            let store = run!(S::create(dir.path(), small.clone())).unwrap();
+            let frame = run!(store.create_frame("logs", schema())).unwrap();
+            std::thread::scope(|scope| {
+                for thread in 0..4u64 {
+                    let (frame, store) = (&frame, &store);
+                    scope.spawn(move || {
+                        for i in 0..100u64 {
+                            push(frame, thread * 1000 + i);
+                            if i % 10 == 0 {
+                                run!(store.commit_if_full()).unwrap();
+                            }
                         }
-                    }
-                });
-            }
-        });
-        store.commit().unwrap();
-        assert_eq!(frame.len(), 400);
-        drop(store);
-        let store = Store::open(dir.path(), small).unwrap();
-        let mut ids: Vec<u64> =
-            all_rows(&store.frame("logs").unwrap()).iter().map(|r| if let OwnedValue::U64(id) = r[0] { id } else { panic!() }).collect();
-        assert!(read_manifest(dir.path()).unwrap().frames[0].segments.len() > 1);
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), 400);
+                    });
+                }
+            });
+            run!(store.commit()).unwrap();
+            assert_eq!(run!(frame.len()), 400);
+            drop(store);
+            let store = run!(S::open(dir.path(), small)).unwrap();
+            let rows = all_rows(&run!(store.frame("logs")).unwrap());
+            let mut ids: Vec<u64> = rows.iter().map(|r| if let OwnedValue::U64(id) = r[0] { id } else { panic!() }).collect();
+            assert!(read_manifest(dir.path()).unwrap().frames[0].segments.len() > 1);
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), 400);
+    }
     }
 
     // ---- search ----------------------------------------------------------------------------------------------------
@@ -3205,10 +3516,10 @@ mod tests {
         (level.to_owned(), msg, data)
     }
 
-    fn push_search_row(frame: &Frame, i: u64) {
+    fn push_search_row(frame: &impl Probe, i: u64) {
         let (level, msg, data) = texts(i);
         let n = if i % 10 == 0 { Value::Null } else { Value::I64(((i * 7) % 100) as i64) };
-        frame.push_row(&[Value::I64(i as i64), Value::Str(&level), Value::Str(&msg), Value::Str(&data), n]).unwrap();
+        frame.push_values(&[Value::I64(i as i64), Value::Str(&level), Value::Str(&msg), Value::Str(&data), n]).unwrap();
     }
 
     fn has_word(text: &str, word: &str, ci: bool, splitter: &dyn Splitter) -> bool {
@@ -3272,266 +3583,311 @@ mod tests {
         ]
     }
 
-    fn check_search(frame: &Frame, label: &str) {
-        let rows = frame.len();
+    fn check_search(frame: &impl Probe, label: &str) {
+        let rows = frame.row_count();
         for (name, query, expected) in cases(rows) {
-            let got: Vec<u64> = frame.search(&query).unwrap().map(|r| r.unwrap()).collect();
-            assert_eq!(got, expected, "{label}: {name}");
-            assert_eq!(frame.count(&query).unwrap(), expected.len() as u64, "{label}: {name} (count)");
+            assert_eq!(frame.ids(&query), expected, "{label}: {name}");
+            assert_eq!(frame.matches(&query), expected.len() as u64, "{label}: {name} (count)");
         }
-    }
-
-    #[test]
-    fn search_matches_the_ground_truth_in_every_state() {
-        ground_truth_in_every_state(options());
-    }
-
-    #[test]
-    fn search_matches_the_ground_truth_in_every_state_in_memory_mode() {
-        ground_truth_in_every_state(StoreOptions { pending: PendingMode::Memory, ..options() });
     }
 
     /// The ground-truth queries on the writer's frames and, with a mapped buffer, on a read-only store that follows the
-    /// writer: pending rows only, one segment, a segment plus pending rows, and after sealing.
-    fn ground_truth_in_every_state(options: StoreOptions) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(dir.path(), options.clone()).unwrap();
-        let (indexed, plain) =
-            (store.create_frame("indexed", search_schema(true)).unwrap(), store.create_frame("plain", search_schema(false)).unwrap());
-        let reader = Store::open_read_only(dir.path(), options.clone()).unwrap();
-        let live = options.mapped();
-        let check_reader = |label: &str| {
-            if live {
-                check_search(&reader.frame("indexed").unwrap(), &format!("reader, {label}"));
-                check_search(&reader.frame("plain").unwrap(), &format!("reader plain, {label}"));
-            }
-        };
-        let push = |range: std::ops::Range<u64>| {
-            for i in range {
-                push_search_row(&indexed, i);
-                push_search_row(&plain, i);
-            }
-        };
-        push(0..60); // everything still in the buffer
-        check_search(&indexed, "indexed, buffer");
-        check_search(&plain, "plain, buffer");
-        check_reader("buffer");
-        assert_eq!(reader.frame("indexed").unwrap().len(), if live { 60 } else { 0 });
-        store.commit().unwrap();
-        check_search(&indexed, "indexed, segment");
-        check_search(&plain, "plain, segment");
-        check_reader("segment");
-        push(60..100); // a segment plus a buffer
-        check_search(&indexed, "indexed, segment+buffer");
-        check_search(&plain, "plain, segment+buffer");
-        check_reader("segment+buffer");
-        store.commit().unwrap();
-        push(100..130);
-        check_reader("two segments+buffer");
-        store.commit().unwrap();
-        store.seal().unwrap();
-        check_reader("sealed");
-        if live {
-            assert_eq!(reader.frame("indexed").unwrap().len(), 130);
-            assert!(!reader.words_with_prefix("req", 5).is_empty());
-            assert!(reader.shared.word_table.get().is_some(), "the reader took over the word table of the seal");
-        }
-        drop(store);
-        let store = Store::open_read_only(dir.path(), options).unwrap();
-        check_search(&store.frame("indexed").unwrap(), "indexed, reopened, 3 segments");
-        check_search(&store.frame("plain").unwrap(), "plain, reopened");
-        store.verify().unwrap();
-        assert!(dir.path().join("f0-000000.idx").exists() && dir.path().join("words.idx").exists());
-    }
-
-    #[test]
-    fn the_buffer_index_is_refreshed_after_inserts_and_commits() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(dir.path(), options()).unwrap();
-        let frame = store.create_frame("indexed", search_schema(true)).unwrap();
-        let q = Query::new().word(2, "request");
-        for i in 0..10 {
-            push_search_row(&frame, i);
-        }
-        assert_eq!(frame.count(&q).unwrap(), 10);
-        for i in 10..15 {
-            push_search_row(&frame, i);
-        }
-        assert_eq!(frame.count(&q).unwrap(), 15);
-        store.commit().unwrap();
-        for i in 15..25 {
-            push_search_row(&frame, i); // same buffer size as before the first commit's cached index
-        }
-        assert_eq!(frame.count(&q).unwrap(), 25);
-        assert_eq!(frame.count(&Query::new().equals(0, Value::I64(24))).unwrap(), 1);
-    }
-
-    #[test]
-    fn sorting_and_pagination() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(dir.path(), options()).unwrap();
-        let frame = store.create_frame("indexed", search_schema(true)).unwrap();
-        for i in 0..40 {
-            push_search_row(&frame, i);
-        }
-        store.commit().unwrap();
-        for i in 40..50 {
-            push_search_row(&frame, i);
-        }
-        let all = Query::new();
-        let by_n = |descending| Some(OrderBy { column: 4, descending });
-        let page = |order_by, offset, limit| frame.search_page(&all, &Page { order_by, offset, limit }).unwrap();
-        let plain = page(None, 5, 3);
-        assert_eq!((plain.total, plain.rows), (50, vec![5, 6, 7]));
-        let key = |row: u64| if row % 10 == 0 { None } else { Some(((row * 7) % 100) as i64) };
-        let mut expected: Vec<u64> = (0..50).collect();
-        expected.sort_by_key(|&r| (key(r).is_none(), key(r), r)); // nulls last, ties by row number
-        assert_eq!(page(by_n(false), 0, 50).rows, expected);
-        let mut descending: Vec<u64> = (0..50).filter(|&r| key(r).is_some()).collect();
-        descending.sort_by_key(|&r| (std::cmp::Reverse(key(r)), r));
-        let result = page(by_n(true), 0, 50).rows;
-        assert_eq!(result[..descending.len()], descending[..]);
-        assert!(result[descending.len()..].iter().all(|&r| r % 10 == 0));
-        assert_eq!(page(by_n(false), 45, 10).rows, expected[45..]);
-        let filtered = frame.search_page(&Query::new().word(2, "timeout"), &Page { order_by: by_n(true), offset: 0, limit: 2 }).unwrap();
-        assert_eq!((filtered.total, filtered.rows.len()), (13, 2));
-        let text_order = Page { order_by: Some(OrderBy { column: 1, descending: false }), offset: 0, limit: 1 };
-        assert!(matches!(frame.search_page(&all, &text_order), Err(Error::TypeMismatch { .. })));
-    }
-
-    #[test]
-    fn invalid_queries_are_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(dir.path(), options()).unwrap();
-        let frame = store.create_frame("f", search_schema(true)).unwrap();
-        push_search_row(&frame, 1);
-        assert!(matches!(frame.search(&Query::new().word(2, "")), Err(Error::InvalidQuery(_))));
-        assert!(matches!(frame.search(&Query::new().phrase(2, "")), Err(Error::InvalidQuery(_))));
-        assert!(matches!(frame.search(&Query::new().word(0, "x")), Err(Error::TypeMismatch { .. })));
-        assert!(matches!(frame.search(&Query::new().word(9, "x")), Err(Error::ColumnOutOfRange)));
-        assert!(matches!(frame.search(&Query::new().range(1, None, None)), Err(Error::TypeMismatch { .. })));
-        assert!(matches!(frame.search(&Query::new().equals(0, Value::Str("x"))), Err(Error::TypeMismatch { .. })));
-        assert!(matches!(
-            frame.search(&Query::new().equals(0, Value::I64(1)).range(0, Some(Value::Str("a")), None)),
-            Err(Error::TypeMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn inline_runs_are_not_words_but_are_found_by_equality() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(dir.path(), options()).unwrap();
-        let schema = Schema::new(vec![
-            Column::new("id", ColumnType::String).index_equality(),
-            Column::new("text", ColumnType::String).index_words(),
-        ])
-        .unwrap();
-        let frame = store.create_frame("f", schema).unwrap();
-        let uuid = "28cb7d12-4175-485f-8b91-02be9c532039";
-        let tool = "toolu_01UAgYH3kvbEkEaocV5KPN7N";
-        frame.push_row(&[Value::Str(uuid), Value::Str(&format!("session {uuid} used {tool}"))]).unwrap();
-        frame.push_row(&[Value::Str(tool), Value::Str("session none")]).unwrap();
-        store.commit().unwrap();
-        assert_eq!(frame.count(&Query::new().word(1, "session")).unwrap(), 2);
-        assert_eq!(frame.count(&Query::new().word(1, "28cb7d12")).unwrap(), 0); // part of an inline UUID
-        assert_eq!(frame.count(&Query::new().word(1, "01UAgYH3kvbEkEaocV5KPN7N")).unwrap(), 0); // inline opaque run
-        assert_eq!(frame.count(&Query::new().equals(0, Value::Str(uuid))).unwrap(), 1);
-        assert_eq!(frame.count(&Query::new().equals(0, Value::Str(tool))).unwrap(), 1);
-    }
-
-    #[test]
-    fn word_table_gives_prefix_suggestions_before_and_after_sealing() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(dir.path(), options()).unwrap();
-        let frame = store.create_frame("f", search_schema(true)).unwrap();
-        for i in 0..30 {
-            push_search_row(&frame, i);
-        }
-        let before = store.words_with_prefix("us", 100);
-        assert_eq!(before, ["user0", "user1", "user2", "user3", "user4", "user5", "user6"]);
-        assert!(store.lookup_word("timeout").is_some());
-        store.seal().unwrap();
-        assert_eq!(store.words_with_prefix("us", 3), ["user0", "user1", "user2"]);
-        drop(store);
-        let reopened = Store::open_read_only(dir.path(), options()).unwrap();
-        assert_eq!(reopened.words_with_prefix("us", 100), before);
-        assert!(reopened.words_with_prefix("zzz", 5).is_empty());
-    }
-
-    #[test]
-    fn verify_detects_a_damaged_index() {
-        for compress in [false, true] {
+    /// writer: pending rows only, one segment, a segment plus pending rows, and after sealing. A macro, because it runs
+    /// inside a scenario of [`both_stores!`].
+    macro_rules! ground_truth_in_every_state {
+        ($options:expr) => {{
+            let options: StoreOptions = $options;
             let dir = tempfile::tempdir().unwrap();
-            let opts = StoreOptions { compress_indexes: compress, ..options() };
+            let store = run!(S::create(dir.path(), options.clone())).unwrap();
+            let indexed = run!(store.create_frame("indexed", search_schema(true))).unwrap();
+            let plain = run!(store.create_frame("plain", search_schema(false))).unwrap();
+            let reader = run!(S::open_read_only(dir.path(), options.clone())).unwrap();
+            let live = options.mapped();
+            let check_reader = |label: &str| {
+                if live {
+                    check_search(&run!(reader.frame("indexed")).unwrap(), &format!("reader, {label}"));
+                    check_search(&run!(reader.frame("plain")).unwrap(), &format!("reader plain, {label}"));
+                }
+            };
+            let push = |range: std::ops::Range<u64>| {
+                for i in range {
+                    push_search_row(&indexed, i);
+                    push_search_row(&plain, i);
+                }
+            };
+            push(0..60); // everything still in the buffer
+            check_search(&indexed, "indexed, buffer");
+            check_search(&plain, "plain, buffer");
+            check_reader("buffer");
+            assert_eq!(run!(reader.frame("indexed")).unwrap().row_count(), if live { 60 } else { 0 });
+            run!(store.commit()).unwrap();
+            check_search(&indexed, "indexed, segment");
+            check_search(&plain, "plain, segment");
+            check_reader("segment");
+            push(60..100); // a segment plus a buffer
+            check_search(&indexed, "indexed, segment+buffer");
+            check_search(&plain, "plain, segment+buffer");
+            check_reader("segment+buffer");
+            run!(store.commit()).unwrap();
+            push(100..130);
+            check_reader("two segments+buffer");
+            run!(store.commit()).unwrap();
+            run!(store.seal()).unwrap();
+            check_reader("sealed");
+            if live {
+                assert_eq!(run!(reader.frame("indexed")).unwrap().row_count(), 130);
+                assert!(!run!(reader.words_with_prefix("req", 5)).is_empty());
+                assert!(shared(&reader).word_table.get().is_some(), "the reader took over the word table of the seal");
+            }
+            drop(store);
+            let store = run!(S::open_read_only(dir.path(), options)).unwrap();
+            check_search(&run!(store.frame("indexed")).unwrap(), "indexed, reopened, 3 segments");
+            check_search(&run!(store.frame("plain")).unwrap(), "plain, reopened");
+            run!(store.verify()).unwrap();
+            assert!(dir.path().join("f0-000000.idx").exists() && dir.path().join("words.idx").exists());
+        }};
+    }
+
+    both_stores! {
+        fn search_matches_the_ground_truth_in_every_state() {
+            ground_truth_in_every_state!(options());
+        }
+    }
+
+    both_stores! {
+        fn search_matches_the_ground_truth_in_every_state_in_memory_mode() {
+            ground_truth_in_every_state!(StoreOptions { pending: PendingMode::Memory, ..options() });
+        }
+    }
+
+    both_stores! {
+        fn the_buffer_index_is_refreshed_after_inserts_and_commits() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = run!(S::create(dir.path(), options())).unwrap();
+            let frame = run!(store.create_frame("indexed", search_schema(true))).unwrap();
+            let q = Query::new().word(2, "request");
+            for i in 0..10 {
+                push_search_row(&frame, i);
+            }
+            assert_eq!(frame.matches(&q), 10);
+            for i in 10..15 {
+                push_search_row(&frame, i);
+            }
+            assert_eq!(frame.matches(&q), 15);
+            run!(store.commit()).unwrap();
+            for i in 15..25 {
+                push_search_row(&frame, i); // same buffer size as before the first commit's cached index
+            }
+            assert_eq!(frame.matches(&q), 25);
+            assert_eq!(frame.matches(&Query::new().equals(0, Value::I64(24))), 1);
+    }
+    }
+
+    both_stores! {
+        fn sorting_and_pagination() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = run!(S::create(dir.path(), options())).unwrap();
+            let frame = run!(store.create_frame("indexed", search_schema(true))).unwrap();
+            for i in 0..40 {
+                push_search_row(&frame, i);
+            }
+            run!(store.commit()).unwrap();
+            for i in 40..50 {
+                push_search_row(&frame, i);
+            }
+            let all = Query::new();
+            let by_n = |descending| Some(OrderBy { column: 4, descending });
+            let page = |order_by, offset, limit| run!(frame.search_page(&all, &Page { order_by, offset, limit })).unwrap();
+            let plain = page(None, 5, 3);
+            assert_eq!((plain.total, plain.rows), (50, vec![5, 6, 7]));
+            let key = |row: u64| if row % 10 == 0 { None } else { Some(((row * 7) % 100) as i64) };
+            let mut expected: Vec<u64> = (0..50).collect();
+            expected.sort_by_key(|&r| (key(r).is_none(), key(r), r)); // nulls last, ties by row number
+            assert_eq!(page(by_n(false), 0, 50).rows, expected);
+            let mut descending: Vec<u64> = (0..50).filter(|&r| key(r).is_some()).collect();
+            descending.sort_by_key(|&r| (std::cmp::Reverse(key(r)), r));
+            let result = page(by_n(true), 0, 50).rows;
+            assert_eq!(result[..descending.len()], descending[..]);
+            assert!(result[descending.len()..].iter().all(|&r| r % 10 == 0));
+            assert_eq!(page(by_n(false), 45, 10).rows, expected[45..]);
+            let timeout = Query::new().word(2, "timeout");
+            let filtered = run!(frame.search_page(&timeout, &Page { order_by: by_n(true), offset: 0, limit: 2 })).unwrap();
+            assert_eq!((filtered.total, filtered.rows.len()), (13, 2));
+            let text_order = Page { order_by: Some(OrderBy { column: 1, descending: false }), offset: 0, limit: 1 };
+            assert!(matches!(run!(frame.search_page(&all, &text_order)), Err(Error::TypeMismatch { .. })));
+            // the same pages when every row is in segments (three of them) and the store was opened again
+            run!(store.commit()).unwrap();
+            for i in 50..60 {
+                push_search_row(&frame, i);
+            }
+            run!(store.seal()).unwrap();
+            drop((frame, store));
+            let store = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let frame = run!(store.frame("indexed")).unwrap();
+            let in_range = Query::new().range(0, None, Some(Value::I64(49)));
+            let page = |order_by, offset, limit| run!(frame.search_page(&in_range, &Page { order_by, offset, limit })).unwrap();
+            assert_eq!(page(by_n(false), 0, 50).rows, expected);
+            assert_eq!(page(by_n(true), 0, 50).rows[..descending.len()], descending[..]);
+            assert_eq!(page(by_n(false), 45, 10).rows, expected[45..]);
+        }
+    }
+
+    both_stores! {
+        fn invalid_queries_are_errors() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = run!(S::create(dir.path(), options())).unwrap();
+            let frame = run!(store.create_frame("f", search_schema(true))).unwrap();
+            push_search_row(&frame, 1);
+            assert!(matches!(run!(frame.search(&Query::new().word(2, ""))), Err(Error::InvalidQuery(_))));
+            assert!(matches!(run!(frame.search(&Query::new().phrase(2, ""))), Err(Error::InvalidQuery(_))));
+            assert!(matches!(run!(frame.search(&Query::new().word(0, "x"))), Err(Error::TypeMismatch { .. })));
+            assert!(matches!(run!(frame.search(&Query::new().word(9, "x"))), Err(Error::ColumnOutOfRange)));
+            assert!(matches!(run!(frame.search(&Query::new().range(1, None, None))), Err(Error::TypeMismatch { .. })));
+            assert!(matches!(run!(frame.search(&Query::new().equals(0, Value::Str("x")))), Err(Error::TypeMismatch { .. })));
+            let mixed = Query::new().equals(0, Value::I64(1)).range(0, Some(Value::Str("a")), None);
+            assert!(matches!(run!(frame.search(&mixed)), Err(Error::TypeMismatch { .. })));
+            assert!(matches!(run!(frame.count(&mixed)), Err(Error::TypeMismatch { .. })));
+        }
+    }
+
+    both_stores! {
+        fn inline_runs_are_not_words_but_are_found_by_equality() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = run!(S::create(dir.path(), options())).unwrap();
+            let schema = Schema::new(vec![
+                Column::new("id", ColumnType::String).index_equality(),
+                Column::new("text", ColumnType::String).index_words(),
+            ])
+            .unwrap();
+            let frame = run!(store.create_frame("f", schema)).unwrap();
+            let uuid = "28cb7d12-4175-485f-8b91-02be9c532039";
+            let tool = "toolu_01UAgYH3kvbEkEaocV5KPN7N";
+            frame.push_row(&[Value::Str(uuid), Value::Str(&format!("session {uuid} used {tool}"))]).unwrap();
+            frame.push_row(&[Value::Str(tool), Value::Str("session none")]).unwrap();
+            run!(store.commit()).unwrap();
+            assert_eq!(frame.matches(&Query::new().word(1, "session")), 2);
+            assert_eq!(frame.matches(&Query::new().word(1, "28cb7d12")), 0); // part of an inline UUID
+            assert_eq!(frame.matches(&Query::new().word(1, "01UAgYH3kvbEkEaocV5KPN7N")), 0); // inline opaque run
+            assert_eq!(frame.matches(&Query::new().equals(0, Value::Str(uuid))), 1);
+            assert_eq!(frame.matches(&Query::new().equals(0, Value::Str(tool))), 1);
+    }
+    }
+
+    both_stores! {
+        fn word_table_gives_prefix_suggestions_before_and_after_sealing() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = run!(S::create(dir.path(), options())).unwrap();
+            let frame = run!(store.create_frame("f", search_schema(true))).unwrap();
+            for i in 0..30 {
+                push_search_row(&frame, i);
+            }
+            let before = run!(store.words_with_prefix("us", 100));
+            assert_eq!(before, ["user0", "user1", "user2", "user3", "user4", "user5", "user6"]);
+            assert!(run!(store.lookup_word("timeout")).is_some());
+            run!(store.seal()).unwrap();
+            assert_eq!(run!(store.words_with_prefix("us", 3)), ["user0", "user1", "user2"]);
+            drop(store);
+            let reopened = run!(S::open_read_only(dir.path(), options())).unwrap();
+            assert_eq!(run!(reopened.words_with_prefix("us", 100)), before);
+            assert!(run!(reopened.words_with_prefix("zzz", 5)).is_empty());
+            assert_eq!(run!(reopened.lookup_word("timeout")), reopened.words().lookup("timeout"));
+            assert!(run!(reopened.lookup_word("timeout")).is_some() && run!(reopened.lookup_word("zzz")).is_none());
+        }
+    }
+
+    both_stores! {
+        fn verify_detects_a_damaged_index() {
+            for compress in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let opts = StoreOptions { compress_indexes: compress, ..options() };
+                {
+                    let store = run!(S::create(dir.path(), opts.clone())).unwrap();
+                    let frame = run!(store.create_frame("f", search_schema(true))).unwrap();
+                    for i in 0..30 {
+                        push_search_row(&frame, i);
+                    }
+                    run!(store.seal()).unwrap();
+                }
+                let verify = || match run!(S::open_read_only(dir.path(), opts.clone())) {
+                    Ok(store) => run!(store.verify()),
+                    Err(e) => Err(e),
+                };
+                let path = dir.path().join("f0-000000.idx");
+                let good = std::fs::read(&path).unwrap();
+                verify().unwrap();
+                let mut bad = good.clone();
+                let at = bad.len() - 30;
+                bad[at] ^= 0x01;
+                std::fs::write(&path, &bad).unwrap();
+                // a plain (memory-mapped) file is only checked by verify(); a compressed one is decoded when the store opens
+                assert!(verify().is_err(), "compress = {compress}");
+                std::fs::write(&path, &good).unwrap();
+                verify().unwrap();
+                // a block of the segment and a block of the heap
+                for (file, at) in [("f0-000000.seg", 20), ("heap.bin", 40)] {
+                    let path = dir.path().join(file);
+                    let good = std::fs::read(&path).unwrap();
+                    let mut bad = good.clone();
+                    bad[at] ^= 0x01;
+                    std::fs::write(&path, &bad).unwrap();
+                    assert!(matches!(verify(), Err(Error::Corrupt(_))), "{file}, compress = {compress}");
+                    std::fs::write(&path, &good).unwrap();
+                }
+                verify().unwrap();
+            }
+        }
+    }
+
+    both_stores! {
+        fn index_files_of_an_interrupted_commit_are_cleaned_up() {
+            let dir = tempfile::tempdir().unwrap();
             {
-                let store = Store::create(dir.path(), opts.clone()).unwrap();
-                let frame = store.create_frame("f", search_schema(true)).unwrap();
-                for i in 0..30 {
+                let store = run!(S::create(dir.path(), options())).unwrap();
+                let frame = run!(store.create_frame("f", search_schema(true))).unwrap();
+                push_search_row(&frame, 1);
+                run!(store.commit()).unwrap();
+            }
+            std::fs::write(dir.path().join("f0-000077.idx"), b"stray").unwrap();
+            let store = run!(S::open(dir.path(), options())).unwrap();
+            assert!(!dir.path().join("f0-000077.idx").exists() && dir.path().join("f0-000000.idx").exists());
+            assert_eq!(run!(store.frame("f")).unwrap().matches(&Query::new().word(2, "request")), 1);
+    }
+    }
+
+    both_stores! {
+        fn indexing_can_be_off_and_built_later_from_the_stored_data() {
+            let dir = tempfile::tempdir().unwrap();
+            let off = StoreOptions { indexing: false, ..options() };
+            {
+                let store = run!(S::create(dir.path(), off.clone())).unwrap();
+                let frame = run!(store.create_frame("indexed", search_schema(true))).unwrap();
+                for i in 0..70 {
                     push_search_row(&frame, i);
                 }
-                store.seal().unwrap();
+                run!(store.commit()).unwrap();
+                for i in 70..100 {
+                    push_search_row(&frame, i);
+                }
+                run!(store.seal()).unwrap();
+                check_search(&frame, "no index files yet"); // scans, still correct
             }
-            let path = dir.path().join("f0-000000.idx");
-            let good = std::fs::read(&path).unwrap();
-            Store::open_read_only(dir.path(), opts.clone()).unwrap().verify().unwrap();
-            let mut bad = good.clone();
-            let at = bad.len() - 30;
-            bad[at] ^= 0x01;
-            std::fs::write(&path, &bad).unwrap();
-            // a plain (memory-mapped) file is only checked by verify(); a compressed one is decoded when the store opens
-            let damaged = Store::open_read_only(dir.path(), opts.clone()).and_then(|store| store.verify());
-            assert!(damaged.is_err(), "compress = {compress}");
-            std::fs::write(&path, &good).unwrap();
-            Store::open_read_only(dir.path(), opts).unwrap().verify().unwrap();
+            let files = |ext: &str| {
+                std::fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(ext)).count()
+            };
+            assert_eq!((files(".seg"), files(".idx")), (2, 1)); // only words.idx, which sealing always writes
+            std::fs::remove_file(dir.path().join("words.idx")).unwrap();
+
+            let report = run!(S::build_indexes(dir.path(), options())).unwrap();
+            assert_eq!(report, IndexReport { segments_indexed: 2, word_table_written: true });
+            assert_eq!((files(".idx"), files(".tmp")), (3, 0));
+            let again = run!(S::build_indexes(dir.path(), options())).unwrap();
+            assert_eq!(again, IndexReport { segments_indexed: 0, word_table_written: false });
+
+            let store = run!(S::open_read_only(dir.path(), options())).unwrap();
+            check_search(&run!(store.frame("indexed")).unwrap(), "indexes built later");
+            run!(store.verify()).unwrap();
+            assert_eq!(run!(store.words_with_prefix("us", 2)), ["user0", "user1"]);
         }
-    }
-
-    #[test]
-    fn index_files_of_an_interrupted_commit_are_cleaned_up() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let store = Store::create(dir.path(), options()).unwrap();
-            let frame = store.create_frame("f", search_schema(true)).unwrap();
-            push_search_row(&frame, 1);
-            store.commit().unwrap();
-        }
-        std::fs::write(dir.path().join("f0-000077.idx"), b"stray").unwrap();
-        let store = Store::open(dir.path(), options()).unwrap();
-        assert!(!dir.path().join("f0-000077.idx").exists() && dir.path().join("f0-000000.idx").exists());
-        assert_eq!(store.frame("f").unwrap().count(&Query::new().word(2, "request")).unwrap(), 1);
-    }
-
-    #[test]
-    fn indexing_can_be_off_and_built_later_from_the_stored_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let off = StoreOptions { indexing: false, ..options() };
-        {
-            let store = Store::create(dir.path(), off.clone()).unwrap();
-            let frame = store.create_frame("indexed", search_schema(true)).unwrap();
-            for i in 0..70 {
-                push_search_row(&frame, i);
-            }
-            store.commit().unwrap();
-            for i in 70..100 {
-                push_search_row(&frame, i);
-            }
-            store.seal().unwrap();
-            check_search(&frame, "no index files yet"); // scans, still correct
-        }
-        let files =
-            |ext: &str| std::fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(ext)).count();
-        assert_eq!((files(".seg"), files(".idx")), (2, 1)); // only words.idx, which sealing always writes
-        std::fs::remove_file(dir.path().join("words.idx")).unwrap();
-
-        let report = Store::build_indexes(dir.path(), options()).unwrap();
-        assert_eq!(report, IndexReport { segments_indexed: 2, word_table_written: true });
-        assert_eq!((files(".idx"), files(".tmp")), (3, 0));
-        assert_eq!(Store::build_indexes(dir.path(), options()).unwrap(), IndexReport { segments_indexed: 0, word_table_written: false });
-
-        let store = Store::open_read_only(dir.path(), options()).unwrap();
-        check_search(&store.frame("indexed").unwrap(), "indexes built later");
-        store.verify().unwrap();
-        assert_eq!(store.words_with_prefix("us", 2), ["user0", "user1"]);
     }
 
     #[test]
@@ -3868,7 +4224,7 @@ mod tests {
 
     #[cfg(feature = "mmap")]
     /// Rows that exercise the row heap: repeated strings (dedup), long strings that cross chunk files, blobs and nulls.
-    fn push_varied<F: FileSystem>(frame: &Frame<F>, id: u64) {
+    fn push_varied(frame: &impl Probe, id: u64) {
         let msg = match id % 5 {
             0 => format!("long {} {}", id, "lorem ipsum dolor sit amet ".repeat(200)),
             1 | 2 => "the same message every time".to_owned(),
@@ -3878,7 +4234,7 @@ mod tests {
         let blob = vec![id as u8; (id % 3) as usize * 700];
         let score = if id % 4 == 0 { Value::Null } else { Value::F64(id as f64) };
         let msg = if id % 11 == 0 { Value::Null } else { Value::Str(&msg) };
-        frame.push_row(&[Value::U64(id), msg, Value::Str(&data), Value::Blob(&blob), score]).unwrap();
+        frame.push_values(&[Value::U64(id), msg, Value::Str(&data), Value::Blob(&blob), score]).unwrap();
     }
 
     #[cfg(feature = "mmap")]
@@ -3975,94 +4331,101 @@ mod tests {
         assert_eq!(frame.row(1).unwrap()[0], OwnedValue::U64(1));
     }
 
-    #[cfg(feature = "mmap")]
-    #[test]
-    fn a_reader_follows_commits_new_frames_and_a_running_search_keeps_its_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(dir.path(), options()).unwrap();
-        let writer = store.create_frame("indexed", search_schema(true)).unwrap();
-        let reader = Store::open_read_only(dir.path(), options()).unwrap();
-        let frame = reader.frame("indexed").unwrap();
-        for i in 0..40 {
-            push_search_row(&writer, i);
+    both_stores! {
+        #[cfg(feature = "mmap")]
+        fn a_reader_follows_commits_new_frames_and_a_running_search_keeps_its_snapshot() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = run!(S::create(dir.path(), options())).unwrap();
+            let writer = run!(store.create_frame("indexed", search_schema(true))).unwrap();
+            let reader = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let frame = run!(reader.frame("indexed")).unwrap();
+            for i in 0..40 {
+                push_search_row(&writer, i);
+            }
+            // a search started now sees 40 rows, whatever happens while it runs
+            let all = Query::new();
+            let mut running = run!(frame.search(&all)).unwrap();
+            let first = next_ids(&mut running, 5);
+            run!(store.commit()).unwrap();
+            for i in 40..50 {
+                push_search_row(&writer, i);
+            }
+            let rest = next_ids(&mut running, usize::MAX);
+            assert_eq!([first, rest].concat(), (0..40).collect::<Vec<_>>());
+            assert_eq!((run!(frame.len()), run!(frame.pending_rows()), run!(reader.pending_rows())), (50, 10, 10));
+            check_search(&frame, "after a commit");
+            assert_eq!(run!(frame.row(45)).unwrap(), run!(writer.row(45)).unwrap());
+            // a dataframe created after the reader opened
+            let late = run!(store.create_frame("late", schema())).unwrap();
+            push(&late, 7);
+            assert_eq!(run!(reader.frame_names()), ["indexed", "late"]);
+            let seen = run!(reader.frame("late")).unwrap();
+            assert_eq!(run!(seen.row(0)).unwrap(), run!(late.row(0)).unwrap());
+            push(&late, 8);
+            run!(store.commit()).unwrap();
+            assert_eq!(run!(seen.len()), 2);
+            assert_eq!(run!(seen.pending_rows()), 0);
+            // words of pending rows are known to the reader
+            let w = run!(writer.row(0)).unwrap();
+            let OwnedValue::Str(text) = &w[2] else { panic!("text column") };
+            let word = text.split(' ').next().unwrap();
+            assert!(run!(reader.lookup_word(word)).is_some());
+            // a reader writes nothing
+            assert!(matches!(run!(reader.commit()), Err(Error::ReadOnly)));
+            assert!(matches!(run!(reader.commit_if_due()), Err(Error::ReadOnly)));
+            assert!(matches!(run!(reader.create_frame("x", schema())).map(drop), Err(Error::ReadOnly)));
+            assert!(matches!(seen.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)));
         }
-        // a search started now sees 40 rows, whatever happens while it runs
-        let all = Query::new();
-        let mut running = frame.search(&all).unwrap();
-        let first: Vec<u64> = running.by_ref().take(5).map(|r| r.unwrap()).collect();
-        store.commit().unwrap();
-        for i in 40..50 {
-            push_search_row(&writer, i);
-        }
-        let rest: Vec<u64> = running.map(|r| r.unwrap()).collect();
-        assert_eq!([first, rest].concat(), (0..40).collect::<Vec<_>>());
-        assert_eq!((frame.len(), frame.pending_rows()), (50, 10));
-        check_search(&frame, "after a commit");
-        assert_eq!(frame.row(45).unwrap(), writer.row(45).unwrap());
-        // a dataframe created after the reader opened
-        let late = store.create_frame("late", schema()).unwrap();
-        push(&late, 7);
-        assert_eq!(reader.frame_names(), ["indexed", "late"]);
-        let seen = reader.frame("late").unwrap();
-        assert_eq!(seen.row(0).unwrap(), late.row(0).unwrap());
-        push(&late, 8);
-        store.commit().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen.pending_rows(), 0);
-        // words of pending rows are known to the reader
-        let w = writer.row(0).unwrap();
-        let OwnedValue::Str(text) = &w[2] else { panic!("text column") };
-        let word = text.split(' ').next().unwrap();
-        assert!(reader.lookup_word(word).is_some());
     }
 
-    #[cfg(feature = "mmap")]
-    #[test]
-    fn commit_if_due_commits_by_rows_bytes_and_age() {
-        let dir = tempfile::tempdir().unwrap();
-        let policy = CommitPolicy { max_bytes: u64::MAX, max_age: None };
-        let store = Store::create(dir.path(), StoreOptions { segment_rows: 10, commit_policy: policy, ..options() }).unwrap();
-        let frame = store.create_frame("logs", schema()).unwrap();
-        for id in 0..9 {
-            push(&frame, id);
-            assert_eq!(store.commit_if_due().unwrap(), None);
-        }
-        push(&frame, 9);
-        assert_eq!(store.commit_if_due().unwrap(), Some(CommitTrigger::Rows));
-        assert_eq!(frame.pending_rows(), 0);
-        drop((frame, store));
-
-        let by_bytes = StoreOptions { commit_policy: CommitPolicy { max_bytes: 4000, max_age: None }, ..options() };
-        let store = Store::open(dir.path(), by_bytes).unwrap();
-        let frame = store.frame("logs").unwrap();
-        let mut id = 10;
-        let trigger = loop {
-            let before = store.pending_bytes();
-            push(&frame, id);
-            assert!(store.pending_bytes() > before);
-            id += 1;
-            if let Some(trigger) = store.commit_if_due().unwrap() {
-                break trigger;
+    both_stores! {
+        #[cfg(feature = "mmap")]
+        fn commit_if_due_commits_by_rows_bytes_and_age() {
+            let dir = tempfile::tempdir().unwrap();
+            let policy = CommitPolicy { max_bytes: u64::MAX, max_age: None };
+            let store = run!(S::create(dir.path(), StoreOptions { segment_rows: 10, commit_policy: policy, ..options() })).unwrap();
+            let frame = run!(store.create_frame("logs", schema())).unwrap();
+            for id in 0..9 {
+                push(&frame, id);
+                assert_eq!(run!(store.commit_if_due()).unwrap(), None);
             }
-        };
-        assert_eq!(trigger, CommitTrigger::Bytes);
-        assert_eq!(store.pending_bytes(), 0);
-        drop((frame, store));
+            push(&frame, 9);
+            assert_eq!(run!(store.commit_if_due()).unwrap(), Some(CommitTrigger::Rows));
+            assert_eq!(run!(frame.pending_rows()), 0);
+            drop((frame, store));
 
-        let options =
-            StoreOptions { commit_policy: CommitPolicy { max_bytes: u64::MAX, max_age: Some(Duration::from_millis(40)) }, ..options() };
-        let store = Store::open(dir.path(), options.clone()).unwrap();
-        assert_eq!(store.commit_if_due().unwrap(), None, "nothing pending");
-        push(&store.frame("logs").unwrap(), 100);
-        assert_eq!(store.commit_if_due().unwrap(), None, "too young");
-        drop(store);
-        std::thread::sleep(Duration::from_millis(60));
-        // the age of the oldest pending row survives a restart
-        let store = Store::open(dir.path(), options).unwrap();
-        assert_eq!(store.commit_if_due().unwrap(), Some(CommitTrigger::Age));
-        assert_eq!(store.commit_if_due().unwrap(), None);
-        let reader = Store::open_read_only(dir.path(), StoreOptions::default()).unwrap();
-        assert!(matches!(reader.commit_if_due(), Err(Error::ReadOnly)));
+            let by_bytes = StoreOptions { commit_policy: CommitPolicy { max_bytes: 4000, max_age: None }, ..options() };
+            let store = run!(S::open(dir.path(), by_bytes)).unwrap();
+            let frame = run!(store.frame("logs")).unwrap();
+            let mut id = 10;
+            let trigger = loop {
+                let before = store.pending_bytes();
+                push(&frame, id);
+                assert!(store.pending_bytes() > before);
+                id += 1;
+                if let Some(trigger) = run!(store.commit_if_due()).unwrap() {
+                    break trigger;
+                }
+            };
+            assert_eq!(trigger, CommitTrigger::Bytes);
+            assert_eq!(store.pending_bytes(), 0);
+            drop((frame, store));
+
+            let options =
+                StoreOptions { commit_policy: CommitPolicy { max_bytes: u64::MAX, max_age: Some(Duration::from_millis(40)) }, ..options() };
+            let store = run!(S::open(dir.path(), options.clone())).unwrap();
+            assert_eq!(run!(store.commit_if_due()).unwrap(), None, "nothing pending");
+            push(&run!(store.frame("logs")).unwrap(), 100);
+            assert_eq!(run!(store.commit_if_due()).unwrap(), None, "too young");
+            drop(store);
+            std::thread::sleep(Duration::from_millis(60));
+            // the age of the oldest pending row survives a restart
+            let store = run!(S::open(dir.path(), options)).unwrap();
+            assert_eq!(run!(store.commit_if_due()).unwrap(), Some(CommitTrigger::Age));
+            assert_eq!(run!(store.commit_if_due()).unwrap(), None);
+            let reader = run!(S::open_read_only(dir.path(), StoreOptions::default())).unwrap();
+            assert!(matches!(run!(reader.commit_if_due()), Err(Error::ReadOnly)));
+    }
     }
 
     #[cfg(feature = "mmap")]
@@ -4317,14 +4680,14 @@ mod tests {
     // --- 0.2.2: locking (DESIGN.md decisions 122 and 124-131) -----------------------------------------------------------
 
     /// Every row `0..rows` is there, in order, with the values `push` gave it.
-    fn assert_rows(frame: &Frame, rows: u64) {
-        assert_eq!(frame.len(), rows);
+    fn assert_rows(frame: &impl Probe, rows: u64) {
+        assert_eq!(frame.row_count(), rows);
         for n in 0..rows {
-            let row = frame.row(n).unwrap();
+            let row = frame.read_row(n).unwrap();
             assert_eq!(row[0], OwnedValue::U64(n), "row {n}");
             assert_eq!(row[3], OwnedValue::Blob(vec![n as u8; 4]), "row {n}");
         }
-        let hits = frame.search(&Query::new().equals(0, Value::U64(rows / 2))).unwrap().collect::<Result<Vec<_>>>().unwrap();
+        let hits = frame.ids(&Query::new().equals(0, Value::U64(rows / 2)));
         assert_eq!(hits, if rows > 0 { vec![rows / 2] } else { vec![] });
     }
 
@@ -4617,49 +4980,85 @@ mod tests {
         assert_rows(&Store::open_read_only(&dir, options()).unwrap().frame("logs").unwrap(), 41);
     }
 
-    #[test]
-    fn pushes_and_commits_on_other_threads_keep_every_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::create(dir.path(), options()).unwrap());
-        let frame = store.create_frame("logs", schema()).unwrap();
-        let reader = Store::open_read_only(dir.path(), options()).unwrap();
-        let seen = reader.frame("logs").unwrap();
-        let done = Arc::new(AtomicBool::new(false));
-        let committer = {
-            let (store, done) = (store.clone(), done.clone());
-            std::thread::spawn(move || {
-                let mut commits = 0;
-                while !done.load(Ordering::Acquire) {
-                    store.commit().unwrap();
-                    commits += 1;
+    both_stores! {
+        /// A store that may keep one segment file open reads the same as one that keeps them all: a reader whose file the
+        /// pool closed opens it again.
+        fn one_open_segment_file_is_enough() {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let store = run!(S::create(dir.path(), options())).unwrap();
+                let frame = run!(store.create_frame("logs", search_schema(true))).unwrap();
+                for segment in 0..6 {
+                    (segment * 30..segment * 30 + 30).for_each(|i| push_search_row(&frame, i));
+                    run!(store.commit()).unwrap();
                 }
-                commits
-            })
-        };
-        let watcher = {
-            let (seen, done) = (seen.clone(), done.clone());
-            std::thread::spawn(move || {
-                let mut last = 0;
-                while !done.load(Ordering::Acquire) {
-                    let len = seen.len();
-                    assert!(len >= last, "a reader saw rows disappear");
-                    if len > 0 {
-                        assert_eq!(seen.row(len - 1).unwrap()[0], OwnedValue::U64(len - 1));
-                    }
-                    last = len;
-                }
-            })
-        };
-        for id in 0..1500 {
-            assert_eq!(push(&frame, id), id);
+                run!(store.seal()).unwrap();
+            }
+            let store = run!(S::open_read_only(dir.path(), StoreOptions { cache_bytes: 0, ..options() })).unwrap();
+            let frame = run!(store.frame("logs")).unwrap();
+            assert_eq!((store.max_open_segments(), store.open_segment_files()), (64, 6));
+            let expected = all_rows(&frame);
+            store.set_max_open_segments(1);
+            assert_eq!((store.max_open_segments(), store.open_segment_files()), (1, 1));
+            // every row, segment after segment and then jumping between segments, and the searches over all of them
+            assert_eq!(all_rows(&frame), expected);
+            for row in (0..180).map(|i| (i * 67) % 180) {
+                assert_eq!(run!(frame.row(row)).unwrap(), expected[row as usize], "row {row}");
+                assert!(store.open_segment_files() <= 1);
+            }
+            check_search(&frame, "one open file");
+            run!(store.verify()).unwrap();
+            assert_eq!(store.open_segment_files(), 1);
         }
-        done.store(true, Ordering::Release);
-        assert!(committer.join().unwrap() > 0);
-        watcher.join().unwrap();
-        store.commit().unwrap();
-        assert_rows(&frame, 1500);
-        if store.shared.options.mapped() {
-            assert_rows(&seen, 1500);
+    }
+
+    both_stores! {
+        fn pushes_and_commits_on_other_threads_keep_every_row() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(run!(S::create(dir.path(), options())).unwrap());
+            let frame = run!(store.create_frame("logs", schema())).unwrap();
+            let reader = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let seen = run!(reader.frame("logs")).unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            // two of them: one finds the other at the commit gate and waits there (parked, or as a task)
+            let committers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (store, done) = (store.clone(), done.clone());
+                    std::thread::spawn(move || {
+                        let mut commits = 0;
+                        while !done.load(Ordering::Acquire) {
+                            run!(store.commit()).unwrap();
+                            commits += 1;
+                        }
+                        commits
+                    })
+                })
+                .collect();
+            let watcher = {
+                let (seen, done) = (seen.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let mut last = 0;
+                    while !done.load(Ordering::Acquire) {
+                        let len = run!(seen.len());
+                        assert!(len >= last, "a reader saw rows disappear");
+                        if len > 0 {
+                            assert_eq!(run!(seen.row(len - 1)).unwrap()[0], OwnedValue::U64(len - 1));
+                        }
+                        last = len;
+                    }
+                })
+            };
+            for id in 0..1500 {
+                assert_eq!(push(&frame, id), id);
+            }
+            done.store(true, Ordering::Release);
+            assert!(committers.into_iter().map(|t| t.join().unwrap()).all(|commits| commits > 0));
+            watcher.join().unwrap();
+            run!(store.commit()).unwrap();
+            assert_rows(&frame, 1500);
+            if shared(&store).options.mapped() {
+                assert_rows(&seen, 1500);
+            }
         }
     }
 
@@ -4772,6 +5171,8 @@ mod tests {
         failure: Mutex<Option<String>>,
         /// The names of the files that were synced, in order.
         synced: Mutex<Vec<String>>,
+        /// Asynchronous handles only: every read of an open file fails with `WouldBlock`.
+        reads_would_block: AtomicBool,
         /// A write or rename (`"<operation> <file name>"`) that reports itself on the first channel and then waits for
         /// the second one before it goes on.
         pause: Mutex<Option<Pause>>,
@@ -4906,77 +5307,178 @@ mod tests {
         }
     }
 
-    /// Nothing the store keeps in its folder bypasses its file system, except the lock and the mapped pending files.
-    #[test]
-    fn a_counting_file_system_sees_every_read_and_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let fs = TestFs::default();
-        let schema = || {
-            Schema::new(vec![
-                Column::new("id", ColumnType::U64).index_equality(),
-                Column::new("msg", ColumnType::String).index_words().case_insensitive(),
-            ])
-            .unwrap()
-        };
-        let row = |frame: &Frame<TestFs>, id: u64| {
-            frame.push_row(&[Value::U64(id), Value::Str(&format!("request {id} took {} ms on host-{}", id * 7, id % 3))]).unwrap()
-        };
-        let found = |frame: &Frame<TestFs>| frame.count(&Query::new().word_ci(1, "REQUEST").equals(0, Value::U64(7))).unwrap();
+    /// [`TestFs`] for an [`AsyncStore`]: the same counters, pauses and injected failures, in front of a [`PoolFs`], so the
+    /// calls do suspend their task. The controls are those of the `TestFs` it derefs to.
+    #[derive(Clone, Default)]
+    struct AsyncTestFs {
+        controls: TestFs,
+        pool: PoolFs,
+    }
 
-        let store = Store::create_in(fs.clone(), dir.path(), options()).unwrap();
-        let (_, created) = fs.counts();
-        assert!(created >= 2, "the heap header and the manifest are written through the file system");
-        let frame = store.create_frame("logs", schema()).unwrap();
-        (0..50).for_each(|id| _ = row(&frame, id));
-        let (_, before) = fs.counts();
-        store.commit().unwrap();
-        let (_, after) = fs.counts();
-        assert!(after >= before + 4, "a commit writes words, a segment, its index and the manifest: {before} -> {after}");
-        (50..60).for_each(|id| _ = row(&frame, id));
-        drop((frame, store));
+    impl std::ops::Deref for AsyncTestFs {
+        type Target = TestFs;
 
-        let store = Store::open_in(fs.clone(), dir.path(), options()).unwrap();
-        let frame = store.frame("logs").unwrap();
-        // the pending rows are recovered from the mapped files, which the file system does not see
-        let recovered = if cfg!(feature = "mmap") { 10 } else { 0 };
-        assert_eq!(frame.len(), 50 + recovered);
-        (60..70).for_each(|id| _ = row(&frame, id));
-        let (before, _) = fs.counts();
-        assert_eq!(frame.row(7).unwrap()[0], OwnedValue::U64(7));
-        let (after, _) = fs.counts();
-        assert!(after > before, "a row of a segment is read through the file system");
-        assert_eq!(found(&frame), 1);
-        store.commit().unwrap();
-        row(&frame, 70);
-        store.seal().unwrap();
-        drop((frame, store));
+        fn deref(&self) -> &TestFs {
+            &self.controls
+        }
+    }
 
-        let (before, writes) = fs.counts();
-        let store = Store::open_read_only_in(fs.clone(), dir.path(), options()).unwrap();
-        let frame = store.frame("logs").unwrap();
-        assert_eq!(frame.len(), 61 + recovered);
-        assert_eq!(frame.row(60 + recovered).unwrap()[0], OwnedValue::U64(70));
-        assert_eq!(found(&frame), 1);
-        assert_eq!(store.lookup_word("request"), store.words().lookup("request"));
-        store.verify().unwrap();
-        assert!(store.disk_bytes().unwrap() > 0);
-        let (after, _) = fs.counts();
-        assert!(after >= before + 5, "the manifest, the heap and three segments are read: {before} -> {after}");
-        assert_eq!(fs.counts().1, writes, "a read-only store writes nothing");
-        let report = Store::build_indexes_in(fs.clone(), dir.path(), options()).unwrap();
-        assert_eq!(report, IndexReport { segments_indexed: 0, word_table_written: false });
+    struct AsyncTestFile {
+        file: PoolFile,
+        path: PathBuf,
+        state: Arc<TestFsState>,
+    }
 
-        // every file of the folder was made through the file system, except the lock and the pending files
-        let made = fs.state.made.lock().unwrap().clone();
-        let mut names: Vec<String> =
-            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        names.retain(|name| name != "lock" && !name.starts_with("p-"));
-        names.sort();
-        let segments = ["f0-000000", "f0-000001", "f0-000002"].iter().flat_map(|s| [format!("{s}.idx"), format!("{s}.seg")]);
-        let expected: Vec<String> = segments.chain(["heap.bin", "manifest", "words.idx"].map(String::from)).collect();
-        assert_eq!(names, expected);
-        for name in &names {
-            assert!(made.contains(&dir.path().join(name)), "{name} was not made through the file system");
+    impl AsyncFileHandle for AsyncTestFile {
+        async fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> std::io::Result<Vec<u8>> {
+            self.state.reads.fetch_add(1, Ordering::SeqCst);
+            if self.state.reads_would_block.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.file.read_exact_at(offset, buf).await
+        }
+
+        async fn write_all_at(&self, offset: u64, data: Vec<u8>) -> std::io::Result<Vec<u8>> {
+            self.state.step("write", &self.path)?;
+            self.state.writes.fetch_add(1, Ordering::SeqCst);
+            self.file.write_all_at(offset, data).await
+        }
+
+        async fn stat(&self) -> std::io::Result<crate::fs::FileStat> {
+            self.file.stat().await
+        }
+
+        async fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.file.set_len(len).await
+        }
+
+        async fn sync_all(&self) -> std::io::Result<()> {
+            self.state.synced.lock().unwrap().push(self.path.file_name().unwrap().to_string_lossy().into_owned());
+            self.file.sync_all().await
+        }
+    }
+
+    impl crate::fs::FsBase for AsyncTestFs {
+        type File = AsyncTestFile;
+    }
+
+    impl AsyncFileSystem for AsyncTestFs {
+        async fn open(&self, path: &Path, mode: OpenMode) -> std::io::Result<AsyncTestFile> {
+            let file = self.pool.open(path, mode).await?;
+            if mode != OpenMode::Read {
+                self.state.made.lock().unwrap().insert(path.to_path_buf());
+            }
+            Ok(AsyncTestFile { file, path: path.to_path_buf(), state: self.state.clone() })
+        }
+
+        async fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            self.state.reads.fetch_add(1, Ordering::SeqCst);
+            self.pool.read(path).await
+        }
+
+        async fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.state.step("rename", to)?;
+            self.pool.rename(from, to).await?;
+            self.state.made.lock().unwrap().insert(to.to_path_buf());
+            Ok(())
+        }
+
+        async fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            self.pool.remove_file(path).await
+        }
+
+        async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+            self.pool.create_dir_all(path).await
+        }
+
+        async fn read_dir(&self, dir: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+            self.pool.read_dir(dir).await
+        }
+
+        async fn stat(&self, path: &Path) -> std::io::Result<Option<crate::fs::FileStat>> {
+            self.pool.stat(path).await
+        }
+
+        async fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.pool.sync_dir(dir).await
+        }
+    }
+
+    both_stores! {
+        /// Nothing the store keeps in its folder bypasses its file system, except the lock and the mapped pending files.
+        fn a_counting_file_system_sees_every_read_and_write() {
+            fn row(frame: &impl Probe, id: u64) -> u64 {
+                let msg = format!("request {id} took {} ms on host-{}", id * 7, id % 3);
+                frame.push_values(&[Value::U64(id), Value::Str(&msg)]).unwrap()
+            }
+            fn found(frame: &impl Probe) -> u64 {
+                frame.matches(&Query::new().word_ci(1, "REQUEST").equals(0, Value::U64(7)))
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let fs = Fs::default();
+            let schema = || {
+                Schema::new(vec![
+                    Column::new("id", ColumnType::U64).index_equality(),
+                    Column::new("msg", ColumnType::String).index_words().case_insensitive(),
+                ])
+                .unwrap()
+            };
+
+            let store = run!(S::create_in(fs.clone(), dir.path(), options())).unwrap();
+            let (_, created) = fs.counts();
+            assert!(created >= 2, "the heap header and the manifest are written through the file system");
+            let frame = run!(store.create_frame("logs", schema())).unwrap();
+            (0..50).for_each(|id| _ = row(&frame, id));
+            let (_, before) = fs.counts();
+            run!(store.commit()).unwrap();
+            let (_, after) = fs.counts();
+            assert!(after >= before + 4, "a commit writes words, a segment, its index and the manifest: {before} -> {after}");
+            (50..60).for_each(|id| _ = row(&frame, id));
+            drop((frame, store));
+
+            let store = run!(S::open_in(fs.clone(), dir.path(), options())).unwrap();
+            let frame = run!(store.frame("logs")).unwrap();
+            // the pending rows are recovered from the mapped files, which the file system does not see
+            let recovered = if cfg!(feature = "mmap") { 10 } else { 0 };
+            assert_eq!(run!(frame.len()), 50 + recovered);
+            (60..70).for_each(|id| _ = row(&frame, id));
+            let (before, _) = fs.counts();
+            assert_eq!(run!(frame.row(7)).unwrap()[0], OwnedValue::U64(7));
+            let (after, _) = fs.counts();
+            assert!(after > before, "a row of a segment is read through the file system");
+            assert_eq!(found(&frame), 1);
+            run!(store.commit()).unwrap();
+            row(&frame, 70);
+            run!(store.seal()).unwrap();
+            drop((frame, store));
+
+            let (before, writes) = fs.counts();
+            let store = run!(S::open_read_only_in(fs.clone(), dir.path(), options())).unwrap();
+            let frame = run!(store.frame("logs")).unwrap();
+            assert_eq!(run!(frame.len()), 61 + recovered);
+            assert_eq!(run!(frame.row(60 + recovered)).unwrap()[0], OwnedValue::U64(70));
+            assert_eq!(found(&frame), 1);
+            assert_eq!(run!(store.lookup_word("request")), store.words().lookup("request"));
+            run!(store.verify()).unwrap();
+            assert!(run!(store.disk_bytes()).unwrap() > 0);
+            let (after, _) = fs.counts();
+            assert!(after >= before + 5, "the manifest, the heap and three segments are read: {before} -> {after}");
+            assert_eq!(fs.counts().1, writes, "a read-only store writes nothing");
+            let report = run!(S::build_indexes_in(fs.clone(), dir.path(), options())).unwrap();
+            assert_eq!(report, IndexReport { segments_indexed: 0, word_table_written: false });
+
+            // every file of the folder was made through the file system, except the lock and the pending files
+            let made = fs.state.made.lock().unwrap().clone();
+            let mut names: Vec<String> =
+                std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.retain(|name| name != "lock" && !name.starts_with("p-"));
+            names.sort();
+            let segments = ["f0-000000", "f0-000001", "f0-000002"].iter().flat_map(|s| [format!("{s}.idx"), format!("{s}.seg")]);
+            let expected: Vec<String> = segments.chain(["heap.bin", "manifest", "words.idx"].map(String::from)).collect();
+            assert_eq!(names, expected);
+            for name in &names {
+                assert!(made.contains(&dir.path().join(name)), "{name} was not made through the file system");
+            }
         }
     }
 
@@ -4995,121 +5497,124 @@ mod tests {
         assert_eq!(all_rows(&frame).len(), 1);
     }
 
-    /// A write or rename that fails at any step of a commit or seal (the heap, the segment, its index, the word table,
-    /// the manifest) returns the error, loses no row, and leaves the work to the next commit.
-    #[test]
-    fn an_injected_write_error_leaves_the_commit_for_the_next_one() {
-        let commit_steps = [
-            "write heap.bin",
-            "write f0-000001.seg",
-            "write f0-000001.idx.tmp",
-            "rename f0-000001.idx",
-            "write manifest.tmp",
-            "rename manifest",
-        ];
-        let seal_steps = [&commit_steps[..4], &["write words.idx.tmp", "rename words.idx"], &commit_steps[4..]].concat();
-        for (seal, pending) in
-            [(false, PendingMode::Mapped), (false, PendingMode::Memory), (true, PendingMode::Mapped), (true, PendingMode::Memory)]
-        {
-            let options = StoreOptions { pending, ..options() };
-            let mut failures = Vec::new();
-            for n in 1.. {
-                let label = format!("seal {seal}, {pending:?}, step {n}");
-                let dir = tempfile::tempdir().unwrap();
-                let fs = TestFs::default();
-                let store = Store::create_in(fs.clone(), dir.path(), options.clone()).unwrap();
-                let frame = store.create_frame("logs", schema()).unwrap();
-                (0..20).for_each(|id| _ = push(&frame, id));
-                store.commit().unwrap();
-                (20..40).for_each(|id| _ = push(&frame, id));
-                frame
-                    .push_row(&[Value::U64(40), Value::Str("a word the heap does not have yet"), Value::Null, Value::Null, Value::Null])
-                    .unwrap();
-                let expected = all_rows(&frame);
-                let finish = || if seal { store.seal() } else { store.commit() };
+    both_stores! {
+        /// A write or rename that fails at any step of a commit or seal (the heap, the segment, its index, the word table,
+        /// the manifest) returns the error, loses no row, and leaves the work to the next commit. Both stores take the
+        /// same steps in the same order.
+        fn an_injected_write_error_leaves_the_commit_for_the_next_one() {
+            let commit_steps = [
+                "write heap.bin",
+                "write f0-000001.seg",
+                "write f0-000001.idx.tmp",
+                "rename f0-000001.idx",
+                "write manifest.tmp",
+                "rename manifest",
+            ];
+            let seal_steps = [&commit_steps[..4], &["write words.idx.tmp", "rename words.idx"], &commit_steps[4..]].concat();
+            for (seal, pending) in
+                [(false, PendingMode::Mapped), (false, PendingMode::Memory), (true, PendingMode::Mapped), (true, PendingMode::Memory)]
+            {
+                let options = StoreOptions { pending, ..options() };
+                let mut failures = Vec::new();
+                for n in 1.. {
+                    let label = format!("seal {seal}, {pending:?}, step {n}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let fs = Fs::default();
+                    let store = run!(S::create_in(fs.clone(), dir.path(), options.clone())).unwrap();
+                    let frame = run!(store.create_frame("logs", schema())).unwrap();
+                    (0..20).for_each(|id| _ = push(&frame, id));
+                    run!(store.commit()).unwrap();
+                    (20..40).for_each(|id| _ = push(&frame, id));
+                    frame
+                        .push_row(&[Value::U64(40), Value::Str("a word the heap does not have yet"), Value::Null, Value::Null, Value::Null])
+                        .unwrap();
+                    let expected = all_rows(&frame);
+                    let finish = || if seal { run!(store.seal()) } else { run!(store.commit()) };
 
-                fs.fail_at(n);
-                let result = finish();
-                let Some(failure) = fs.take_failure() else {
-                    result.expect(&label); // past the last step: nothing failed
-                    break;
-                };
-                assert!(matches!(&result, Err(Error::Io(e)) if e.to_string() == INJECTED), "{label}: {result:?}");
-                failures.push(failure);
-                assert_eq!(all_rows(&frame), expected, "{label}: the rows stay readable");
-                assert!(store.is_writable(), "{label}");
-                assert_eq!(frame.push_row(&[Value::U64(41), Value::Null, Value::Null, Value::Null, Value::Null]).expect(&label), 41);
-                finish().expect(&label);
-                assert_eq!(frame.pending_rows(), 0, "{label}");
-                drop((frame, store));
+                    fs.fail_at(n);
+                    let result = finish();
+                    let Some(failure) = fs.take_failure() else {
+                        result.expect(&label); // past the last step: nothing failed
+                        break;
+                    };
+                    assert!(matches!(&result, Err(Error::Io(e)) if e.to_string() == INJECTED), "{label}: {result:?}");
+                    failures.push(failure);
+                    assert_eq!(all_rows(&frame), expected, "{label}: the rows stay readable");
+                    assert!(store.is_writable(), "{label}");
+                    assert_eq!(frame.push_row(&[Value::U64(41), Value::Null, Value::Null, Value::Null, Value::Null]).expect(&label), 41);
+                    finish().expect(&label);
+                    assert_eq!(run!(frame.pending_rows()), 0, "{label}");
+                    drop((frame, store));
 
-                let reopened = Store::open_read_only_in(fs.clone(), dir.path(), options.clone()).expect(&label);
-                let rows = all_rows(&reopened.frame("logs").unwrap());
-                assert_eq!(rows.len(), 42, "{label}");
-                assert_eq!(rows[..41], expected[..], "{label}");
-                reopened.verify().expect(&label);
-                assert_eq!(reopened.recovery(), RecoveryReport::default(), "{label}");
+                    let reopened = run!(S::open_read_only_in(fs.clone(), dir.path(), options.clone())).expect(&label);
+                    let rows = all_rows(&run!(reopened.frame("logs")).unwrap());
+                    assert_eq!(rows.len(), 42, "{label}");
+                    assert_eq!(rows[..41], expected[..], "{label}");
+                    run!(reopened.verify()).expect(&label);
+                    assert_eq!(reopened.recovery(), RecoveryReport::default(), "{label}");
+                }
+                let steps = if seal { &seal_steps[..] } else { &commit_steps[..] };
+                assert_eq!(failures, steps, "seal {seal}, {pending:?}");
             }
-            let steps = if seal { &seal_steps[..] } else { &commit_steps[..] };
-            assert_eq!(failures, steps, "seal {seal}, {pending:?}");
         }
     }
 
-    /// D10: a seal does not make pushes wait for its file I/O. From its freeze on they are refused; if it fails, the
-    /// store is writable again, with every row.
-    #[test]
-    fn a_failed_seal_leaves_the_store_writable() {
-        for pending in [PendingMode::Mapped, PendingMode::Memory] {
-            let label = format!("{pending:?}");
-            let dir = tempfile::tempdir().unwrap();
-            let fs = TestFs::default();
-            let options = StoreOptions { pending, ..options() };
-            let store = Arc::new(Store::create_in(fs.clone(), dir.path(), options.clone()).unwrap());
-            let frame = store.create_frame("logs", schema()).unwrap();
-            (0..20).for_each(|id| _ = push(&frame, id));
-            store.commit().unwrap();
-            (20..30).for_each(|id| _ = push(&frame, id));
-            let expected = all_rows(&frame);
+    both_stores! {
+        /// D10: a seal does not make pushes wait for its file I/O. From its freeze on they are refused; if it fails, the
+        /// store is writable again, with every row.
+        fn a_failed_seal_leaves_the_store_writable() {
+            for pending in [PendingMode::Mapped, PendingMode::Memory] {
+                let label = format!("{pending:?}");
+                let dir = tempfile::tempdir().unwrap();
+                let fs = Fs::default();
+                let options = StoreOptions { pending, ..options() };
+                let store = Arc::new(run!(S::create_in(fs.clone(), dir.path(), options.clone())).unwrap());
+                let frame = run!(store.create_frame("logs", schema())).unwrap();
+                (0..20).for_each(|id| _ = push(&frame, id));
+                run!(store.commit()).unwrap();
+                (20..30).for_each(|id| _ = push(&frame, id));
+                let expected = all_rows(&frame);
 
-            let (reached, go_on) = fs.pause_at("write words.idx.tmp");
-            let sealer = {
-                let store = store.clone();
-                std::thread::spawn(move || store.seal())
-            };
-            reached.recv_timeout(Duration::from_secs(60)).expect("the seal did not get to its word table");
-            // The seal is in the middle of its file I/O, and does not hold the writer token over it: a push gets its
-            // answer at once, and it is `ReadOnly`.
-            assert!(!store.is_writable(), "{label}");
-            let refused = frame.push_row(&[Value::U64(30), Value::Null, Value::Null, Value::Null, Value::Null]);
-            assert!(matches!(refused, Err(Error::ReadOnly)), "{label}: {refused:?}");
-            assert!(store.shared.writer.try_lock().is_ok(), "{label}: the seal holds the writer token while it writes");
-            assert!(matches!(store.commit_if_due(), Ok(None)), "{label}: a seal is a commit under way");
-            assert_eq!(all_rows(&frame), expected, "{label}: every row is readable during the seal");
-            fs.fail_at(1);
-            go_on.send(()).unwrap();
-            let result = sealer.join().unwrap();
-            assert_eq!(fs.take_failure().as_deref(), Some("write words.idx.tmp"), "{label}");
-            assert!(matches!(&result, Err(Error::Io(e)) if e.to_string() == INJECTED), "{label}: {result:?}");
+                let (reached, go_on) = fs.pause_at("write words.idx.tmp");
+                let sealer = {
+                    let store = store.clone();
+                    std::thread::spawn(move || run!(store.seal()))
+                };
+                reached.recv_timeout(Duration::from_secs(60)).expect("the seal did not get to its word table");
+                // The seal is in the middle of its file I/O, and does not hold the writer token over it: a push gets its
+                // answer at once, and it is `ReadOnly`.
+                assert!(!store.is_writable(), "{label}");
+                let refused = frame.push_row(&[Value::U64(30), Value::Null, Value::Null, Value::Null, Value::Null]);
+                assert!(matches!(refused, Err(Error::ReadOnly)), "{label}: {refused:?}");
+                assert!(shared(&store).writer.try_lock().is_ok(), "{label}: the seal holds the writer token while it writes");
+                assert!(matches!(run!(store.commit_if_due()), Ok(None)), "{label}: a seal is a commit under way");
+                assert_eq!(all_rows(&frame), expected, "{label}: every row is readable during the seal");
+                fs.fail_at(1);
+                go_on.send(()).unwrap();
+                let result = sealer.join().unwrap();
+                assert_eq!(fs.take_failure().as_deref(), Some("write words.idx.tmp"), "{label}");
+                assert!(matches!(&result, Err(Error::Io(e)) if e.to_string() == INJECTED), "{label}: {result:?}");
 
-            // undone: writable, the same rows, and the buffers take rows again
-            assert!(store.is_writable(), "{label}");
-            assert_eq!(all_rows(&frame), expected, "{label}");
-            assert_eq!(frame.pending_rows(), 10, "{label}");
-            assert_eq!(push(&frame, 30), 30, "{label}");
-            assert_eq!(read_manifest(dir.path()).unwrap().frames[0].segments.len(), 1, "{label}: the failed seal committed nothing");
-            // a commit, then rows in the next buffer, then the seal: the rows of the failed seal are written once
-            store.commit().unwrap();
-            assert_eq!(push(&frame, 31), 31, "{label}");
-            store.seal().unwrap();
-            assert!(!store.is_writable(), "{label}");
-            assert!(matches!(frame.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)), "{label}");
-            let rows = all_rows(&frame);
-            assert_eq!((rows.len(), &rows[..30]), (32, &expected[..]), "{label}");
-            drop((frame, store));
-            let reopened = Store::open_read_only_in(fs.clone(), dir.path(), options).expect(&label);
-            assert_eq!(all_rows(&reopened.frame("logs").unwrap()), rows, "{label}");
-            reopened.verify().expect(&label);
-            assert_eq!(reopened.recovery(), RecoveryReport::default(), "{label}");
+                // undone: writable, the same rows, and the buffers take rows again
+                assert!(store.is_writable(), "{label}");
+                assert_eq!(all_rows(&frame), expected, "{label}");
+                assert_eq!(run!(frame.pending_rows()), 10, "{label}");
+                assert_eq!(push(&frame, 30), 30, "{label}");
+                assert_eq!(read_manifest(dir.path()).unwrap().frames[0].segments.len(), 1, "{label}: the failed seal committed nothing");
+                // a commit, then rows in the next buffer, then the seal: the rows of the failed seal are written once
+                run!(store.commit()).unwrap();
+                assert_eq!(push(&frame, 31), 31, "{label}");
+                run!(store.seal()).unwrap();
+                assert!(!store.is_writable(), "{label}");
+                assert!(matches!(frame.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)), "{label}");
+                let rows = all_rows(&frame);
+                assert_eq!((rows.len(), &rows[..30]), (32, &expected[..]), "{label}");
+                drop((frame, store));
+                let reopened = run!(S::open_read_only_in(fs.clone(), dir.path(), options)).expect(&label);
+                assert_eq!(all_rows(&run!(reopened.frame("logs")).unwrap()), rows, "{label}");
+                run!(reopened.verify()).expect(&label);
+                assert_eq!(reopened.recovery(), RecoveryReport::default(), "{label}");
+            }
         }
     }
 
@@ -5145,32 +5650,33 @@ mod tests {
         }
     }
 
-    /// A commit that panics leaves the gate open, but may have switched part of the state over: later commits are
-    /// errors, as with the poisoned commit lock that the gate replaced. Reads go on.
-    #[test]
-    fn a_commit_that_panicked_is_an_error_afterwards() {
-        let dir = tempfile::tempdir().unwrap();
-        let fs = TestFs::default();
-        let store = Store::create_in(fs.clone(), dir.path(), options()).unwrap();
-        let frame = store.create_frame("logs", schema()).unwrap();
-        (0..10).for_each(|id| _ = push(&frame, id));
-        fs.state.panics.store(true, Ordering::SeqCst);
-        fs.fail_at(2);
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.commit()));
-        assert!(panicked.is_err(), "the file system panicked in the commit");
-        fs.state.panics.store(false, Ordering::SeqCst);
-        fs.take_failure();
-        for result in [store.commit(), store.seal(), store.create_frame("more", schema()).map(|_| ())] {
-            assert!(matches!(result, Err(Error::Corrupt(crate::sync::POISONED))), "{result:?}");
+    both_stores! {
+        /// A commit that panics leaves the gate open, but may have switched part of the state over: later commits are
+        /// errors, as with the poisoned commit lock that the gate replaced. Reads go on.
+        fn a_commit_that_panicked_is_an_error_afterwards() {
+            let dir = tempfile::tempdir().unwrap();
+            let fs = Fs::default();
+            let store = run!(S::create_in(fs.clone(), dir.path(), options())).unwrap();
+            let frame = run!(store.create_frame("logs", schema())).unwrap();
+            (0..10).for_each(|id| _ = push(&frame, id));
+            fs.state.panics.store(true, Ordering::SeqCst);
+            fs.fail_at(2);
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run!(store.commit())));
+            assert!(panicked.is_err(), "the file system panicked in the commit");
+            fs.state.panics.store(false, Ordering::SeqCst);
+            fs.take_failure();
+            for result in [run!(store.commit()), run!(store.seal()), run!(store.create_frame("more", schema())).map(|_| ())] {
+                assert!(matches!(result, Err(Error::Corrupt(crate::sync::POISONED))), "{result:?}");
+            }
+            assert!(matches!(run!(store.commit_if_due()), Ok(None) | Err(Error::Corrupt(crate::sync::POISONED))));
+            assert_eq!(all_rows(&frame).len(), 10, "the rows stay readable");
+            drop((frame, store));
+            // the panic came before the manifest: the rows are still pending for the next writer (in mapped files)
+            let reopened = run!(S::open_in(fs, dir.path(), options())).unwrap();
+            let rows = if cfg!(feature = "mmap") { 10 } else { 0 };
+            assert_eq!(all_rows(&run!(reopened.frame("logs")).unwrap()).len(), rows);
+            run!(reopened.commit()).unwrap();
         }
-        assert!(matches!(store.commit_if_due(), Ok(None) | Err(Error::Corrupt(crate::sync::POISONED))));
-        assert_eq!(all_rows(&frame).len(), 10, "the rows stay readable");
-        drop((frame, store));
-        // the panic came before the manifest: the rows are still pending for the next writer (in mapped files)
-        let reopened = Store::open_in(fs, dir.path(), options()).unwrap();
-        let rows = if cfg!(feature = "mmap") { 10 } else { 0 };
-        assert_eq!(all_rows(&reopened.frame("logs").unwrap()).len(), rows);
-        reopened.commit().unwrap();
     }
 
     /// B1: the heap file of a new store is synced before the manifest that names its bytes is written.
@@ -5209,5 +5715,346 @@ mod tests {
         assert_eq!(all_rows(&frame).len(), 3);
         assert!(matches!(store.commit(), Err(Error::Corrupt(_))));
         assert_eq!(std::fs::metadata(&heap).unwrap().len(), short);
+    }
+
+    // ---- the asynchronous store (0.4.0) ---------------------------------------------------------------------------------
+
+    /// D5: with [`PoolFs`] every future of the asynchronous store, of its dataframes and of their cursors is `Send`, so
+    /// that a multi-threaded runtime can move the tasks that hold them. A compile-time fact; nothing here is polled.
+    #[test]
+    fn async_futures_are_send() {
+        fn is_send<T: Send>(_: &T) {}
+        fn is_send_and_sync<T: Send + Sync>() {}
+        is_send_and_sync::<AsyncStore>();
+        is_send_and_sync::<AsyncFrame>();
+        is_send_and_sync::<AsyncRowIds<'static>>();
+        is_send_and_sync::<AsyncFrameRows<'static>>();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (path, fs) = (dir.path().join("store"), PoolFs::default());
+        is_send(&AsyncStore::create(&path, options()));
+        is_send(&AsyncStore::open(&path, options()));
+        is_send(&AsyncStore::open_read_only(&path, options()));
+        is_send(&AsyncStore::build_indexes(&path, options()));
+        is_send(&AsyncStore::create_in(fs.clone(), &path, options()));
+        is_send(&AsyncStore::open_in(fs.clone(), path.clone(), options()));
+        is_send(&AsyncStore::open_read_only_in(fs.clone(), path.as_path(), options()));
+        is_send(&AsyncStore::build_indexes_in(fs, &path, options()));
+        assert!(!path.exists(), "a future that is not polled does nothing");
+
+        let store = block_on(AsyncStore::create(&path, options())).0.unwrap();
+        is_send(&store.create_frame("other", schema()));
+        is_send(&store.frame("logs"));
+        is_send(&store.frame_names());
+        is_send(&store.pending_rows());
+        is_send(&store.commit_if_full());
+        is_send(&store.commit_if_due());
+        is_send(&store.commit());
+        is_send(&store.seal());
+        is_send(&store.lookup_word("word"));
+        is_send(&store.words_with_prefix("w", 1));
+        is_send(&store.verify());
+        is_send(&store.disk_bytes());
+
+        let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
+        let (query, page, mut out) = (Query::new().word(1, "request"), Page { order_by: None, offset: 0, limit: 1 }, BytesMut::new());
+        is_send(&frame.len());
+        is_send(&frame.is_empty());
+        is_send(&frame.pending_rows());
+        is_send(&frame.row(0));
+        is_send(&frame.value(0, 0));
+        is_send(&frame.write_string(0, 1, &mut out));
+        is_send(&frame.search(&query));
+        is_send(&frame.count(&query));
+        is_send(&frame.search_page(&query, &page));
+        let mut ids = block_on(frame.search(&query)).0.unwrap();
+        is_send(&ids.next());
+        let mut rows = frame.rows();
+        is_send(&rows.next());
+        assert_eq!(block_on(store.frame_names()).0, ["logs"], "none of the futures above ran");
+    }
+
+    /// The reader of segment `n` of the first dataframe of a store.
+    fn segment_reader<F: FsBase>(shared: &Shared<F>, n: usize) -> Arc<Segment<F>> {
+        shared.frames.load()[0].state.load().segments[n].clone()
+    }
+
+    /// D6: a read of an asynchronous store runs over the blocks it has, loads the first one it misses and runs again. It
+    /// ends after at most one round more than the segment has blocks, also when the cache keeps nothing, and gives what
+    /// the blocking store gives on the same folder.
+    #[test]
+    fn a_miss_is_loaded_and_retried() {
+        /// A store to open for one call, so that the call finds nothing read yet.
+        struct Fresh<'a> {
+            fs: &'a AsyncTestFs,
+            dir: &'a Path,
+            options: &'a StoreOptions,
+            name: &'a str,
+        }
+        /// The rounds and the file reads of `call` on a store that has read nothing yet, and the blocks of the segment.
+        fn cold(fresh: &Fresh<'_>, call: impl Fn(&AsyncFrame<AsyncTestFs>)) -> (u64, u64, u64) {
+            let store = block_on(AsyncStore::open_read_only_in(fresh.fs.clone(), fresh.dir, fresh.options.clone())).0.unwrap();
+            let frame = block_on(store.frame(fresh.name)).0.unwrap();
+            let id = usize::from(fresh.name == "plain");
+            let segment = store.store.shared.frames.load()[id].state.load().segments[0].clone();
+            let (rounds, reads) = (segment.reader.evaluations.load(Ordering::Relaxed), fresh.fs.counts().0);
+            call(&frame);
+            let rounds = segment.reader.evaluations.load(Ordering::Relaxed) - rounds;
+            (rounds, fresh.fs.counts().0 - reads, segment.reader.block_count() as u64)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::create(dir.path(), options()).unwrap();
+            let (indexed, plain) =
+                (store.create_frame("indexed", search_schema(true)).unwrap(), store.create_frame("plain", search_schema(false)).unwrap());
+            for i in 0..200 {
+                push_search_row(&indexed, i);
+                push_search_row(&plain, i);
+            }
+            store.seal().unwrap();
+        }
+        let blocking = Store::open_read_only(dir.path(), options()).unwrap();
+        for cache_bytes in [crate::segment::DEFAULT_CACHE_BYTES, 0] {
+            for name in ["indexed", "plain"] {
+                let label = format!("{name}, a cache of {cache_bytes} bytes");
+                let fs = AsyncTestFs::default();
+                let async_options = StoreOptions { cache_bytes, ..options() };
+                let open = || block_on(AsyncStore::open_read_only_in(fs.clone(), dir.path(), async_options.clone()));
+                let expected = blocking.frame(name).unwrap();
+                let id = usize::from(name == "plain");
+                let fresh = Fresh { fs: &fs, dir: dir.path(), options: &async_options, name };
+
+                // one row: its five column blocks and the row-heap blocks of its three strings, each loaded alone
+                let (rounds, reads, blocks) = cold(&fresh, |frame| {
+                    assert_eq!(block_on(frame.row(123)).0.unwrap(), expected.row(123).unwrap(), "{label}");
+                });
+                assert!((2..=5 + 3 + 1).contains(&rounds) && rounds <= blocks + 1, "{label}: {rounds} rounds for a row");
+                assert_eq!(reads, rounds - 1, "{label}: every round but the last ends with the read of one block");
+
+                // a value and a text, each of one column
+                let (rounds, ..) = cold(&fresh, |frame| {
+                    assert_eq!(block_on(frame.value(77, 2)).0.unwrap(), expected.value(77, 2).unwrap(), "{label}");
+                });
+                assert_eq!(rounds, 3, "{label}: a column block, a row-heap block, and the round that has both");
+                let (rounds, ..) = cold(&fresh, |frame| {
+                    let (mut got, mut want) = (BytesMut::from(&b"kept "[..]), BytesMut::from(&b"kept "[..]));
+                    assert!(block_on(frame.write_string(77, 2, &mut got)).0.unwrap() && expected.write_string(77, 2, &mut want).unwrap());
+                    assert_eq!(got, want, "{label}: what a round that missed wrote is not left behind");
+                });
+                assert_eq!(rounds, 3, "{label}");
+
+                // queries: every case of the ground truth, each on a store that has read nothing
+                for (case, query, ids) in cases(200) {
+                    let (rounds, reads, blocks) = cold(&fresh, |frame| {
+                        assert_eq!(frame.ids(&query), ids, "{label}: {case}");
+                        assert_eq!(frame.ids(&query), expected.ids(&query), "{label}: {case}");
+                    });
+                    assert!(rounds >= 2, "{label}: {case}: two searches, at least a round each");
+                    assert!(rounds <= 2 * (blocks + 1), "{label}: {case}: {rounds} rounds for two searches of {blocks} blocks");
+                    assert!(reads <= 2 * blocks, "{label}: {case}: {reads} reads of {blocks} blocks");
+                    let (rounds, reads, blocks) =
+                        cold(&fresh, |frame| assert_eq!(frame.matches(&query), ids.len() as u64, "{label}: {case}"));
+                    assert!(rounds <= blocks + 1 && reads <= blocks, "{label}: {case}: {rounds} rounds, {reads} reads, {blocks} blocks");
+                    if name == "plain" && case == "word timeout" {
+                        // a scan of a text column: the blocks of its cells, then every row-heap block it needs at once
+                        // (found by one round that skips what it cannot read), then the round that has them all
+                        assert!(rounds == 3 && reads > 12, "{label}: {case}: {rounds} rounds, {reads} reads");
+                    }
+                }
+
+                // a sorted page reads the sort column of the segment in one go
+                let page = Page { order_by: Some(OrderBy { column: 4, descending: true }), offset: 3, limit: 20 };
+                let (rounds, ..) = cold(&fresh, |frame| {
+                    let got = block_on(frame.search_page(&Query::new(), &page)).0.unwrap();
+                    assert_eq!(got, expected.search_page(&Query::new(), &page).unwrap(), "{label}");
+                });
+                assert_eq!(rounds, 3, "{label}: one round of the search, then the sort column and the round that has it");
+
+                // with a cache the second call reads nothing and needs one round
+                if cache_bytes > 0 {
+                    let store = open().0.unwrap();
+                    let frame = block_on(store.frame(name)).0.unwrap();
+                    let segment = store.store.shared.frames.load()[id].state.load().segments[0].clone();
+                    let query = Query::new().word(2, "timeout");
+                    let first = (frame.ids(&query), block_on(frame.row(5)).0.unwrap());
+                    let (rounds, reads) = (segment.reader.evaluations.load(Ordering::Relaxed), fs.counts().0);
+                    let (again, waits) = block_on(async { (frame.count(&query).await.unwrap(), frame.row(5).await.unwrap()) });
+                    assert_eq!((again.0, again.1), (first.0.len() as u64, first.1), "{label}");
+                    assert_eq!(segment.reader.evaluations.load(Ordering::Relaxed) - rounds, 2, "{label}: one round per call");
+                    assert_eq!((fs.counts().0 - reads, waits), (0, 0), "{label}: nothing is read and nothing is waited for");
+                }
+            }
+        }
+    }
+
+    /// An error of the file system with the kind that marks a missing block inside the read path is an error like any
+    /// other: it is returned at once and the read is not run again.
+    #[test]
+    fn a_would_block_error_of_the_file_system_is_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = AsyncTestFs::default();
+        let store = block_on(AsyncStore::create_in(fs.clone(), dir.path(), options())).0.unwrap();
+        let frame = block_on(store.create_frame("plain", search_schema(false))).0.unwrap();
+        (0..100).for_each(|i| push_search_row(&frame, i));
+        block_on(store.commit()).0.unwrap();
+        let segment = segment_reader(&store.store.shared, 0);
+        let rounds = || segment.reader.evaluations.load(Ordering::Relaxed);
+        let would_block = |result: Result<()>| matches!(&result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock);
+        let query = Query::new().word(2, "timeout");
+
+        fs.state.reads_would_block.store(true, Ordering::SeqCst);
+        let (before, reads) = (rounds(), fs.counts().0);
+        assert!(would_block(block_on(frame.row(3)).0.map(drop)));
+        assert!(would_block(block_on(frame.value(3, 2)).0.map(drop)));
+        assert!(would_block(block_on(frame.write_string(3, 2, &mut BytesMut::new())).0.map(drop)));
+        assert!(would_block(block_on(frame.count(&query)).0.map(drop)));
+        let page = Page { order_by: Some(OrderBy { column: 0, descending: false }), offset: 0, limit: 5 };
+        assert!(would_block(block_on(frame.search_page(&query, &page)).0.map(drop)));
+        let mut ids = block_on(frame.search(&query)).0.unwrap();
+        assert!(would_block(block_on(ids.next()).0.unwrap().map(drop)));
+        assert!(block_on(ids.next()).0.is_none(), "a search ends at its error");
+        assert!(would_block(block_on(store.verify()).0));
+        assert_eq!(rounds() - before, 6, "one round for each of the six reads: none was run again");
+        assert_eq!(fs.counts().0 - reads, 8, "each read asked the file once (and verify the manifest and the heap)");
+
+        // nothing of the failed reads stays: the same calls work once the file system does
+        fs.state.reads_would_block.store(false, Ordering::SeqCst);
+        assert_eq!(block_on(frame.row(3)).0.unwrap()[0], OwnedValue::I64(3));
+        assert_eq!(block_on(frame.count(&query)).0.unwrap(), 25);
+        block_on(store.verify()).0.unwrap();
+    }
+
+    /// The format does not depend on the store that wrote it: the same rows and commits through an [`AsyncStore`] and
+    /// through a [`Store`] give the same bytes in every committed file (the manifests differ in the store id only), with
+    /// either pending buffer, with and without index files, and each store reads the folder of the other.
+    #[test]
+    fn async_and_blocking_stores_write_identical_files() {
+        let committed = |dir: &Path| -> Vec<(String, Vec<u8>)> {
+            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n == "heap.bin" || n.ends_with(".seg") || n.ends_with(".idx"))
+                .map(|n| (n.clone(), std::fs::read(dir.join(&n)).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let variants = [
+            StoreOptions { pending: PendingMode::Mapped, ..options() },
+            StoreOptions { pending: PendingMode::Memory, ..options() },
+            StoreOptions { indexing: false, compress_indexes: false, ..options() },
+            StoreOptions { compress_indexes: false, block_rows: 7, row_heap_block_bytes: 100, ..options() },
+        ];
+        for (n, options) in variants.into_iter().enumerate() {
+            let (sync_dir, async_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            fn fill(rows: std::ops::Range<u64>, logs: &impl Probe, search: &impl Probe) {
+                for id in rows {
+                    push(logs, id);
+                    push_search_row(search, id);
+                }
+            }
+            {
+                let store = Store::create(sync_dir.path(), options.clone()).unwrap();
+                let (logs, search) =
+                    (store.create_frame("logs", schema()).unwrap(), store.create_frame("search", search_schema(true)).unwrap());
+                fill(0..70, &logs, &search);
+                store.commit().unwrap();
+                fill(70..100, &logs, &search);
+                store.commit().unwrap();
+                push(&logs, 1000); // a commit with rows in one dataframe only
+                store.commit().unwrap();
+                fill(100..130, &logs, &search);
+                store.seal().unwrap();
+            }
+            {
+                let store = block_on(AsyncStore::create(async_dir.path(), options.clone())).0.unwrap();
+                let logs = block_on(store.create_frame("logs", schema())).0.unwrap();
+                let search = block_on(store.create_frame("search", search_schema(true))).0.unwrap();
+                fill(0..70, &logs, &search);
+                block_on(store.commit()).0.unwrap();
+                fill(70..100, &logs, &search);
+                block_on(store.commit()).0.unwrap();
+                push(&logs, 1000);
+                block_on(store.commit()).0.unwrap();
+                fill(100..130, &logs, &search);
+                block_on(store.seal()).0.unwrap();
+            }
+            let (expected, got) = (committed(sync_dir.path()), committed(async_dir.path()));
+            let names = |files: &[(String, Vec<u8>)]| files.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+            assert_eq!(names(&got), names(&expected), "variant {n}");
+            assert!(expected.len() >= if options.indexing { 14 } else { 9 }, "variant {n}: {:?}", names(&expected));
+            for ((name, got), (_, expected)) in got.iter().zip(&expected) {
+                assert!(got == expected, "variant {n}: {name} differs between the asynchronous and the blocking store");
+            }
+            let (mut theirs, mut ours) = (read_manifest(async_dir.path()).unwrap(), read_manifest(sync_dir.path()).unwrap());
+            assert_ne!(theirs.store_id, ours.store_id);
+            (theirs.store_id, ours.store_id) = (0, 0);
+            assert_eq!(theirs, ours, "variant {n}");
+
+            // each reads what the other wrote
+            let blocking = Store::open_read_only(async_dir.path(), options.clone()).unwrap();
+            let asynchronous = block_on(AsyncStore::open_read_only(sync_dir.path(), options.clone())).0.unwrap();
+            for name in ["logs", "search"] {
+                let (a, b) = (blocking.frame(name).unwrap(), block_on(asynchronous.frame(name)).0.unwrap());
+                assert_eq!(a.all_rows(), b.all_rows(), "variant {n}: {name}");
+            }
+            check_search(&blocking.frame("search").unwrap(), &format!("variant {n}: blocking reads asynchronous"));
+            check_search(&block_on(asynchronous.frame("search")).0.unwrap(), &format!("variant {n}: asynchronous reads blocking"));
+            blocking.verify().unwrap();
+            block_on(asynchronous.verify()).0.unwrap();
+
+            // and an index built later by either is the same file
+            if !options.indexing {
+                assert_eq!(Store::build_indexes(sync_dir.path(), options.clone()).unwrap().segments_indexed, 3);
+                assert_eq!(block_on(AsyncStore::build_indexes(async_dir.path(), options.clone())).0.unwrap().segments_indexed, 3);
+                let (expected, got) = (committed(sync_dir.path()), committed(async_dir.path()));
+                assert_eq!(names(&got), names(&expected), "variant {n}");
+                assert!(got == expected, "variant {n}: the index files built later differ");
+            }
+        }
+    }
+
+    /// A commit whose future is dropped while it writes left nobody to finish it or to undo it: the store keeps its
+    /// rows readable and refuses further commits, as after a panic in a commit, and the next writable open finishes the
+    /// commit from the files.
+    #[test]
+    fn a_commit_future_dropped_half_way_stops_further_commits() {
+        use std::task::{Context, Waker};
+        let dir = tempfile::tempdir().unwrap();
+        // a pool of its own: this thread is sure of a lane in it, so a file call never runs inside the poll
+        let store = block_on(AsyncStore::create_in(PoolFs::with_threads(1), dir.path(), options())).0.unwrap();
+        let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
+        (0..30).for_each(|id| _ = push(&frame, id));
+        block_on(store.commit()).0.unwrap();
+        (30..50).for_each(|id| _ = push(&frame, id));
+        let expected = frame.all_rows();
+
+        // dropped before it was polled: nothing happened
+        drop(store.commit());
+        block_on(store.commit()).0.unwrap();
+        (50..60).for_each(|id| _ = push(&frame, id));
+        {
+            // polled once: the rows are frozen and the first file call is on its way
+            let mut commit = std::pin::pin!(store.commit());
+            assert!(commit.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        }
+        assert_eq!(frame.all_rows().len(), 60, "the rows stay readable");
+        assert_eq!(frame.all_rows()[..50], expected[..]);
+        assert_eq!(push(&frame, 60), 60, "and rows are still taken");
+        for result in [block_on(store.commit()).0, block_on(store.seal()).0, block_on(store.create_frame("more", schema())).0.map(drop)] {
+            assert!(matches!(result, Err(Error::Corrupt(crate::sync::POISONED))), "{result:?}");
+        }
+        assert!(matches!(block_on(store.commit_if_due()).0, Ok(None) | Err(Error::Corrupt(crate::sync::POISONED))));
+        drop((frame, store));
+
+        // with a mapped buffer nothing is lost: the open finishes the commit that was left
+        let reopened = block_on(AsyncStore::open(dir.path(), options())).0.unwrap();
+        let frame = block_on(reopened.frame("logs")).0.unwrap();
+        let rows = if cfg!(feature = "mmap") { 61 } else { 50 };
+        assert_eq!(frame.all_rows().len(), rows);
+        assert_eq!(frame.all_rows()[..50], expected[..]);
+        block_on(reopened.commit()).0.unwrap();
+        block_on(reopened.verify()).0.unwrap();
     }
 }

@@ -24,6 +24,7 @@ pub mod fs;
 pub(crate) mod gate;
 pub(crate) mod index;
 pub(crate) mod lock;
+pub(crate) mod maybe;
 // fs4 locks files on Windows and reserves the space of mapped chunks; a Unix build without `mmap` needs neither
 #[cfg(all(unix, not(feature = "mmap")))]
 use fs4 as _;
@@ -62,7 +63,10 @@ pub use fs::{
 pub use query::{Filter, OrderBy, Page, PageResult, Query};
 pub use schema::{Column, ColumnFlags, Schema};
 pub use splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter};
-pub use store::{CommitPolicy, CommitTrigger, Frame, FrameRows, IndexReport, PendingMode, RecoveryReport, RowIds, Store, StoreOptions};
+pub use store::{
+    AsyncFrame, AsyncFrameRows, AsyncRowIds, AsyncStore, CommitPolicy, CommitTrigger, Frame, FrameRows, IndexReport, PendingMode,
+    RecoveryReport, RowIds, Store, StoreOptions,
+};
 pub use tokenizer::{StreamStats, Symbol, Tokenizer, TokenizerOptions, analyze, symbols};
 pub use types::{ColumnType, OwnedValue, Value};
 pub use words::{Words, WordsWriter};

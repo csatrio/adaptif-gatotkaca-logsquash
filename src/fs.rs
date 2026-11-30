@@ -3,13 +3,15 @@
 //! [`AsyncFileHandle`], whose methods return futures, implemented by [`PoolFs`], which runs the `std::fs` calls on a
 //! small pool of threads. Both build on [`FsBase`], which names the type of an open file.
 //!
-//! A store is generic over its file system (`Store<F: FileSystem = StdFs>`), so the calls are dispatched statically.
+//! A store is generic over its file system, so the calls are dispatched statically: a [`Store`](crate::Store) takes a
+//! blocking one (`Store<F: FileSystem = StdFs>`) and an [`AsyncStore`](crate::AsyncStore) an asynchronous one
+//! (`AsyncStore<F: AsyncFileSystem = PoolFs>`).
 //! Everything the store keeps in its folder goes through it: the manifest, `heap.bin`, the segment files and the
 //! writing of the index files, and the listing, renaming and removal of files.
 //!
-//! **Implement one of the two sets for a type, not both**: the store offers its blocking methods for a blocking file
-//! system and methods of the same names, returning futures, for an asynchronous one, and a type that is both would make
-//! those names ambiguous.
+//! **Implement one of the two sets for a type, not both.** Nothing needs a type that is both: a `Store` uses only the
+//! blocking methods of its file system and an `AsyncStore` only the asynchronous ones. On a type that is both, the two
+//! sets have the same method names, so every call of one of them has to name its trait.
 //!
 //! An implementation does I/O on **local paths**; it is not a virtual file system. The writer lock, the memory-mapped
 //! pending buffer and the memory-mapped reads of index files use `std` on the same paths, whatever implementation is
@@ -21,6 +23,7 @@
 //! owned, so that an implementation can move them to another thread or to the kernel.
 
 use crate::error::Result;
+use crate::maybe::io_impl;
 use crate::pool::{Abandoned, BlockingPool, Completer, DEFAULT_PRODUCERS, PoolJob, completion, pool_job_lanes};
 use std::ffi::OsString;
 use std::future::Future;
@@ -82,7 +85,7 @@ pub trait FsBase: Clone + Send + Sync + 'static {
 }
 
 /// A blocking file system: opens files and changes directories. See the [module documentation](self) for the contract;
-/// a type that implements this does not implement [`AsyncFileSystem`].
+/// a type that implements this should not implement [`AsyncFileSystem`] too.
 pub trait FileSystem: FsBase<File: FileHandle> {
     /// Opens the file at `path`.
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File>;
@@ -135,7 +138,7 @@ pub trait AsyncFileHandle: Send + Sync + 'static {
 }
 
 /// An asynchronous file system: the methods of [`FileSystem`], each returning a future. See the
-/// [module documentation](self) for the contract; a type that implements this does not implement [`FileSystem`].
+/// [module documentation](self) for the contract; a type that implements this should not implement [`FileSystem`] too.
 ///
 /// The futures are not required to be `Send`: those of [`PoolFs`] are, and an implementation for a runtime that keeps
 /// a task on one thread may return futures that are not.
@@ -530,29 +533,33 @@ impl AsyncFileHandle for PoolFile {
     }
 }
 
-/// Whether something is at `path`.
-pub(crate) fn exists<F: FileSystem>(fs: &F, path: &Path) -> Result<bool> {
-    Ok(fs.stat(path)?.is_some())
-}
+io_impl! {
+impl<F> F, pub(crate) trait FsExt, async trait AsyncFsExt {
+    /// Whether something is at `path`.
+    fn exists(&self, path: &Path) -> Result<bool> {
+        Ok(aw!(self.stat(path))?.is_some())
+    }
 
-/// Writes `bytes` to a new file and syncs it.
-pub(crate) fn write_new_file<F: FileSystem>(fs: &F, path: &Path, bytes: Vec<u8>) -> Result<()> {
-    let file = fs.open(path, OpenMode::CreateNew)?;
-    file.write_all_at(0, bytes)?;
-    file.sync_all()?;
-    Ok(())
-}
+    /// Writes `bytes` to a new file and syncs it.
+    fn write_new_file(&self, path: &Path, bytes: Vec<u8>) -> Result<()> {
+        let file = aw!(self.open(path, OpenMode::CreateNew))?;
+        aw!(file.write_all_at(0, bytes))?;
+        aw!(file.sync_all())?;
+        Ok(())
+    }
 
-/// Writes `bytes` to `<path>.tmp`, syncs it and renames it to `path`, so a crash never leaves a half-written `path`.
-pub(crate) fn write_file_atomically<F: FileSystem>(fs: &F, path: &Path, bytes: Vec<u8>) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    // left by a write that failed: a file that is not there is the usual case
-    let _ = fs.remove_file(&tmp);
-    write_new_file(fs, &tmp, bytes)?;
-    fs.rename(&tmp, path)?;
-    Ok(())
+    /// Writes `bytes` to `<path>.tmp`, syncs it and renames it to `path`, so a crash never leaves a half-written `path`.
+    fn write_file_atomically(&self, path: &Path, bytes: Vec<u8>) -> Result<()> {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        // left by a write that failed: a file that is not there is the usual case
+        let _ = aw!(self.remove_file(&tmp));
+        aw!(self.write_new_file(&tmp, bytes))?;
+        aw!(self.rename(&tmp, path))?;
+        Ok(())
+    }
+}
 }
 
 #[cfg(test)]
@@ -611,13 +618,13 @@ mod tests {
         StdFs.create_dir_all(&sub).unwrap();
         StdFs.create_dir_all(&sub).unwrap();
         assert_eq!(StdFs.stat(&sub.join("a")).unwrap(), None);
-        assert!(!exists(&StdFs, &sub.join("a")).unwrap());
-        write_new_file(&StdFs, &sub.join("a"), b"one".to_vec()).unwrap();
-        assert!(matches!(write_new_file(&StdFs, &sub.join("a"), b"two".to_vec()), Err(crate::Error::Io(_))));
-        write_file_atomically(&StdFs, &sub.join("b"), b"first".to_vec()).unwrap();
+        assert!(!StdFs.exists(&sub.join("a")).unwrap());
+        StdFs.write_new_file(&sub.join("a"), b"one".to_vec()).unwrap();
+        assert!(matches!(StdFs.write_new_file(&sub.join("a"), b"two".to_vec()), Err(crate::Error::Io(_))));
+        StdFs.write_file_atomically(&sub.join("b"), b"first".to_vec()).unwrap();
         // a temporary file left behind does not stop the next write, and the old content is replaced whole
         std::fs::write(sub.join("b.tmp"), b"junk").unwrap();
-        write_file_atomically(&StdFs, &sub.join("b"), b"second".to_vec()).unwrap();
+        StdFs.write_file_atomically(&sub.join("b"), b"second".to_vec()).unwrap();
         assert_eq!(StdFs.read(&sub.join("b")).unwrap(), b"second");
         let stat = StdFs.stat(&sub.join("a")).unwrap().unwrap();
         assert_eq!(stat, StdFs.open(&sub.join("a"), OpenMode::Read).unwrap().stat().unwrap());

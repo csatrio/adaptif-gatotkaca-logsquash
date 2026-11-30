@@ -134,6 +134,14 @@ pub(crate) trait RowSource {
     fn with_entry(&self, cell: u64, f: impl FnMut(&[u8]) -> Result<()>) -> Result<()>;
     /// Rows whose non-null cell in `column` lies in `lo..=hi`.
     fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>>;
+    /// How many times this source has not had what it was asked for and went on without it: `with_entry` then returns
+    /// without calling `f`. Always 0 for a source that holds its rows or reads them when asked. A source that counts
+    /// here is one whose caller evaluates again once the missing parts are loaded and does not use the result of this
+    /// evaluation (the segment of an asynchronous store, see `segment::Pinned`); the count only lets the evaluation
+    /// tell "this row does not match" from "this row could not be looked at".
+    fn skipped(&self) -> u64 {
+        0
+    }
 }
 
 /// The rows buffered in a dataframe, as a query (and index) source, over a buffer lock the caller already holds.
@@ -478,7 +486,10 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
         for row in candidates {
             let mut all = true;
             for filter in &scans {
-                if !row_matches(src, words, filter, u64::from(row))? {
+                let skipped = src.skipped();
+                // A row that could not be looked at is not decided: its other filters are looked at too, so that one
+                // evaluation finds everything the source is missing for the row.
+                if !row_matches(src, words, filter, u64::from(row))? && src.skipped() == skipped {
                     all = false;
                     break;
                 }

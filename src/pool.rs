@@ -911,6 +911,9 @@ mod tests {
                         assert_eq!(block_on(reply(pool, i)).0, Ok(i));
                         barrier.wait();
                         assert_eq!(block_on(reply(pool, i)).0, Ok(i));
+                        // and no thread ends before the second job of every thread ran: a thread that ends frees its
+                        // lane, and the second job of a thread without one would take it and not run inline
+                        barrier.wait();
                     });
                 }
             });

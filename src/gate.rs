@@ -37,7 +37,7 @@ pub(crate) struct Gate {
     /// Those that found the gate busy. Touched only when it is: an uncontended enter and release never push here (the
     /// release still locks the empty list once).
     waiters: Mutex<Vec<Waiter>>,
-    /// A holder left by a panic. Never cleared.
+    /// A holder left by a panic, or left its work half-done ([`Gate::poison`]). Never cleared.
     panicked: AtomicBool,
 }
 
@@ -58,6 +58,12 @@ impl Gate {
     /// Whether a thread ever left the gate by a panic: what the gate guards may then be half-changed.
     pub(crate) fn panicked(&self) -> bool {
         self.panicked.load(Ordering::Acquire)
+    }
+
+    /// Records that a holder left its work half-done without panicking: the future it ran in was dropped. Whoever
+    /// asks [`Gate::panicked`] is told the same as after a panic, for the same reason.
+    pub(crate) fn poison(&self) {
+        self.panicked.store(true, Ordering::Release);
     }
 
     /// Enters if nobody is inside: one compare-and-swap.
@@ -96,8 +102,6 @@ impl Gate {
 
     /// Enters, waiting as a task while another thread or task is inside. The future holds nothing while it waits:
     /// dropping it is safe (a later release wakes its stale waker once, which is harmless).
-    // Awaited from phase 6 on (the async store); built and tested with the gate.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn enter_async(&self) -> impl Future<Output = GateGuard<'_>> {
         Enter { gate: self }
     }

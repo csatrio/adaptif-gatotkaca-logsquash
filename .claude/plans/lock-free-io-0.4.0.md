@@ -1,7 +1,7 @@
 # Lock-free state, SQLite-style writer lock, pluggable sync and async file I/O (0.4.0)
 
 Status: specified 2026-11-30. Phase 1 built 2026-11-30 (`just verify` green: 143 tests, 117 without default
-features). Phase 2 built 2026-11-30 (149 tests, 123 without default features). Phase 3 built 2026-11-30 (166 tests, 136 without default features). Phase 4 built 2026-11-30 (173 tests, 143 without default features). Phase 5 built 2026-11-30 (195 tests, 165 without default features; `just miri` and `just loom` clean). Phases 6 to 8 not built. Phases are built in order; each ends with `just verify`.
+features). Phase 2 built 2026-11-30 (149 tests, 123 without default features). Phase 3 built 2026-11-30 (166 tests, 136 without default features). Phase 4 built 2026-11-30 (173 tests, 143 without default features). Phase 5 built 2026-11-30 (195 tests, 165 without default features; `just miri` and `just loom` clean). Phase 6 built 2026-11-30 (229 tests, 196 without default features). Phases 7 and 8 not built. Phases are built in order; each ends with `just verify`.
 Read at commit `0ed2187`. Symbols are the reference; line numbers are a convenience.
 
 ## Decisions (user Q&A, 2026-11-30)
@@ -561,7 +561,7 @@ Every phase ends with this gate, in order:
 | 3 | (**built**) `snapshot.rs`, `gate.rs`; store state (6.1 to 6.4), segment cache and file pool (6.5), `mapped.rs`/`pending.rs` (8), `dyn` (11) | `gate::tests::*` (no lost wake-up: 8 threads, 100,000 enters, a counter that must never see 2 inside); characterization: `store::tests::mapped_and_memory_buffers_write_identical_segments_even_after_recovery` and the writer-killed and reader-follows-writer process tests still pass; `store::tests::readers_never_block_on_a_push` (a reader completes 10,000 `row` calls while a thread holds the token); `..::a_failed_seal_leaves_the_store_writable` (D10); `rg -n 'RwLock|Mutex' src` lists only the locks of Design 2 |
 | 4 | (**built**) `words.rs` (7) | `words::tests::*` incl. proptest `interning_matches_a_hash_map_model`; `..::readers_see_only_published_words` (a reader thread checks `get(i)` is `Some` for all `i < word_count()` while a writer publishes 1,000,000 words); `..::a_discarded_row_leaves_no_word`; limits tests; memory per word before/after printed by `examples/` harness and reported |
 | 5 | (**built**) `pool.rs` (5), async half of `fs.rs`, `PoolFs` | `pool::tests::*`; `cargo +nightly miri test --lib pool::` with `MIRIFLAGS=-Zmiri-many-seeds=0..8` (no report permitted); loom model `tests/loom_pool.rs` of `Completion` (poll vs complete vs drop) and of park/wake (`RUSTFLAGS="--cfg gk_loom" cargo test --test loom_pool`, own `CARGO_TARGET_DIR=target/loom`); `fs::tests::pool_fs_matches_std_fs` (same operations, same bytes) |
-| 6 | `maybe.rs` (9), `AsyncStore`, async `Frame` reads (6.5) | every store integration test that does not need a second process runs for both stores through one generic test body (a tiny `block_on` in the tests, no runtime dependency); `store::tests::async_futures_are_send` (compile test); `..::a_miss_is_loaded_and_retried` (a counting async file system: rounds <= blocks) |
+| 6 | (**built**) `maybe.rs` (9), `AsyncStore`, async `Frame` reads (6.5) | every store integration test that does not need a second process runs for both stores through one generic test body (a tiny `block_on` in the tests, no runtime dependency); `store::tests::async_futures_are_send` (compile test); `..::a_miss_is_loaded_and_retried` (a counting async file system: rounds <= blocks) |
 | 7 | `ingest.rs` (10) | `ingest::tests::rows_arrive_in_send_order_per_sender`, `..::flush_returns_the_first_error`, `..::send_after_seal_is_read_only`, `..::eight_senders_lose_no_row` |
 | 8 | `DESIGN.md` (new section 16, decisions 141 on, edits to 5.4, 7, 10, 14.5, 14.17, 15), `CHANGELOG.md`, `README.md`, `AGENTS.md`, `docs/GOTCHAS.md` (L1, L3), version 0.4.0, `cargo package --list`, `cargo +1.85 check`, `cargo xwin check --target x86_64-pc-windows-msvc`, `cargo bench -- --quick` before/after numbers for push, row and search | the commands' output |
 
@@ -637,6 +637,30 @@ changes; each deletes its target directory when it ends).
   - **Open, accepted:** a thread keeps its lane until it exits and the queue has 32 lanes; on a runtime with more
     than 32 threads touching one pool, the later ones run file calls inline on the async thread (documented on
     `PoolFs`). A dependent that builds with `--cfg gk_loom` gets a `PoolFs` built from loom types.
+- **2026-11-30, user request during phase 6:** the number of producer threads of a pool is configurable:
+  `PoolOptions { threads, producers }`, `PoolFs::with_options`, `PoolFs::configure_default` (producers 1 to 4096,
+  default 32). This closes the lane limit noted after phase 5 for installations that set it.
+- **2026-11-30, after phase 6.** Design 6.1, 6.5 and 9 as built:
+  - `AsyncStore<F>` wraps a `Store<F>` and `AsyncFrame<F>` an `Arc<Frame<F>>`: distinct public types whose methods
+    delegate to private async traits generated by `io_impl!`. A type may implement both file system traits.
+  - `io_impl!` binds `aw!`/`enter!` per emitted function by a `use` of the sync or async pair (no `$d:tt`). Trap: a
+    path call inside a body must name the parameter (`Type::<F>::f` or `Self::f`).
+  - **D6 as specified failed its own risk threshold** (cold scans 2.2 to 37 times slower than the sync store: one
+    full re-evaluation per missing row-heap block). As built: in a query a missing row-heap block is noted and its
+    entry skipped (`RowSource::skipped`), all noted blocks are loaded together, and the evaluation runs again: a
+    scan takes three rounds. Measured after the fix (200,000 rows, 4 segments, median of 7 cold opens, async/sync):
+    0.96 to 1.13 with 1 MiB row-heap blocks; 1.04 to 1.13 for queries and 1.28 for a cold row with 64 KiB blocks
+    (block loads are awaited one at a time).
+  - **Cancellation (not in the plan):** a commit or seal future dropped inside `finish` poisons the commit gate:
+    later `commit`, `seal` and `create_frame` return `Error::Corrupt(POISONED)`, rows stay readable, and the next
+    writable open finishes the commit as after a crash. Recovering in place is possible but not built.
+  - An async query pins every block it reads of one segment while it evaluates that segment, so `cache_bytes` does
+    not bound an async scan.
+  - `count` and `search_page` work unit by unit on both stores (same results).
+  - 27 store scenarios run for both stores from one body; 36 store tests stay blocking-only (second-process tests
+    and tests that inspect internals).
+  - Known, for phase 8: `cargo +1.85 check --all-targets` fails in test code (`segment.rs`, `filled()`, E0716); the
+    library itself builds on 1.85.
 - **Accepted from phase 2:** `StdFile` is a public newtype; a segment and its index are held whole in memory before
   the write (peak commit memory rises by the compressed segment size; measured in phase 8); existence checks
   propagate I/O errors other than not-found; `sync_dir` errors after the commit point stay ignored, and are returned
