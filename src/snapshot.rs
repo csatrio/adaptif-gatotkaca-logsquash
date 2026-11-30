@@ -108,16 +108,151 @@ mod tests {
         assert_eq!(SnapshotOption::new(Some(7)).load().as_deref(), Some(&7));
     }
 
+    // One race per test from here on, sized for Miri (`just miri` tries several schedules of each) and run in full
+    // natively.
+
+    const fn sized(native: u64, miri: u64) -> u64 {
+        if cfg!(miri) { miri } else { native }
+    }
+
     #[test]
     fn concurrent_rcu_updates_lose_nothing() {
+        let (threads, updates) = (sized(8, 3), sized(10_000, 40));
         let cell = Arc::new(Snapshot::new(0u64));
-        let threads: Vec<_> = (0..8)
+        let handles: Vec<_> = (0..threads)
             .map(|_| {
                 let cell = cell.clone();
-                std::thread::spawn(move || (0..10_000).for_each(|_| cell.rcu(|n| Arc::new(**n + 1))))
+                std::thread::spawn(move || (0..updates).for_each(|_| cell.rcu(|n| Arc::new(**n + 1))))
             })
             .collect();
-        threads.into_iter().for_each(|t| t.join().unwrap());
-        assert_eq!(*cell.load(), 80_000);
+        handles.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(*cell.load(), threads * updates);
+    }
+
+    #[test]
+    fn two_rcu_updates_of_one_value_both_count() {
+        // the smallest case: both read the same value, one of them has to run again
+        for _ in 0..sized(2_000, 20) {
+            let cell = Arc::new(Snapshot::new(Vec::<u8>::new()));
+            let handles: Vec<_> = (0..2u8)
+                .map(|id| {
+                    let cell = cell.clone();
+                    std::thread::spawn(move || cell.rcu(|list| Arc::new(list.iter().copied().chain([id]).collect())))
+                })
+                .collect();
+            handles.into_iter().for_each(|t| t.join().unwrap());
+            let mut list = (*cell.load()).clone();
+            list.sort_unstable();
+            assert_eq!(list, [0, 1]);
+        }
+    }
+
+    #[test]
+    fn a_load_races_a_store_and_sees_whole_values_in_order() {
+        let stores = sized(20_000, 60);
+        let cell = Arc::new(Snapshot::new(vec![0u64; 4]));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let cell = cell.clone();
+                std::thread::spawn(move || {
+                    let mut last = 0;
+                    while last < stores {
+                        let value = cell.load();
+                        // a value is replaced whole and never changed: all four are the same number, never an older one
+                        assert!(value.iter().all(|n| *n == value[0]), "{value:?}");
+                        assert!(value[0] >= last, "{} after {last}", value[0]);
+                        last = value[0];
+                    }
+                })
+            })
+            .collect();
+        let held = cell.load();
+        (1..=stores).for_each(|n| cell.store(vec![n; 4]));
+        readers.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(*held, [0; 4], "a reader keeps what it loaded");
+    }
+
+    #[test]
+    fn an_rcu_that_keeps_the_value_races_a_store() {
+        // the reader of a mapped region does this: it keeps the stored list unless its own is longer
+        for _ in 0..sized(2_000, 20) {
+            let cell = Arc::new(Snapshot::new(1u64));
+            let keeper = {
+                let cell = cell.clone();
+                std::thread::spawn(move || cell.rcu(|n| if **n >= 2 { Arc::clone(n) } else { Arc::new(2) }))
+            };
+            cell.rcu(|n| if **n >= 3 { Arc::clone(n) } else { Arc::new(3) });
+            keeper.join().unwrap();
+            assert_eq!(*cell.load(), 3, "the larger value wins in either order");
+        }
+    }
+
+    /// A value that counts its drops.
+    struct Counted(u64, Arc<std::sync::atomic::AtomicU64>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_take_races_a_load() {
+        for round in 0..sized(2_000, 20) {
+            let drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let cell = Arc::new(SnapshotOption::new(Some(Counted(round, drops.clone()))));
+            let loader = {
+                let cell = cell.clone();
+                std::thread::spawn(move || {
+                    let seen = cell.is_some();
+                    // the value or nothing, never a value that was freed
+                    let loaded = cell.load();
+                    assert!(loaded.as_ref().is_none_or(|value| value.0 == round));
+                    (seen, loaded.is_some())
+                })
+            };
+            let taken = cell.take().expect("only this thread takes");
+            assert_eq!(taken.0, round);
+            let (seen, loaded) = loader.join().unwrap();
+            assert!(seen || !loaded, "a value does not come back after a take");
+            assert!(cell.load().is_none());
+            assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0, "the taker still holds the value");
+            drop(taken);
+            assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1, "dropped once, by its last holder");
+        }
+    }
+
+    #[test]
+    fn two_takes_of_one_value_give_it_to_one() {
+        for _ in 0..sized(2_000, 20) {
+            let cell = Arc::new(SnapshotOption::new(Some(7u64)));
+            let takers: Vec<_> = (0..2)
+                .map(|_| {
+                    let cell = cell.clone();
+                    std::thread::spawn(move || cell.take().is_some())
+                })
+                .collect();
+            let got: Vec<bool> = takers.into_iter().map(|t| t.join().unwrap()).collect();
+            assert_eq!(got.iter().filter(|got| **got).count(), 1, "{got:?}");
+        }
+    }
+
+    #[test]
+    fn stores_and_takes_hand_every_value_out_once() {
+        // The file pool counts on this: of the swaps on one cell, exactly one gets each value back.
+        let (stores, drops) = (sized(5_000, 40), Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        let cell = Arc::new(SnapshotOption::<Counted>::empty());
+        let storer = {
+            let (cell, drops) = (cell.clone(), drops.clone());
+            std::thread::spawn(move || (0..stores).filter(|n| cell.store(Counted(*n, drops.clone())).is_some()).count() as u64)
+        };
+        let taker = {
+            let cell = cell.clone();
+            std::thread::spawn(move || (0..stores).filter(|_| cell.take().is_some()).count() as u64)
+        };
+        let returned = storer.join().unwrap() + taker.join().unwrap();
+        let left = u64::from(cell.take().is_some());
+        assert_eq!(returned + left, stores, "a value was handed out twice or not at all");
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), stores);
     }
 }

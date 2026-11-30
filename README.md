@@ -75,7 +75,7 @@ This is a library. A server or web app calls it; neither is part of this crate.
 - **Integrity.** `Store::verify` checks every checksum; corrupt data returns `Error::Corrupt`, never a panic.
 - **Safe Rust.** `#![deny(unsafe_code)]`; `unsafe` is confined to three modules: memory mapping in `filebytes.rs`
   and `mapped.rs` (feature `mmap`) and the job queue of the thread pool in `pool.rs`, each with the rules that make it
-  sound written at its top. The pool is checked with Miri and with loom models.
+  sound written at its top. The pool and the other lock-free parts are checked with Miri and with loom models.
 
 ## Quick start
 

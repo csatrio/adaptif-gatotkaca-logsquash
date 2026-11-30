@@ -21,6 +21,12 @@ pub mod dictionary;
 pub mod error;
 pub(crate) mod filebytes;
 pub mod fs;
+// The loom models (`tests/loom_gate.rs`, built with `--cfg gk_loom` only) reach the gate through this path. It is no
+// part of the API.
+#[cfg(gk_loom)]
+#[doc(hidden)]
+pub mod gate;
+#[cfg(not(gk_loom))]
 pub(crate) mod gate;
 pub(crate) mod index;
 pub mod ingest;

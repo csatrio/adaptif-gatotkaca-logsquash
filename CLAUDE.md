@@ -64,11 +64,14 @@ A design that belongs to the crate goes into `DESIGN.md`.
 - `src/words.rs`: `Words`, the word store that is read without a lock, and its one writer.
 - `src/ingest.rs`: `IngestWriter`, a thread that pushes the rows other threads send it.
 - `src/store/async_store.rs`: `AsyncStore` and `AsyncFrame`, the async face of `store.rs`.
-- `tests/loom_pool.rs`: the loom models of the pool (`just loom`); not published.
+- `tests/loom_*.rs`: the loom models (`just loom`), one file per module: `loom_pool.rs`, `loom_gate.rs`,
+  `loom_ingest.rs`, and `loom_words.rs` (a stand-in for the chain protocol of `words.rs`, not its code). Built only
+  with `--cfg gk_loom`; not published.
 - `examples/`: `quickstart.rs`, and the harnesses that measure size and speed on a corpus.
 - `benches/store.rs`: criterion benchmarks on synthetic logs.
 - `scratch/`: the local sample corpus, ignored by git. Never commit it or copy its contents into the repository.
-- `skills/`: vendored skill pages (below). `scripts/`: the format hook and the two source checks of `just check`.
+- `skills/`: vendored skill pages (below). `scripts/`: the format hook, the two source checks of `just check`, and the
+  time box of `just miri` and `just loom`.
   `docs/`: the document index and gotchas.
 - `Cargo.toml` `include`: what is published. Check a change to it, or a new top-level file, with
   `cargo package --list`.
@@ -85,8 +88,16 @@ A design that belongs to the crate goes into `DESIGN.md`.
 | **Done gate (run before declaring work finished)** | `just verify` |
 | Benchmarks | `cargo bench` (`-- --quick` for a fast pass) |
 | Type-check on the minimum Rust version | `cargo +1.85 check` (not part of the gate) |
-| The pool's tests under Miri (nightly) | `just miri` (not part of the gate; run when `src/pool.rs` changes; deletes `target/miri` when it ends) |
-| The loom models of the pool | `just loom` (not part of the gate; run when `src/pool.rs` changes; deletes `target/loom` when it ends) |
+| The concurrent modules under Miri (nightly) | `just miri`: the tests of `pool`, `gate`, `snapshot`, `segment`, `words` and `ingest`, each module a group with several seeds (not part of the gate; run when one of them changes; deletes `target/miri` when it ends) |
+| The loom models | `just loom`: `tests/loom_*.rs` for `pool`, `gate`, `ingest` and the chain protocol of `words` (not part of the gate; run when one of them changes; deletes `target/loom` when it ends) |
+
+**Every Miri group and every loom binary runs in a time box of 180 s** (`scripts/timebox.sh`), and is sized to end well
+inside it (`just miri` about 5 minutes in all, `just loom` under 1). A run that passes its box is killed and the
+recipe **fails** with "exceeded 180 s: a deadlock, a lost wake-up, or a scenario that is not sized for this checker":
+treat it as a failure to explain, never as slowness to wait out. A new concurrent test is one race per test, with its
+counts cut down under `cfg!(miri)`; a test Miri cannot run (real files, memory maps, zstd, child processes, a
+proptest) carries `#[cfg_attr(miri, ignore = "<the reason>")]`. Name a module's group by `<module>::tests::`: a bare
+`<module>::` also matches tests of other modules whose names end in the word.
 
 The recipes keep their output short on purpose (quiet flags, concise formats): read the failure, not the log. Run a
 tool through its recipe, so its flags and configuration are the ones the gate uses. The gate runs on the host only.

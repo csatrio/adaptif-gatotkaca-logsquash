@@ -541,7 +541,8 @@ mod tests {
         assert_eq!((locate(0), locate(1023), locate(1024), locate(3071), locate(3072)), ((0, 0), (0, 1023), (1, 0), (1, 2047), (2, 0)));
         assert_eq!(locate(u32::MAX), (22, 1023));
         let mut next = 0u32;
-        for k in 0..8 {
+        // every ordinal of the first buckets, one by one: Miri takes a minute for eight of them
+        for k in 0..if cfg!(miri) { 2 } else { 8 } {
             for offset in 0..1024usize << k {
                 assert_eq!(locate(next), (k, offset));
                 next += 1;
@@ -629,9 +630,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "768 words fill the first table: a minute under Miri. The rebuild scenarios below replace tables with few words"
+    )]
     fn the_table_grows_and_old_snapshots_still_find_old_words() {
-        // Miri interprets every step (minutes for thousands of words): 800 words still replace the table once
-        let count = if cfg!(miri) { 800 } else { 20_000 };
+        let count = 20_000;
         let s = store(usize::MAX / ENTRY_COST_BYTES);
         let hash = |w: &str| xxh3(w.as_bytes(), 0);
         let first = s.table.load();
@@ -650,7 +654,7 @@ mod tests {
                 snapshots.push((i, table));
             }
         }
-        assert!(snapshots.len() > if cfg!(miri) { 1 } else { 4 }, "{} tables", snapshots.len());
+        assert!(snapshots.len() > 4, "{} tables", snapshots.len());
         // some chains hold more than one word
         let table = s.table.load();
         assert!(table.heads.iter().filter(|head| head.load(Relaxed) != 0).count() < count as usize);
@@ -674,15 +678,20 @@ mod tests {
         add(&s, &["aa", "bb"]);
         let mut writer = s.writer().unwrap();
         writer.intern("cc").unwrap();
-        writer.reserve(10_000);
+        // under Miri a smaller table and few words: it takes seconds to build 16,384 heads and a second per hundred words
+        let (count, reserve, heads) = if cfg!(miri) { (60, 2_000, 4_096) } else { (10_000, 10_000, 16_384) };
+        writer.reserve(reserve);
         writer.publish();
-        for i in 0..10_000 {
+        for i in 0..count {
             writer.intern(&word(i)).unwrap();
             writer.publish();
         }
         drop(writer);
-        assert_eq!((s.table.load().seq, s.table.load().heads.len()), (1, 16_384));
-        assert_eq!((s.lookup("aa"), s.lookup("cc"), s.lookup(&word(9_999)), s.word_count()), (Some(0), Some(2), Some(10_002), 10_003));
+        assert_eq!((s.table.load().seq, s.table.load().heads.len()), (1, heads));
+        assert_eq!(
+            (s.lookup("aa"), s.lookup("cc"), s.lookup(&word(count - 1)), s.word_count()),
+            (Some(0), Some(2), Some(count + 2), count + 3)
+        );
     }
 
     #[test]
@@ -707,8 +716,8 @@ mod tests {
 
     #[test]
     fn readers_see_only_published_words() {
-        // under Miri every step is interpreted: a few hundred words still cross a bucket's groups and stage in batches
-        let (total, batch, samples) = if cfg!(miri) { (400u32, 20u32, 3) } else { (1_000_000, 100, 16) };
+        // under Miri every step is interpreted: a hundred words still cross a bucket's groups and stage in batches
+        let (total, batch, samples) = if cfg!(miri) { (72u32, 12u32, 3) } else { (1_000_000, 100, 16) };
         let s = store(usize::MAX / ENTRY_COST_BYTES);
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -763,6 +772,334 @@ mod tests {
         assert!((0..total).step_by(997).all(|i| s.lookup(&word(i)) == Some(i)));
     }
 
+    // One race per test from here on, sized for Miri (`just miri` tries several schedules of each) and run in full
+    // natively.
+
+    const fn sized(native: u32, miri: u32) -> u32 {
+        if cfg!(miri) { miri } else { native }
+    }
+
+    fn hash(word: &str) -> u64 {
+        xxh3(word.as_bytes(), 0)
+    }
+
+    /// Replaces the table by the next one (twice as large) without adding a word.
+    fn rebuild(writer: &mut WordsWriter<'_>) {
+        let seq = writer.state.table.seq;
+        writer.reserve(writer.state.table.capacity() as u32 + 1 - writer.word_count());
+        assert_eq!(writer.state.table.seq, seq + 1);
+    }
+
+    /// Words `0..` until `pairs` pairs of them share a chain of the first table and not of the third (their hashes
+    /// agree in the low 10 bits and differ in the next 2). Returns how many words that took and the pairs.
+    fn words_that_share_a_chain(pairs: usize) -> (u32, Vec<(u32, u32)>) {
+        let mut seen: HashMap<u64, u32> = HashMap::new();
+        let mut found = Vec::new();
+        let mut i = 0;
+        while found.len() < pairs {
+            let h = hash(&word(i));
+            match seen.get(&(h % FIRST_TABLE as u64)) {
+                Some(&older) if hash(&word(older)) % (4 * FIRST_TABLE as u64) != h % (4 * FIRST_TABLE as u64) => found.push((older, i)),
+                Some(_) => {}
+                None => _ = seen.insert(h % FIRST_TABLE as u64, i),
+            }
+            i += 1;
+        }
+        (i, found)
+    }
+
+    #[test]
+    fn a_lookup_races_the_publish_of_its_word() {
+        for round in 0..sized(2_000, 2) {
+            let s = store(1000);
+            add(&s, &["old"]);
+            let batch = [format!("new{round}a"), format!("new{round}b"), format!("new{round}c")];
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    // not yet, or with its text: never an ordinal that `get` cannot read
+                    let mut found = 0;
+                    while found < batch.len() {
+                        found = 0;
+                        for (i, text) in batch.iter().enumerate() {
+                            if let Some(ordinal) = s.lookup(text) {
+                                assert_eq!((ordinal, s.get(ordinal)), (1 + i as u32, Some(text.as_str())));
+                                found += 1;
+                            }
+                        }
+                        assert_eq!(s.lookup("old"), Some(0));
+                    }
+                });
+                let mut writer = s.writer().unwrap();
+                batch.iter().for_each(|text| _ = writer.intern(text).unwrap());
+                writer.publish();
+                drop(writer);
+                reader.join().unwrap();
+            });
+            assert_eq!(s.word_count(), 4);
+        }
+    }
+
+    #[test]
+    fn a_word_reached_through_a_chain_has_its_text() {
+        // The publication order itself (module documentation): the text is set before the chain head names the word.
+        // `lookup` would only miss a word whose text came late, so the heads are read here as a reader's walk does.
+        for _ in 0..sized(300, 1) {
+            let s = store(1000);
+            let count = sized(200, 16);
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    let mut seen = 0;
+                    while !done.load(Acquire) {
+                        let table = s.table.load();
+                        for i in 0..count {
+                            let head = table.head(hash(&word(i))).load(Acquire);
+                            if head != 0 {
+                                let slot = s.slot(head - 1).expect("a word in a chain has its slot");
+                                assert!(slot.text.get().is_some(), "word {} is in a chain and has no text", head - 1);
+                                seen += 1;
+                            }
+                        }
+                    }
+                    seen
+                });
+                for i in 0..count {
+                    let mut writer = s.writer().unwrap();
+                    writer.intern(&word(i)).unwrap();
+                    writer.publish();
+                }
+                done.store(true, Release);
+                reader.join().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn the_count_and_the_byte_length_race_a_publish() {
+        // Every word below a loaded count has its text and the byte offset of its group; batches cross the groups.
+        let (total, batch) = (sized(20_000, 100), 7);
+        let s = store(usize::MAX / ENTRY_COST_BYTES);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let (mut last, mut bytes) = (0u32, 0u64);
+                loop {
+                    let finished = done.load(Acquire);
+                    let n = s.word_count();
+                    assert!(n >= last, "the word count went back");
+                    for i in last..n {
+                        bytes += entry_len(s.get(i).unwrap_or_else(|| panic!("word {i} of {n} is missing")));
+                    }
+                    last = n;
+                    assert_eq!(s.byte_len_of(n), bytes, "the bytes of the first {n} words");
+                    if finished {
+                        return n;
+                    }
+                }
+            });
+            let mut next = 0;
+            while next < total {
+                let mut writer = s.writer().unwrap();
+                (next..next + batch).for_each(|i| _ = writer.intern(&word(i)).unwrap());
+                next += batch;
+                writer.publish();
+            }
+            done.store(true, Release);
+            assert_eq!(reader.join().unwrap(), next);
+        });
+    }
+
+    #[test]
+    fn a_lookup_races_table_rebuilds() {
+        // Readers of the current table while it is replaced (three times; once under Miri, where building a table of
+        // thousands of heads takes seconds), with words coming in between.
+        let (per_table, tables) = (sized(300, 10), sized(3, 1));
+        let s = store(usize::MAX / ENTRY_COST_BYTES);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut rounds = 0u32;
+                        loop {
+                            let finished = done.load(Acquire);
+                            let n = s.word_count();
+                            for i in (0..n).rev().step_by(1 + n as usize / 16) {
+                                assert_eq!(s.lookup(&word(i)), Some(i), "word {i} of {n}, table {}", s.table.load().seq);
+                            }
+                            assert_eq!(s.lookup("missing"), None);
+                            rounds += 1;
+                            if finished {
+                                return rounds;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let mut next = 0;
+            for _ in 0..=tables {
+                for _ in 0..per_table {
+                    let mut writer = s.writer().unwrap();
+                    assert_eq!(writer.intern(&word(next)).unwrap(), next);
+                    writer.publish();
+                    next += 1;
+                }
+                if s.table.load().seq < tables {
+                    rebuild(&mut s.writer().unwrap());
+                }
+            }
+            done.store(true, Release);
+            readers.into_iter().for_each(|reader| assert!(reader.join().unwrap() > 0));
+        });
+        assert_eq!(s.table.load().seq, tables);
+    }
+
+    #[test]
+    fn a_reader_of_an_old_table_races_the_rebuild_that_takes_its_links() {
+        // Table 2 is built over the links of table 0. A reader that still walks table 0 then loses the older word of a
+        // chain that table 2 splits, sees that the table was replaced and looks again.
+        let (count, pairs) = words_that_share_a_chain(sized(2, 1) as usize);
+        for _ in 0..sized(200, 1) {
+            let s = store(usize::MAX / ENTRY_COST_BYTES);
+            {
+                let mut writer = s.writer().unwrap();
+                (0..count).for_each(|i| _ = writer.intern(&word(i)).unwrap());
+                writer.publish();
+            }
+            let old = s.table.load();
+            assert_eq!(old.seq, 0);
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    loop {
+                        let finished = done.load(Acquire);
+                        for &(older, newer) in &pairs {
+                            for i in [older, newer] {
+                                assert_eq!(s.lookup_from(old.clone(), hash(&word(i)), &word(i)), Some(i), "word {i} from table 0");
+                            }
+                        }
+                        assert_eq!(s.lookup_from(old.clone(), hash("missing"), "missing"), None);
+                        if finished {
+                            return;
+                        }
+                    }
+                });
+                let mut writer = s.writer().unwrap();
+                rebuild(&mut writer);
+                rebuild(&mut writer);
+                // a word that table 0 never had
+                assert_eq!(writer.intern("late").unwrap(), count);
+                writer.publish();
+                drop(writer);
+                done.store(true, Release);
+                reader.join().unwrap();
+            });
+            // After the rebuilds the walk of table 0 alone misses the older word of each pair: it is the look at the
+            // current table that finds it. (If this fails the scenario above tests nothing.)
+            for &(older, _) in &pairs {
+                assert_eq!(s.find(&old, hash(&word(older)), &word(older)), None, "word {older}");
+                assert_eq!(s.lookup_from(old.clone(), hash(&word(older)), &word(older)), Some(older));
+            }
+            assert_eq!(s.lookup_from(old.clone(), hash("late"), "late"), Some(count));
+        }
+    }
+
+    #[test]
+    fn a_discard_races_readers_that_never_see_its_words() {
+        let rows = sized(3_000, 20);
+        let s = store(usize::MAX / ENTRY_COST_BYTES);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut last = 0;
+                loop {
+                    let finished = done.load(Acquire);
+                    let n = s.word_count();
+                    assert!(n >= last);
+                    last = n;
+                    // kept words are numbered without a gap, as if the discarded rows never were
+                    (0..n).rev().take(4).for_each(|i| assert_eq!(s.get(i), Some(format!("kept{i}").as_str())));
+                    for row in 0..rows {
+                        assert_eq!(s.lookup(&format!("gone{row}")), None, "a discarded word is visible");
+                    }
+                    assert_eq!(s.get(n + rows), None);
+                    if finished {
+                        return;
+                    }
+                }
+            });
+            for row in 0..rows {
+                let mut writer = s.writer().unwrap();
+                // the row that fails: a new word and a known one, then the discard (every other time by the drop). `row`
+                // words were kept so far, so the next new word is numbered `row` each time.
+                assert_eq!(writer.intern(&format!("gone{row}")).unwrap(), row);
+                if row > 0 {
+                    assert_eq!(writer.intern("kept0").unwrap(), 0);
+                }
+                if row % 2 == 0 {
+                    writer.discard();
+                } else {
+                    drop(writer);
+                    writer = s.writer().unwrap();
+                }
+                assert_eq!(writer.intern(&format!("kept{row}")).unwrap(), row);
+                writer.publish();
+            }
+            done.store(true, Release);
+            reader.join().unwrap();
+        });
+        assert_eq!(s.word_count(), rows);
+    }
+
+    #[test]
+    fn two_writers_take_turns_through_the_writer_lock() {
+        // Each row: own words and a word both threads use, staged and published under the lock. One ordinal per word.
+        let rows = sized(2_000, 15);
+        let s = store(usize::MAX / ENTRY_COST_BYTES);
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..2u32)
+                .map(|id| {
+                    let s = &s;
+                    scope.spawn(move || {
+                        for row in 0..rows {
+                            let mut writer = s.writer().unwrap();
+                            let before = writer.word_count();
+                            let own = writer.intern(&format!("t{id}r{row}")).unwrap();
+                            let shared = writer.intern(&format!("shared{row}")).unwrap();
+                            // a new word is numbered after everything published: nobody else staged meanwhile
+                            assert_eq!(own, before);
+                            assert!(shared <= before + 1);
+                            writer.publish();
+                            assert_eq!(
+                                (writer.lookup(&format!("t{id}r{row}")), s.word_count()),
+                                (Some(own), before + 1 + u32::from(shared > before))
+                            );
+                        }
+                    })
+                })
+                .collect();
+            let reader = scope.spawn(|| {
+                let mut n = 0;
+                while n < 3 * rows {
+                    n = s.word_count();
+                    if n > 0 {
+                        let text = s.get(n - 1).expect("a word below the count");
+                        assert_eq!(s.lookup(text), Some(n - 1));
+                    }
+                }
+            });
+            writers.into_iter().for_each(|writer| writer.join().unwrap());
+            reader.join().unwrap();
+        });
+        // three words per row, each once
+        let mut texts: Vec<&str> = (0..s.word_count()).map(|i| s.get(i).unwrap()).collect();
+        assert_eq!(texts.len() as u32, 3 * rows);
+        texts.sort_unstable();
+        texts.dedup();
+        assert_eq!(texts.len() as u32, 3 * rows, "a word was stored twice");
+        assert!((0..rows).all(|row| s.lookup(&format!("shared{row}")).is_some()));
+    }
+
     #[test]
     fn a_panic_under_the_writer_is_an_error_afterwards() {
         let s = store(10);
@@ -796,6 +1133,7 @@ mod tests {
 
     proptest! {
         #[test]
+        #[cfg_attr(miri, ignore = "256 cases of up to 300 operations on one thread: minutes under Miri, and no race to find")]
         fn interning_matches_a_hash_map_model(ops in prop::collection::vec(op(), 0..300), limit in prop_oneof![Just(usize::MAX / ENTRY_COST_BYTES), 1usize..40]) {
             let s = store(limit);
             let mut writer = s.writer().unwrap();

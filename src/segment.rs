@@ -998,6 +998,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "real files and zstd (C code): Miri runs neither")]
     fn round_trips_across_many_blocks() {
         let shared = words();
         let frame = filled(&shared, 1000);
@@ -1017,6 +1018,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "real files and zstd (C code): Miri runs neither")]
     fn min_max_and_null_counts_are_recorded_per_block() {
         let shared = words();
         let frame = filled(&shared, 100);
@@ -1029,6 +1031,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "real files and zstd (C code): Miri runs neither")]
     fn empty_and_all_null_segments() {
         let shared = words();
         let dir = tempfile::tempdir().unwrap();
@@ -1045,6 +1048,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "real files and zstd (C code): Miri runs neither")]
     fn corruption_is_detected() {
         let shared = words();
         let frame = filled(&shared, 300);
@@ -1076,6 +1080,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "real files and zstd (C code): Miri runs neither")]
     fn readers_reopen_files_closed_by_the_pool() {
         let shared = words();
         let frame = filled(&shared, 300);
@@ -1105,6 +1110,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "real files and zstd (C code): Miri runs neither")]
     fn a_missing_or_replaced_file_fails_after_eviction() {
         let shared = words();
         let frame = filled(&shared, 300);
@@ -1126,5 +1132,350 @@ mod tests {
         write(&other, a.path(), 32);
         assert!(matches!(first.row(frame.schema(), store, 2), Err(Error::Io(_))));
         assert!(second.row(frame.schema(), store, 3).is_ok());
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // The block cache and the file pool under several threads. One race per test, sized for Miri (`just miri` tries
+    // several schedules of each) and run in full natively. Miri runs neither real files nor zstd, so these use a file
+    // system in memory and, where Miri runs them, readers put together by hand whose blocks are kept as decoded.
+
+    const fn sized(native: usize, miri: usize) -> usize {
+        if cfg!(miri) { miri } else { native }
+    }
+
+    /// The files of a [`MemFs`] by path: the identity and the bytes of each.
+    type MemFiles = std::collections::HashMap<PathBuf, (u64, Arc<Vec<u8>>)>;
+
+    /// Files in memory. A file put again under the same path is another file (another identity).
+    #[derive(Clone, Default)]
+    struct MemFs {
+        files: Arc<std::sync::Mutex<MemFiles>>,
+        opened: Arc<AtomicUsize>,
+    }
+
+    struct MemFile {
+        id: u64,
+        bytes: Arc<Vec<u8>>,
+    }
+
+    impl MemFs {
+        fn put(&self, path: &Path, bytes: Vec<u8>) {
+            let mut files = self.files.lock().unwrap();
+            let id = files.len() as u64 + 1;
+            files.insert(path.to_path_buf(), (id, Arc::new(bytes)));
+        }
+    }
+
+    fn unsupported<T>() -> std::io::Result<T> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    impl FileHandle for MemFile {
+        fn read_exact_at(&self, offset: u64, mut buf: Vec<u8>) -> std::io::Result<Vec<u8>> {
+            let end = offset as usize + buf.len();
+            buf.copy_from_slice(self.bytes.get(offset as usize..end).ok_or(std::io::ErrorKind::UnexpectedEof)?);
+            Ok(buf)
+        }
+
+        fn write_all_at(&self, _: u64, _: Vec<u8>) -> std::io::Result<Vec<u8>> {
+            unsupported()
+        }
+
+        fn stat(&self) -> std::io::Result<FileStat> {
+            Ok(FileStat { len: self.bytes.len() as u64, id: (0, self.id) })
+        }
+
+        fn set_len(&self, _: u64) -> std::io::Result<()> {
+            unsupported()
+        }
+
+        fn sync_all(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FsBase for MemFs {
+        type File = MemFile;
+    }
+
+    impl FileSystem for MemFs {
+        fn open(&self, path: &Path, mode: OpenMode) -> std::io::Result<MemFile> {
+            assert_eq!(mode, OpenMode::Read, "a segment reader only reads");
+            let (id, bytes) = self.files.lock().unwrap().get(path).cloned().ok_or(std::io::ErrorKind::NotFound)?;
+            self.opened.fetch_add(1, Ordering::Relaxed);
+            Ok(MemFile { id, bytes })
+        }
+
+        fn read(&self, _: &Path) -> std::io::Result<Vec<u8>> {
+            unsupported()
+        }
+
+        fn rename(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            unsupported()
+        }
+
+        fn remove_file(&self, _: &Path) -> std::io::Result<()> {
+            unsupported()
+        }
+
+        fn create_dir_all(&self, _: &Path) -> std::io::Result<()> {
+            unsupported()
+        }
+
+        fn read_dir(&self, _: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+            unsupported()
+        }
+
+        fn stat(&self, _: &Path) -> std::io::Result<Option<FileStat>> {
+            unsupported()
+        }
+
+        fn sync_dir(&self, _: &Path) -> std::io::Result<()> {
+            unsupported()
+        }
+    }
+
+    /// Rows of a block of a reader made by [`bare_reader`].
+    const BARE_ROWS: usize = 8;
+
+    /// A reader of `blocks` column blocks (one column) and as many row-heap blocks, made without a segment file to
+    /// decode: its file holds 64 times the byte `tag`, and its blocks are given to it with [`keep_block`].
+    fn bare_reader(fs: &MemFs, pool: &Arc<FilePool<MemFs>>, tag: u8, blocks: usize) -> SegmentReader<MemFs> {
+        let path = PathBuf::from(format!("{tag}.seg"));
+        fs.put(&path, vec![tag; 64]);
+        let file = fs.open(&path, OpenMode::Read).unwrap();
+        let file_id = FileHandle::stat(&file).unwrap();
+        let block = BlockRef { offset: 0, comp_len: 0, raw_len: 0, checksum: 0 };
+        let index = Index {
+            rows: (blocks * BARE_ROWS) as u64,
+            block_rows: BARE_ROWS as u32,
+            columns: 1,
+            column_blocks: vec![ColumnBlock { block, min: 0, max: u64::MAX, non_null: BARE_ROWS as u32 }; blocks],
+            heap_blocks: (0..blocks).map(|i| (i as u64 * 100, block)).collect(),
+        };
+        let slot = pool.register();
+        pool.insert(&slot, file);
+        SegmentReader {
+            fs: fs.clone(),
+            path,
+            file_id,
+            slot,
+            pool: Arc::clone(pool),
+            columns: (0..blocks).map(|_| SnapshotOption::empty()).collect(),
+            heap: (0..blocks).map(|_| SnapshotOption::empty()).collect(),
+            index,
+            cached_bytes: AtomicUsize::new(0),
+            cache_limit: DEFAULT_CACHE_BYTES,
+            evaluations: AtomicU64::new(0),
+        }
+    }
+
+    /// The cell of every row of column block `at` of a bare reader.
+    fn bare_cell(at: usize) -> u64 {
+        0x0102_0304_0506_0708 * (at as u64 + 1)
+    }
+
+    /// What a read of column block `at` does after the file gave its bytes: decodes them and keeps the block.
+    fn keep_block(reader: &SegmentReader<MemFs>, at: usize) -> Arc<ColumnData> {
+        let mut raw = vec![0u8];
+        (0..8).for_each(|plane| raw.extend(std::iter::repeat_n((bare_cell(at) >> (8 * plane)) as u8, BARE_ROWS)));
+        reader.keep_column(at, &raw).unwrap()
+    }
+
+    fn assert_block(data: &ColumnData, at: usize) {
+        assert_eq!(data.cells, [bare_cell(at); BARE_ROWS], "column block {at}");
+    }
+
+    /// Files that slots of the pool hold now.
+    fn pooled_files(pool: &FilePool<MemFs>) -> usize {
+        pool.readers.load().iter().filter_map(Weak::upgrade).filter(|slot| slot.file.is_some()).count()
+    }
+
+    #[test]
+    fn two_threads_keep_the_same_block() {
+        // both decode it; both results are equal and either may stay in the cell
+        for _ in 0..sized(500, 8) {
+            let (fs, pool) = (MemFs::default(), FilePool::new(4));
+            let reader = bare_reader(&fs, &pool, 1, 2);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        assert_block(&keep_block(&reader, 1), 1);
+                        assert_block(&reader.columns[1].load().expect("nobody empties the cache here"), 1);
+                    });
+                }
+            });
+            assert_block(&reader.columns[1].load().unwrap(), 1);
+            assert!(reader.columns[0].load().is_none());
+            assert_eq!(reader.cached_bytes.load(Ordering::Relaxed), 2 * 8 * BARE_ROWS, "both were counted");
+        }
+    }
+
+    #[test]
+    fn the_cache_is_emptied_while_blocks_are_kept_and_read() {
+        // a limit of two blocks and four blocks in turn: every third insert empties every cell, under the readers
+        const BLOCKS: usize = 4;
+        let (fs, pool) = (MemFs::default(), FilePool::new(4));
+        let reader = bare_reader(&fs, &pool, 1, BLOCKS).with_cache_limit(2 * 8 * BARE_ROWS);
+        let rounds = sized(20_000, 30);
+        std::thread::scope(|scope| {
+            for thread in 0..2 {
+                let reader = &reader;
+                scope.spawn(move || {
+                    for round in 0..rounds {
+                        let at = (round + thread) % BLOCKS;
+                        // what a read does: the cell, or the file and then the cell
+                        let data = reader.columns[at].load().unwrap_or_else(|| keep_block(reader, at));
+                        assert_block(&data, at);
+                        let heap = reader.keep_heap(at, vec![at as u8; 16]);
+                        assert_eq!(**heap, [at as u8; 16]);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for round in 0..rounds {
+                    for at in 0..BLOCKS {
+                        // a block that is there is the right one, and it stays whole after the cell is emptied
+                        let (column, heap) = (reader.columns[at].load(), reader.heap[at].load());
+                        column.iter().for_each(|data| assert_block(data, at));
+                        heap.iter().for_each(|heap| assert_eq!(***heap, [at as u8; 16], "round {round}"));
+                    }
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn a_file_is_closed_under_a_read_that_holds_its_handle() {
+        // one file may be open and two readers read: each opening closes the other's file
+        let (fs, pool) = (MemFs::default(), FilePool::new(1));
+        let readers = [bare_reader(&fs, &pool, 1, 1), bare_reader(&fs, &pool, 2, 1)];
+        assert_eq!((pool.open_files(), pooled_files(&pool)), (1, 1));
+        let rounds = sized(20_000, 25);
+        std::thread::scope(|scope| {
+            for (reader, tag) in readers.iter().zip([1u8, 2]) {
+                scope.spawn(move || {
+                    for _ in 0..rounds {
+                        let handle = reader.handle().unwrap();
+                        std::thread::yield_now();
+                        // the handle keeps the file open for this read, whatever the pool did meanwhile
+                        assert_eq!(handle.file.read_exact_at(8, vec![0; 4]).unwrap(), [tag; 4]);
+                    }
+                });
+            }
+        });
+        // the reads are done: what is open is what the slots hold, and that is within the limit
+        assert!(pooled_files(&pool) <= 1, "{} files in the slots, the limit is 1", pooled_files(&pool));
+        assert_eq!(pool.open_files(), pooled_files(&pool), "a file that no slot and no read holds is still open");
+        assert_eq!(pool.pooled.load(Ordering::Relaxed), pooled_files(&pool), "the count of the pool is off for good");
+        drop(readers);
+        assert_eq!((pool.open_files(), pool.pooled.load(Ordering::Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn two_threads_open_the_file_of_one_reader() {
+        for _ in 0..sized(1_000, 10) {
+            let (fs, pool) = (MemFs::default(), FilePool::new(1));
+            let reader = bare_reader(&fs, &pool, 7, 1);
+            pool.close(&reader.slot);
+            assert_eq!(pool.open_files(), 0);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        let handle = reader.handle().unwrap();
+                        assert_eq!(handle.file.read_exact_at(0, vec![0; 2]).unwrap(), [7; 2]);
+                    });
+                }
+            });
+            // one opened it and the other used that file, or both opened it and the second replaced the first
+            assert!((2..=3).contains(&fs.opened.load(Ordering::Relaxed)));
+            assert_eq!((pool.open_files(), pooled_files(&pool), pool.pooled.load(Ordering::Relaxed)), (1, 1, 1));
+            drop(reader);
+            assert_eq!((pool.open_files(), pool.pooled.load(Ordering::Relaxed)), (0, 0));
+        }
+    }
+
+    #[test]
+    fn readers_registered_at_once_are_all_known_to_the_pool() {
+        // a slot lost from the list could never be closed: lowering the limit must reach every file
+        for _ in 0..sized(500, 6) {
+            let (fs, pool) = (MemFs::default(), FilePool::new(64));
+            let gone = bare_reader(&fs, &pool, 100, 1);
+            let readers: Vec<SegmentReader<MemFs>> = std::thread::scope(|scope| {
+                let makers: Vec<_> = (0..3u8)
+                    .map(|maker| {
+                        let (fs, pool) = (&fs, &pool);
+                        scope.spawn(move || (0..2).map(|n| bare_reader(fs, pool, maker * 2 + n, 1)).collect::<Vec<_>>())
+                    })
+                    .collect();
+                // a reader that goes away while others come
+                drop(gone);
+                makers.into_iter().flat_map(|maker| maker.join().unwrap()).collect()
+            });
+            assert_eq!((pool.open_files(), pooled_files(&pool)), (6, 6));
+            pool.set_limit(1);
+            assert_eq!((pool.open_files(), pooled_files(&pool), pool.pooled.load(Ordering::Relaxed)), (1, 1, 1));
+            readers.iter().for_each(|reader| _ = reader.handle().unwrap());
+            assert_eq!(pool.open_files(), 1);
+        }
+    }
+
+    #[test]
+    fn the_limit_is_lowered_under_reads() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(3));
+        let readers = [bare_reader(&fs, &pool, 1, 1), bare_reader(&fs, &pool, 2, 1), bare_reader(&fs, &pool, 3, 1)];
+        let rounds = sized(10_000, 20);
+        std::thread::scope(|scope| {
+            for (reader, tag) in readers.iter().zip([1u8, 2, 3]) {
+                scope.spawn(move || {
+                    for _ in 0..rounds {
+                        assert_eq!(reader.handle().unwrap().file.read_exact_at(0, vec![0; 1]).unwrap(), [tag]);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for round in 0..rounds {
+                    pool.set_limit(1 + round % 3);
+                }
+                pool.set_limit(2);
+            });
+        });
+        // quiet again: one more opening by one thread brings the pool within its limit
+        readers.iter().for_each(|reader| _ = reader.handle().unwrap());
+        assert!(pooled_files(&pool) <= 2);
+        assert_eq!((pool.open_files(), pool.pooled.load(Ordering::Relaxed)), (pooled_files(&pool), pooled_files(&pool)));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "zstd (C code): Miri cannot run it")]
+    fn threads_read_rows_while_blocks_and_files_come_and_go() {
+        // the whole read path: real segments in memory, one file open at a time, a cache of a few blocks
+        let shared = words();
+        let frame = filled(&shared, 300);
+        let bytes = frame.with_inner(|inner| encode_segment(inner, WriteOptions { block_rows: 32, zstd_level: 3 })).unwrap();
+        let (fs, pool) = (MemFs::default(), FilePool::new(1));
+        let readers: Vec<_> = (0..2)
+            .map(|n| {
+                let path = PathBuf::from(format!("{n}.seg"));
+                fs.put(&path, bytes.clone());
+                SegmentReader::open(&fs, &path, 5, &pool).unwrap().with_cache_limit(2_000)
+            })
+            .collect();
+        let expected: Vec<_> = (0..300).map(|row| frame.row(row).unwrap()).collect();
+        std::thread::scope(|scope| {
+            for thread in 0..4usize {
+                let (readers, expected, frame, shared) = (&readers, &expected, &frame, &shared);
+                scope.spawn(move || {
+                    for step in 0..3_000 {
+                        let row = (step * 37 + thread * 11) % 300;
+                        let reader = &readers[(step + thread) % 2];
+                        assert_eq!(reader.row(frame.schema(), shared, row as u64).unwrap(), expected[row], "row {row}");
+                    }
+                });
+            }
+        });
+        assert!(pool.open_files() <= 1);
+        assert!(fs.opened.load(Ordering::Relaxed) > 2, "the files were closed and opened again");
+        readers.iter().for_each(|reader| reader.verify().unwrap());
     }
 }

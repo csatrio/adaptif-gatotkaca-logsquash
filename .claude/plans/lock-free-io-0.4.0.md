@@ -708,6 +708,13 @@ changes; each deletes its target directory when it ends).
       depend on no pending row.
     The documents keep the figures of phases 4 and 6 (memory per word, async against blocking) and the quick, noisy
     criterion run of phase 4, each labelled as such; the README speed tables are labelled as measured on 0.2.x.
+- **2026-11-30, before the release.** The user asked whether the correctness checks were sound. Found: Miri and
+  loom covered only the pool, and the gate's stress test was not sized for Miri (it ran past 9 minutes, which nothing
+  told apart from a deadlock). Built on the user's design ("many scenarios ... designed to run within a small window,
+  1 to 3 minutes at most"): `scripts/timebox.sh`, every Miri and loom group under a 180 s box, 37 new one-race
+  scenarios, loom models for the gate, the ingest handshake and (as a stand-in) the word chains, and ten hand
+  mutations, all caught. No defect found in shipped code. The user then stopped the work to publish; where it
+  stopped and what is left is in `docs/TODO.md`.
 
 ## Risks
 
