@@ -69,6 +69,11 @@ loom:
     done
     echo "loom: every model passed inside its box; $((SECONDS - start)) s in all"
 
+# The release of the version in Cargo.toml, from the default branch: checks, tag, push, publish to crates.io
+# (`scripts/release.sh`). `just release --dry-run` runs every check and changes nothing. Only when the user asks.
+release *args:
+    scripts/release.sh {{args}}
+
 # sccache and mold are used when installed, and only from here: written into Cargo.toml or .cargo/config.toml they
 # would leak into cross builds. mold: unix except Apple.
 export RUSTC_WRAPPER := `command -v sccache || true`

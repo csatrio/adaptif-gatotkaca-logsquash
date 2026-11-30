@@ -87,6 +87,7 @@ A design that belongs to the crate goes into `DESIGN.md`.
 | Tests (with and without default features) | `just test` |
 | **Done gate (run before declaring work finished)** | `just verify` |
 | Benchmarks | `cargo bench` (`-- --quick` for a fast pass) |
+| Release the version in `Cargo.toml` (tag, push, publish; only when the user asks) | `just release` (`just release --dry-run` changes nothing) |
 | Type-check on the minimum Rust version | `cargo +1.85 check` (not part of the gate) |
 | The concurrent modules under Miri (nightly) | `just miri`: the tests of `pool`, `gate`, `snapshot`, `segment`, `words` and `ingest`, each module a group with several seeds (not part of the gate; run when one of them changes; deletes `target/miri` when it ends) |
 | The loom models | `just loom`: `tests/loom_*.rs` for `pool`, `gate`, `ingest` and the chain protocol of `words` (not part of the gate; run when one of them changes; deletes `target/loom` when it ends) |
