@@ -56,7 +56,9 @@ pub mod words;
 pub use dataframe::{DataFrame, DataFrameOptions, Rows};
 pub use dictionary::{ENTRY_COST_BYTES, xxh3};
 pub use error::{Error, Result};
-pub use fs::{AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode, PoolFile, PoolFs, StdFile, StdFs};
+pub use fs::{
+    AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode, PoolFile, PoolFs, PoolOptions, StdFile, StdFs,
+};
 pub use query::{Filter, OrderBy, Page, PageResult, Query};
 pub use schema::{Column, ColumnFlags, Schema};
 pub use splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter};

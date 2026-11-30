@@ -21,7 +21,7 @@
 //! owned, so that an implementation can move them to another thread or to the kernel.
 
 use crate::error::Result;
-use crate::pool::{Abandoned, BlockingPool, Completer, PoolJob, completion, pool_job_lanes};
+use crate::pool::{Abandoned, BlockingPool, Completer, DEFAULT_PRODUCERS, PoolJob, completion, pool_job_lanes};
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
@@ -376,9 +376,11 @@ async fn run_on<T: Send>(pool: &BlockingPool<FsJob>, job: impl FnOnce(Completer<
 ///   file of that pool are dropped, after the calls already started.
 /// - The futures are `Send`. A call starts when its future is first polled. Dropping the future after that does not
 ///   stop the call: it still runs, and its result is dropped.
-/// - A thread that awaits a call keeps a lane of the pool's queue until the thread ends, and a pool has 32 lanes. The
-///   calls of a thread that finds no lane free run on that thread itself, blocking it, and so does every call if the
-///   operating system gives the pool no thread.
+/// - A thread that awaits a call keeps a lane of the pool's queue until the thread ends, and a pool has lanes for
+///   [`PoolOptions::producers`] threads (32 unless set). The calls of a thread that finds no lane free run on that
+///   thread itself, blocking it, and so does every call if the operating system gives the pool no thread. A program
+///   with more threads than that awaiting file calls sets `producers` with [`PoolFs::with_options`], or with
+///   [`PoolFs::configure_default`] for the pool of the whole process.
 #[derive(Clone, Debug)]
 pub struct PoolFs {
     pool: BlockingPool<FsJob>,
@@ -392,19 +394,65 @@ pub struct PoolFile {
     pool: BlockingPool<FsJob>,
 }
 
+/// The size of the pool of a [`PoolFs`].
+///
+/// ```
+/// use adaptif_gatotkaca_logsquash::{PoolFs, PoolOptions};
+///
+/// // a server whose runtime has 96 threads that read logs
+/// let fs = PoolFs::with_options(PoolOptions { threads: 8, producers: 128 });
+/// # drop(fs);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolOptions {
+    /// Blocking threads that run the file calls (clamped to 1 to 64). Default 2.
+    pub threads: usize,
+    /// Threads that can hand calls to the pool at once without running them themselves: every thread that awaits a
+    /// file call counts, for as long as it lives (clamped to 1 to 4096). Default 32. Each costs one cache line of
+    /// memory, allocated with the pool; set it to at least the number of threads of the async runtime.
+    pub producers: usize,
+}
+
+impl Default for PoolOptions {
+    fn default() -> Self {
+        Self { threads: DEFAULT_POOL_THREADS, producers: DEFAULT_PRODUCERS }
+    }
+}
+
+/// The pool that [`PoolFs::default`] uses, made by its first use or by [`PoolFs::configure_default`].
+static DEFAULT_POOL: OnceLock<BlockingPool<FsJob>> = OnceLock::new();
+
 impl PoolFs {
-    /// A file system with a pool of its own of `threads` threads (clamped to 1 to 64).
+    /// A file system with a pool of its own of `threads` threads (clamped to 1 to 64), and the default number of
+    /// producers.
     pub fn with_threads(threads: usize) -> Self {
-        Self { pool: BlockingPool::new(threads) }
+        Self::with_options(PoolOptions { threads, ..PoolOptions::default() })
+    }
+
+    /// A file system with a pool of its own.
+    pub fn with_options(options: PoolOptions) -> Self {
+        Self { pool: BlockingPool::with_producers(options.threads, options.producers) }
+    }
+
+    /// Sets the size of the pool that [`PoolFs::default`] uses (and so every `AsyncStore` opened without a file
+    /// system). Call it once, before anything uses that pool. Returns `false`, and changes nothing, if the pool exists
+    /// already: its size is fixed when it is made.
+    pub fn configure_default(options: PoolOptions) -> bool {
+        let mut made = false;
+        DEFAULT_POOL.get_or_init(|| {
+            made = true;
+            BlockingPool::with_producers(options.threads, options.producers)
+        });
+        made
     }
 }
 
 impl Default for PoolFs {
-    /// The file system on the pool that the whole process shares: 2 threads, started by the first call and never
-    /// stopped.
+    /// The file system on the pool that the whole process shares: 2 threads and 32 producers unless
+    /// [`PoolFs::configure_default`] set them first; started by the first call and never stopped.
     fn default() -> Self {
-        static POOL: OnceLock<BlockingPool<FsJob>> = OnceLock::new();
-        Self { pool: POOL.get_or_init(|| BlockingPool::new(DEFAULT_POOL_THREADS)).clone() }
+        let options = PoolOptions::default();
+        Self { pool: DEFAULT_POOL.get_or_init(|| BlockingPool::with_producers(options.threads, options.producers)).clone() }
     }
 }
 

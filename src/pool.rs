@@ -59,7 +59,7 @@
 
 #![allow(unsafe_code)]
 
-use adaptif_gatotkaca_utils::{GkMpmcLane, GkTreiberMpmc, TreiberNode};
+use adaptif_gatotkaca_utils::{GkMpmcLane, GkTreiberMpmc, GkTreiberMpmcConfig, TreiberNode};
 use std::cell::RefCell;
 use std::fmt;
 use std::future::Future;
@@ -286,6 +286,12 @@ impl<T> fmt::Debug for Completion<T> {
 
 /// Most workers of one pool: one bit each in the [`Sleepers`] word.
 pub const MAX_WORKERS: usize = 64;
+
+/// Submitting threads a pool has lanes for unless told otherwise (the default of the queue).
+pub const DEFAULT_PRODUCERS: usize = 32;
+
+/// Most submitting threads a pool can have lanes for (one cache line each, allocated with the pool).
+pub const MAX_PRODUCERS: usize = 4096;
 
 /// The state word of the wake-up handshake (see the [module documentation](self)): bit `n` is set while worker `n` is
 /// parked or about to park.
@@ -544,14 +550,25 @@ impl<J: PoolJob> Drop for PoolInner<J> {
 impl<J: PoolJob> BlockingPool<J> {
     /// A pool of `threads` workers (clamped to 1 to [`MAX_WORKERS`]). Starts no thread: the first
     /// [`submit`](Self::submit) does.
+    #[cfg_attr(not(test), allow(dead_code))] // the file system builds its pools with `with_producers`
     pub(crate) fn new(threads: usize) -> Self {
-        Self::build(threads, usize::MAX)
+        Self::with_producers(threads, DEFAULT_PRODUCERS)
+    }
+
+    /// A pool of `threads` workers whose queue has a lane for each of `producers` submitting threads (clamped to 1 to
+    /// [`MAX_PRODUCERS`]). A thread keeps its lane until it ends; the jobs of a thread that finds no lane free run on
+    /// that thread. The lanes are allocated with the pool, one cache line each.
+    pub(crate) fn with_producers(threads: usize, producers: usize) -> Self {
+        Self::build(threads, producers, usize::MAX)
     }
 
     #[cfg_attr(not(test), allow(unused_variables))] // `spawn_limit` exists for a test
-    fn build(threads: usize, spawn_limit: usize) -> Self {
+    fn build(threads: usize, producers: usize, spawn_limit: usize) -> Self {
+        let config = GkTreiberMpmcConfig::DEFAULT.with_max_lanes(producers.clamp(1, MAX_PRODUCERS));
         let shared = Arc::new(Shared {
-            queue: GkTreiberMpmc::new(),
+            // the only rule of the configuration is at least one lane, which the clamp gives; should the queue refuse it
+            // all the same, the default one (32 lanes) only means more jobs run on their submitting thread
+            queue: GkTreiberMpmc::with_config(config).unwrap_or_else(|_| GkTreiberMpmc::new()),
             sleepers: Sleepers::new(),
             threads: OnceLock::new(),
             closed: AtomicBool::new(false),
@@ -863,7 +880,7 @@ mod tests {
 
     #[test]
     fn a_pool_without_threads_runs_jobs_inline() {
-        let pool = BlockingPool::build(2, 0);
+        let pool = BlockingPool::build(2, DEFAULT_PRODUCERS, 0);
         let (value, waits) = block_on(reply(&pool, 5));
         assert_eq!((value, waits), (Ok(5), 0), "the job ran inside submit");
         // a job that panics inline is reported like one that panics on a worker
@@ -873,10 +890,37 @@ mod tests {
         assert_eq!(pool.inline_runs(), 2);
         assert_eq!(pool.shut_down(), 0);
         // fewer threads than asked for still take the jobs
-        let pool = BlockingPool::build(3, 1);
+        let pool = BlockingPool::build(3, DEFAULT_PRODUCERS, 1);
         assert_eq!(block_on(reply(&pool, 6)).0, Ok(6));
         assert_eq!(pool.inline_runs(), 0);
         assert_eq!(pool.shut_down(), 1);
+    }
+
+    /// With lanes for 2 submitting threads, the jobs of a third and fourth run on those threads; with lanes for all of
+    /// them, none does.
+    #[test]
+    fn the_number_of_producers_decides_who_runs_inline() {
+        fn inline_runs(producers: usize, threads: usize) -> u64 {
+            let pool = BlockingPool::with_producers(1, producers);
+            let barrier = std::sync::Barrier::new(threads);
+            std::thread::scope(|scope| {
+                for i in 0..threads {
+                    let (pool, barrier) = (&pool, &barrier);
+                    scope.spawn(move || {
+                        // every thread takes its lane (or finds none) before any thread ends and frees one
+                        assert_eq!(block_on(reply(pool, i)).0, Ok(i));
+                        barrier.wait();
+                        assert_eq!(block_on(reply(pool, i)).0, Ok(i));
+                    });
+                }
+            });
+            let runs = pool.inline_runs();
+            pool.shut_down();
+            runs
+        }
+        assert_eq!(inline_runs(2, 4), 4, "two threads without a lane, two jobs each");
+        assert_eq!(inline_runs(4, 4), 0);
+        assert_eq!(inline_runs(0, 1), 0, "at least one lane");
     }
 
     #[test]
