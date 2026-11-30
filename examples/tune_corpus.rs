@@ -8,7 +8,7 @@
 //! `dedup`, `cache` (bytes per segment), `b64_len`, `b64_ent`, `hex_len`, `opq_len`, `opq_ent`.
 //! The logs are parsed once and reused for every config. Search indexes are on for the same columns as in `search_corpus`.
 
-use adaptif_gatotkaca_logsquash::{Column, ColumnType, Heap, Query, Schema, Store, StoreOptions, Value};
+use adaptif_gatotkaca_logsquash::{Column, ColumnType, ENTRY_COST_BYTES, Query, Schema, Store, StoreOptions, Value};
 use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -191,8 +191,8 @@ fn main() -> Fallible<()> {
             store.commit()?;
             eprintln!(
                 "  writer: {} words, dictionary {:.1} MB",
-                store.words().read().unwrap().word_count(),
-                store.words().read().unwrap().dictionary().estimated_bytes() as f64 / 1e6
+                store.words().word_count(),
+                (store.words().word_count() as usize * ENTRY_COST_BYTES) as f64 / 1e6
             );
             store.seal()?;
         }
@@ -225,10 +225,7 @@ fn main() -> Fallible<()> {
         let word_ms = started.elapsed().as_secs_f64() * 1e3;
         let _ = hits;
 
-        let (word_count, heap_raw) = {
-            let words = store.words().read().unwrap();
-            (words.word_count(), words.heap().byte_len())
-        };
+        let (word_count, heap_raw) = (store.words().word_count(), store.words().byte_len());
         let total = seg + idx + heap + folder_bytes(&work, "words.idx");
         println!(
             "{:<44} {:>8.2} {:>7.2} {:>6.2} {:>7.2}% {:>6.1} {:>7.1} {:>8.0} {:>9.0} {:>8.2}  [{} words, heap {:.2} MB raw]",

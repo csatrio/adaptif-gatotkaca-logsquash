@@ -5,14 +5,13 @@
 //! (base64, UUID or hex; see [`TokenizerOptions`]).
 
 use crate::error::{Error, Result};
-use crate::heap::{Heap, MemHeap};
 use crate::splitter::Splitter;
-use crate::sync::Unpoison;
 use crate::varint;
-use crate::words::{SharedWords, WordStore};
+use crate::words::{Words, WordsWriter};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use bytes::{BufMut, BytesMut};
+use std::sync::Arc;
 
 const TAG_WORD: u64 = 0;
 const TAG_CHAR: u64 = 1;
@@ -50,9 +49,9 @@ impl Default for TokenizerOptions {
     }
 }
 
-/// Converts text to symbol streams and back, using a shared [`WordStore`].
-pub struct Tokenizer<H: Heap = MemHeap> {
-    words: SharedWords<H>,
+/// Converts text to symbol streams and back, using a shared [`Words`] store.
+pub struct Tokenizer {
+    words: Arc<Words>,
     options: TokenizerOptions,
 }
 
@@ -86,7 +85,7 @@ impl Symbols {
         self.count += 1;
     }
 
-    fn word<H: Heap>(&mut self, words: &mut WordStore<H>, word: &str) -> Result<()> {
+    fn word(&mut self, words: &mut WordsWriter<'_>, word: &str) -> Result<()> {
         let mut chars = word.chars();
         match (chars.next(), chars.next()) {
             (Some(c), None) => self.char(c),
@@ -96,30 +95,31 @@ impl Symbols {
     }
 }
 
-impl<H: Heap> Tokenizer<H> {
+impl Tokenizer {
     /// A tokenizer over a shared word store.
-    pub fn new(words: SharedWords<H>, options: TokenizerOptions) -> Self {
+    pub fn new(words: Arc<Words>, options: TokenizerOptions) -> Self {
         Self { words, options }
     }
 
     /// The shared word store.
-    pub fn words(&self) -> &SharedWords<H> {
+    pub fn words(&self) -> &Arc<Words> {
         &self.words
     }
 
-    /// Encodes `text` and appends its stream to `out`. If this fails, no word of `text` stays in the store.
+    /// Encodes `text` and appends its stream to `out`; the new words of `text` are published. If this fails, no word
+    /// of `text` stays in the store.
     pub fn encode(&self, text: &str, splitter: &dyn Splitter, out: &mut BytesMut) -> Result<()> {
-        let mut words = self.words.write().or_poisoned()?;
-        let checkpoint = words.checkpoint();
-        let result = self.encode_with(&mut words, text, splitter, out);
-        if result.is_err() {
-            words.rollback(checkpoint);
-        }
-        result
+        let mut words = self.words.writer()?;
+        // a failure drops the writer, which discards the words staged so far
+        self.encode_with(&mut words, text, splitter, out)?;
+        words.publish();
+        Ok(())
     }
 
-    /// Like [`Tokenizer::encode`] on an already locked store. The caller rolls back on failure.
-    pub fn encode_with(&self, words: &mut WordStore<H>, text: &str, splitter: &dyn Splitter, out: &mut BytesMut) -> Result<()> {
+    /// Like [`Tokenizer::encode`] with the writer of the store (which must be this tokenizer's store). New words are
+    /// staged: the caller publishes them ([`WordsWriter::publish`]), or discards them on a failure.
+    pub fn encode_with(&self, words: &mut WordsWriter<'_>, text: &str, splitter: &dyn Splitter, out: &mut BytesMut) -> Result<()> {
+        debug_assert!(words.belongs_to(&self.words), "the writer of another word store");
         let opts = &self.options;
         let bytes = text.as_bytes();
         let mut symbols = Symbols { body: Vec::with_capacity(text.len() / 2 + 8), count: 0 };
@@ -175,8 +175,7 @@ impl<H: Heap> Tokenizer<H> {
 
     /// Decodes the stream at the start of `stream`, appends the text to `out` and returns the bytes consumed.
     pub fn decode(&self, stream: &[u8], out: &mut impl BufMut) -> Result<usize> {
-        let words = self.words.read().or_poisoned()?;
-        decode_with(&words, stream, out)
+        decode_with(&self.words, stream, out)
     }
 
     /// Decodes the stream at the start of `stream` into a `String`.
@@ -187,8 +186,9 @@ impl<H: Heap> Tokenizer<H> {
     }
 }
 
-/// Decodes a stream using an already locked store; returns the number of bytes consumed.
-pub fn decode_with<H: Heap>(words: &WordStore<H>, stream: &[u8], out: &mut impl BufMut) -> Result<usize> {
+/// Decodes the stream at the start of `stream` with the words of `words`, appends the text to `out` and returns the
+/// number of bytes consumed.
+pub fn decode_with(words: &Words, stream: &[u8], out: &mut impl BufMut) -> Result<usize> {
     let mut pos = 0;
     let count = varint::get(stream, &mut pos)?;
     for _ in 0..count {
@@ -428,13 +428,12 @@ fn entropy_bits(bytes: &[u8]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dictionary::{Dictionary, ENTRY_COST_BYTES};
+    use crate::dictionary::ENTRY_COST_BYTES;
     use crate::splitter::{DefaultSplitter, JsonEscapeSplitter};
     use proptest::prelude::*;
 
     fn tokenizer(max_entries: usize) -> Tokenizer {
-        let words = WordStore::new(MemHeap::new(), Dictionary::new(max_entries * ENTRY_COST_BYTES));
-        Tokenizer::new(words.into_shared(), TokenizerOptions::default())
+        Tokenizer::new(Words::new(max_entries * ENTRY_COST_BYTES), TokenizerOptions::default())
     }
 
     fn encode(t: &Tokenizer, text: &str, splitter: &dyn Splitter) -> BytesMut {
@@ -444,7 +443,7 @@ mod tests {
     }
 
     fn word_count(t: &Tokenizer) -> u32 {
-        t.words().read().unwrap().word_count()
+        t.words().word_count()
     }
 
     /// Pseudo-random bytes without pulling in a random number crate.
@@ -558,7 +557,10 @@ mod tests {
         assert_eq!(word_count(&t), 1); // only "toolu"; the 24-character id is inline
         // a known word is always an ordinal, even if it looks random
         let known = "01UAgYH3kvbEkEaocV5KPN7N";
-        t.words().write().unwrap().intern(known).unwrap();
+        let mut writer = t.words().writer().unwrap();
+        writer.intern(known).unwrap();
+        writer.publish();
+        drop(writer);
         let before = word_count(&t);
         let stream = encode(&t, known, &DefaultSplitter);
         assert_eq!((word_count(&t), stream.len()), (before, 2));
@@ -574,7 +576,7 @@ mod tests {
         }
         let t2 = tokenizer(100);
         encode(&t2, text, &JsonEscapeSplitter);
-        let words = t2.words().read().unwrap();
+        let words = t2.words();
         let all: Vec<_> = (0..words.word_count()).map(|i| words.get(i).unwrap().to_string()).collect();
         assert!(all.contains(&"\\n".to_string()) && !all.iter().any(|w| w.starts_with("nline")), "{all:?}");
     }

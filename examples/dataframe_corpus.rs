@@ -6,7 +6,7 @@
 //! Columns are the union of all keys: strings stay `String`, integers `I64`, floats `F64`, and nested JSON
 //! (`data`) is stored as JSON text in a `json_escapes` string column.
 
-use adaptif_gatotkaca_logsquash::{Column, ColumnType, DataFrame, Dictionary, MemHeap, OwnedValue, Schema, Value, WordStore};
+use adaptif_gatotkaca_logsquash::{Column, ColumnType, DataFrame, OwnedValue, Schema, Value, Words, varint};
 use serde_json::{Map, Value as Json};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -94,6 +94,16 @@ fn expected(ty: ColumnType, value: Option<&Json>) -> OwnedValue {
     }
 }
 
+/// The words as they are stored in the word heap of a folder: `[varint length][bytes]` per word, in ordinal order.
+fn heap_bytes(words: &Words) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.byte_len() as usize);
+    for word in (0..words.word_count()).filter_map(|ordinal| words.get(ordinal)) {
+        varint::put(&mut out, word.len() as u64);
+        out.extend_from_slice(word.as_bytes());
+    }
+    out
+}
+
 fn main() -> Fallible<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(args.get(1).ok_or("usage: dataframe_corpus <dir> [step] [zstd level]")?);
@@ -109,7 +119,7 @@ fn main() -> Fallible<()> {
     let schema = infer_schema(&lines)?;
     println!("{} files, {} rows, {} columns, {:.2} MB raw", files.len(), lines.len(), schema.len(), raw as f64 / 1e6);
 
-    let words = WordStore::<MemHeap>::new(MemHeap::new(), Dictionary::new(64 << 20)).into_shared();
+    let words = Words::new(64 << 20);
     let frame = DataFrame::new(schema.clone(), words.clone());
     let started = Instant::now();
     for object in &lines {
@@ -143,16 +153,16 @@ fn main() -> Fallible<()> {
     );
 
     let row_heap = frame.row_heap_snapshot();
-    let store = words.read().unwrap();
+    let store = &words;
     let z_row_heap = zstd::encode_all(&row_heap[..], level)?.len();
-    let z_heap = zstd::encode_all(store.heap().as_bytes(), level)?.len();
+    let z_heap = zstd::encode_all(&heap_bytes(store)[..], level)?.len();
     let cells = frame.len() as usize * schema.len() * 8;
     println!(
         "row heap {:.2} MB ({} whole-string entries), words {} ({:.2} MB), cells {:.2} MB",
         row_heap.len() as f64 / 1e6,
         frame.dedup_len(),
         store.word_count(),
-        store.heap().as_bytes().len() as f64 / 1e6,
+        store.byte_len() as f64 / 1e6,
         cells as f64 / 1e6
     );
     let total = z_row_heap + z_heap + cells;

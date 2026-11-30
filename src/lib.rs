@@ -3,7 +3,7 @@
 //!
 //! Start with a [`Store`] (a folder for one day or period), create a frame with a [`Schema`], `push_row` values, `commit`
 //! and `seal`; later open the folder with [`Store::open_read_only`] and search with a [`Query`]. The lower layers are the
-//! [`splitter`], the shared [`words`] store (heap and dictionary) and the [`tokenizer`] that turns text into symbols; an
+//! [`splitter`], the shared [`words`] store and the [`tokenizer`] that turns text into symbols; an
 //! in-memory [`DataFrame`] sits beneath the on-disk [`Frame`]. See the README for a complete example and `DESIGN.md` for
 //! the design.
 
@@ -17,7 +17,8 @@ pub mod datetime;
 pub mod dictionary;
 pub mod error;
 pub(crate) mod filebytes;
-pub mod heap;
+pub mod fs;
+pub(crate) mod gate;
 pub(crate) mod index;
 pub(crate) mod lock;
 // fs4 locks files on Windows and reserves the space of mapped chunks; a Unix build without `mmap` needs neither
@@ -33,6 +34,7 @@ pub(crate) mod pending;
 pub mod query;
 pub mod schema;
 pub(crate) mod segment;
+pub(crate) mod snapshot;
 pub mod splitter;
 pub mod store;
 pub(crate) mod sync;
@@ -42,13 +44,13 @@ pub mod varint;
 pub mod words;
 
 pub use dataframe::{DataFrame, DataFrameOptions, Rows};
-pub use dictionary::{Dictionary, ENTRY_COST_BYTES};
+pub use dictionary::{ENTRY_COST_BYTES, xxh3};
 pub use error::{Error, Result};
-pub use heap::{Heap, MemHeap};
+pub use fs::{FileHandle, FileStat, FileSystem, OpenMode, StdFile, StdFs};
 pub use query::{Filter, OrderBy, Page, PageResult, Query};
 pub use schema::{Column, ColumnFlags, Schema};
 pub use splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter};
 pub use store::{CommitPolicy, CommitTrigger, Frame, FrameRows, IndexReport, PendingMode, RecoveryReport, RowIds, Store, StoreOptions};
 pub use tokenizer::{StreamStats, Symbol, Tokenizer, TokenizerOptions, analyze, symbols};
 pub use types::{ColumnType, OwnedValue, Value};
-pub use words::{Checkpoint, SharedWords, WordStore};
+pub use words::{Words, WordsWriter};

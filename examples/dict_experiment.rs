@@ -5,9 +5,7 @@
 //! Builds the row heap of the logs (as the store does), cuts it into blocks of several sizes at entry boundaries and
 //! compares: independent blocks, blocks compressed with a dictionary trained on other blocks, and one big block.
 
-use adaptif_gatotkaca_logsquash::{
-    DefaultSplitter, Dictionary, JsonEscapeSplitter, MemHeap, Splitter, Tokenizer, TokenizerOptions, WordStore,
-};
+use adaptif_gatotkaca_logsquash::{DefaultSplitter, JsonEscapeSplitter, Splitter, Tokenizer, TokenizerOptions, Words};
 use bytes::BytesMut;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -22,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     files.retain(|p| p.extension().is_some_and(|e| e == "jsonl"));
     files.sort();
 
-    let words = WordStore::<MemHeap>::new(MemHeap::new(), Dictionary::new(64 << 20)).into_shared();
+    let words = Words::new(64 << 20);
     let tokenizer = Tokenizer::new(words, TokenizerOptions::default());
     let (plain, json): (&dyn Splitter, &dyn Splitter) = (&DefaultSplitter, &JsonEscapeSplitter);
     let mut entries: Vec<Vec<u8>> = Vec::new();

@@ -3,14 +3,13 @@
 use crate::cell;
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
-use crate::heap::{Heap, MemHeap};
 use crate::schema::{Column, Schema};
 use crate::splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter};
 use crate::sync::Unpoison;
 use crate::tokenizer::{Tokenizer, TokenizerOptions, decode_with};
 use crate::types::{ColumnType, OwnedValue, Value};
 use crate::varint;
-use crate::words::{SharedWords, WordStore};
+use crate::words::{Words, WordsWriter};
 use bytes::{BufMut, BytesMut};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -89,18 +88,18 @@ pub(crate) enum Prepared {
 
 /// Turns the values of a row into cells and row-heap entries. Shared by the in-memory buffer ([`DataFrame`]) and the
 /// mapped pending buffer of a store (DESIGN.md 14.5).
-pub(crate) struct RowEncoder<H: Heap = MemHeap> {
+pub(crate) struct RowEncoder {
     schema: Arc<Schema>,
-    tokenizer: Tokenizer<H>,
+    tokenizer: Tokenizer,
 }
 
-impl<H: Heap> RowEncoder<H> {
-    pub(crate) fn new(schema: Arc<Schema>, words: SharedWords<H>, options: TokenizerOptions) -> Self {
+impl RowEncoder {
+    pub(crate) fn new(schema: Arc<Schema>, words: Arc<Words>, options: TokenizerOptions) -> Self {
         Self { schema, tokenizer: Tokenizer::new(words, options) }
     }
 
     /// The shared word store.
-    pub(crate) fn words(&self) -> &SharedWords<H> {
+    pub(crate) fn words(&self) -> &Arc<Words> {
         self.tokenizer.words()
     }
 
@@ -111,10 +110,12 @@ impl<H: Heap> RowEncoder<H> {
     }
 
     /// Prepares every cell of `row` into `out`, with the entries of strings and blobs back to back in `entries`. The
-    /// caller holds the word store for writing; on an error the words added by this row are rolled back.
+    /// new words of the row are staged in `words` (the writer of this encoder's word store, with nothing staged yet):
+    /// the caller publishes them before the row becomes visible, or discards them if the row fails later. On an error
+    /// here they are discarded.
     pub(crate) fn prepare_row(
         &self,
-        words: &mut WordStore<H>,
+        words: &mut WordsWriter<'_>,
         row: &[Value<'_>],
         entries: &mut BytesMut,
         out: &mut Vec<Prepared>,
@@ -125,12 +126,11 @@ impl<H: Heap> RowEncoder<H> {
         }
         entries.clear();
         out.clear();
-        let checkpoint = words.checkpoint();
         for (column, value) in columns.iter().zip(row) {
             match self.prepare(words, entries, column, value) {
                 Ok(p) => out.push(p),
                 Err(e) => {
-                    words.rollback(checkpoint);
+                    words.discard();
                     return Err(e);
                 }
             }
@@ -138,7 +138,7 @@ impl<H: Heap> RowEncoder<H> {
         Ok(())
     }
 
-    fn prepare(&self, words: &mut WordStore<H>, entries: &mut BytesMut, column: &Column, value: &Value<'_>) -> Result<Prepared> {
+    fn prepare(&self, words: &mut WordsWriter<'_>, entries: &mut BytesMut, column: &Column, value: &Value<'_>) -> Result<Prepared> {
         let start = entries.len();
         match (column.ty, value) {
             (ty, Value::Str(text)) if ty.is_temporal() => {
@@ -166,22 +166,22 @@ impl<H: Heap> RowEncoder<H> {
 }
 
 /// A table of typed columns sharing a word store with other dataframes.
-pub struct DataFrame<H: Heap = MemHeap> {
+pub struct DataFrame {
     schema: Arc<Schema>,
-    encoder: RowEncoder<H>,
+    encoder: RowEncoder,
     dedup_entries: usize,
     block_bytes: u64,
     inner: RwLock<Inner>,
 }
 
-impl<H: Heap> DataFrame<H> {
+impl DataFrame {
     /// An empty dataframe with default options.
-    pub fn new(schema: Schema, words: SharedWords<H>) -> Self {
+    pub fn new(schema: Schema, words: Arc<Words>) -> Self {
         Self::with_options(schema, words, DataFrameOptions::default())
     }
 
     /// An empty dataframe.
-    pub fn with_options(schema: Schema, words: SharedWords<H>, options: DataFrameOptions) -> Self {
+    pub fn with_options(schema: Schema, words: Arc<Words>, options: DataFrameOptions) -> Self {
         let columns = (0..schema.len()).map(|_| ColumnData::default()).collect();
         let schema = Arc::new(schema);
         Self {
@@ -214,11 +214,14 @@ impl<H: Heap> DataFrame<H> {
         let Inner { columns: data, rows, row_heap, block_starts, dedup, scratch } = &mut *guard;
         let mut entries = std::mem::take(scratch);
         let mut prepared = Vec::with_capacity(self.schema.len());
-        let mut words = self.encoder.words().write().or_poisoned()?;
+        // The buffer lock, then the writer of the words (a leaf): the order of every push. Nothing below can fail, so
+        // the words are published here; the row shows when the buffer lock is released, after its words.
+        let mut words = self.encoder.words().writer()?;
         if let Err(e) = self.encoder.prepare_row(&mut words, row, &mut entries, &mut prepared) {
             *scratch = entries;
             return Err(e);
         }
+        words.publish();
         drop(words);
 
         for (column, p) in data.iter_mut().zip(prepared) {
@@ -247,21 +250,18 @@ impl<H: Heap> DataFrame<H> {
     /// Reads one row.
     pub fn row(&self, row: u64) -> Result<Vec<OwnedValue>> {
         let inner = self.inner.read().or_poisoned()?;
-        let words = self.encoder.words().read().or_poisoned()?;
-        (0..self.schema.len()).map(|column| self.value_at(&inner, &words, row, column)).collect()
+        (0..self.schema.len()).map(|column| self.value_at(&inner, row, column)).collect()
     }
 
     /// Reads one value.
     pub fn value(&self, row: u64, column: usize) -> Result<OwnedValue> {
         let inner = self.inner.read().or_poisoned()?;
-        let words = self.encoder.words().read().or_poisoned()?;
-        self.value_at(&inner, &words, row, column)
+        self.value_at(&inner, row, column)
     }
 
     /// Writes the text of a string cell into `out` without allocating a `String`. Returns `false` for null.
     pub fn write_string(&self, row: u64, column: usize, out: &mut BytesMut) -> Result<bool> {
         let inner = self.inner.read().or_poisoned()?;
-        let words: std::sync::RwLockReadGuard<'_, WordStore<H>> = self.encoder.words().read().or_poisoned()?;
         let col = self.check(&inner, row, column)?;
         if col.ty != ColumnType::String {
             return Err(Error::TypeMismatch { column: col.name.clone() });
@@ -269,14 +269,14 @@ impl<H: Heap> DataFrame<H> {
         match inner.columns[column].cells[row as usize] {
             0 => Ok(false),
             cell => {
-                decode_with(&words, &inner.row_heap[(cell - 1) as usize..], out)?;
+                decode_with(self.encoder.words(), &inner.row_heap[(cell - 1) as usize..], out)?;
                 Ok(true)
             }
         }
     }
 
     /// An iterator over all rows in insertion order; each step reads one row.
-    pub fn rows(&self) -> Rows<'_, H> {
+    pub fn rows(&self) -> Rows<'_> {
         Rows { frame: self, next: 0 }
     }
 
@@ -295,8 +295,7 @@ impl<H: Heap> DataFrame<H> {
         self.inner.read().ignore_poison().dedup.len()
     }
 
-    /// Runs `f` on the buffered rows under the buffer lock (writing a segment, a query or an index over the buffer). Take
-    /// it before the word store: see `query::BufferSource`.
+    /// Runs `f` on the buffered rows under the buffer lock (writing a segment, a query or an index over the buffer).
     pub(crate) fn with_inner<R>(&self, f: impl FnOnce(&Inner) -> R) -> R {
         f(&self.inner.read().ignore_poison())
     }
@@ -309,13 +308,13 @@ impl<H: Heap> DataFrame<H> {
         Ok(col)
     }
 
-    fn value_at(&self, inner: &Inner, words: &WordStore<H>, row: u64, column: usize) -> Result<OwnedValue> {
+    fn value_at(&self, inner: &Inner, row: u64, column: usize) -> Result<OwnedValue> {
         let col = self.check(inner, row, column)?;
         let data = &inner.columns[column];
         let cell = data.cells[row as usize];
         let null = data.nulls.get(row as usize);
         let tail = if col.ty.is_variable() && !null { &inner.row_heap[(cell - 1) as usize..] } else { &[] };
-        decode_value(col.ty, null, cell, tail, words)
+        decode_value(col.ty, null, cell, tail, self.encoder.words())
     }
 }
 
@@ -352,7 +351,7 @@ fn store_entry(
 }
 
 /// Decodes one cell into a value. `heap_tail` starts at the entry of a string or blob cell (it may run on past the entry).
-pub(crate) fn decode_value<H: Heap>(ty: ColumnType, null: bool, cell: u64, heap_tail: &[u8], words: &WordStore<H>) -> Result<OwnedValue> {
+pub(crate) fn decode_value(ty: ColumnType, null: bool, cell: u64, heap_tail: &[u8], words: &Words) -> Result<OwnedValue> {
     if null {
         return Ok(OwnedValue::Null);
     }
@@ -373,12 +372,12 @@ pub(crate) fn decode_value<H: Heap>(ty: ColumnType, null: bool, cell: u64, heap_
 }
 
 /// Iterator over the rows of a [`DataFrame`].
-pub struct Rows<'a, H: Heap> {
-    frame: &'a DataFrame<H>,
+pub struct Rows<'a> {
+    frame: &'a DataFrame,
     next: u64,
 }
 
-impl<H: Heap> Iterator for Rows<'_, H> {
+impl Iterator for Rows<'_> {
     type Item = Result<Vec<OwnedValue>>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -393,10 +392,10 @@ impl<H: Heap> Iterator for Rows<'_, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dictionary::{Dictionary, ENTRY_COST_BYTES};
+    use crate::dictionary::ENTRY_COST_BYTES;
 
-    fn words(max_entries: usize) -> SharedWords {
-        WordStore::new(MemHeap::new(), Dictionary::new(max_entries * ENTRY_COST_BYTES)).into_shared()
+    fn words(max_entries: usize) -> Arc<Words> {
+        Words::new(max_entries * ENTRY_COST_BYTES)
     }
 
     fn log_schema() -> Schema {
@@ -534,7 +533,7 @@ mod tests {
         let shared = words(1000);
         let frame = DataFrame::new(log_schema(), shared.clone());
         frame.push_row(&[Value::U64(1), Value::Str("keep"), Value::Str("{}"), Value::F64(1.0)]).unwrap();
-        let (words_before, heap_before) = (shared.read().unwrap().word_count(), frame.row_heap_len());
+        let (words_before, heap_before) = (shared.word_count(), frame.row_heap_len());
         let bad_rows: Vec<Vec<Value>> = vec![
             vec![Value::U64(2), Value::Str("brand new words here"), Value::Str("{}")], // too few values
             vec![Value::U64(2), Value::Str("brand new words here"), Value::Str("{}"), Value::Str("x")], // wrong type, after new words
@@ -543,7 +542,7 @@ mod tests {
         ];
         for row in &bad_rows {
             assert!(frame.push_row(row).is_err());
-            assert_eq!((frame.len(), shared.read().unwrap().word_count(), frame.row_heap_len()), (1, words_before, heap_before));
+            assert_eq!((frame.len(), shared.word_count(), frame.row_heap_len()), (1, words_before, heap_before));
         }
         assert!(matches!(frame.push_row(&bad_rows[0]), Err(Error::ColumnCount { expected: 4, got: 3 })));
         assert!(matches!(frame.push_row(&bad_rows[2]), Err(Error::ValueOutOfRange { .. })));
@@ -556,7 +555,7 @@ mod tests {
         let frame = DataFrame::new(log_schema(), shared.clone());
         let row = [Value::U64(1), Value::Str("aa bb"), Value::Str("cc dd"), Value::Null];
         assert!(matches!(frame.push_row(&row), Err(Error::DictionaryFull)));
-        assert_eq!((frame.len(), shared.read().unwrap().word_count()), (0, 0));
+        assert_eq!((frame.len(), shared.word_count()), (0, 0));
         frame.push_row(&[Value::U64(1), Value::Str("aa bb"), Value::Str("cc"), Value::Null]).unwrap();
         assert_eq!(frame.len(), 1);
     }
@@ -566,7 +565,7 @@ mod tests {
         let shared = words(1000);
         let frame = DataFrame::new(log_schema(), shared.clone());
         frame.push_row(&[Value::U64(1), Value::Str(r"a\nb"), Value::Str(r"line1\nline2"), Value::Null]).unwrap();
-        let store = shared.read().unwrap();
+        let store = &shared;
         let stored: Vec<_> = (0..store.word_count()).map(|i| store.get(i).unwrap().to_string()).collect();
         assert!(stored.contains(&"\\n".to_string()) && stored.contains(&"line1".to_string()), "{stored:?}");
         assert!(stored.contains(&"nb".to_string()), "{stored:?}"); // the plain column glues, as designed
@@ -591,9 +590,9 @@ mod tests {
         let a = DataFrame::new(log_schema(), shared.clone());
         let b = DataFrame::new(log_schema(), shared.clone());
         a.push_row(&[Value::U64(1), Value::Str("shared words"), Value::Null, Value::Null]).unwrap();
-        let count = shared.read().unwrap().word_count();
+        let count = shared.word_count();
         b.push_row(&[Value::U64(1), Value::Str("shared words"), Value::Null, Value::Null]).unwrap();
-        assert_eq!(shared.read().unwrap().word_count(), count);
+        assert_eq!(shared.word_count(), count);
         assert_eq!(b.row(0).unwrap()[1], OwnedValue::Str("shared words".into()));
     }
 

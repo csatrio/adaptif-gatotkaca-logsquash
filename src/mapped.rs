@@ -5,6 +5,9 @@
 //! - Bytes of a region below its published length are never written again. The writer writes only at or beyond its
 //!   cursor (which is never below the published length), through raw pointers, so no `&mut [u8]` exists that could
 //!   overlap a slice held by a reader, in this process or another.
+//! - The writer of a region is unique: `append` takes `&mut RegionWriter`, and one `RegionWriter` exists per writable
+//!   region (created by `Region::open`, not `Clone`). Every writer method checks that it was given its own region. Two
+//!   writable `Region`s over the same files are excluded by the caller: the store opens them under its writer lock.
 //! - Readers form slices only of bytes below a published length that they loaded with acquire ordering. The writer
 //!   stored that length with release ordering after writing the bytes.
 //! - Slices are bounded by the mapped capacity of their chunk, so even a wrong length cannot reach outside a mapping.
@@ -20,14 +23,14 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::error::{Error, Result};
-use crate::sync::Unpoison;
+use crate::snapshot::Snapshot;
 use memmap2::{MmapOptions, MmapRaw};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 
 /// Size of a counter file and of the header of a chunk file.
 pub(crate) const PAGE: u64 = 4096;
@@ -267,20 +270,36 @@ impl Deref for RegionBytes {
 /// A logical append-only byte stream in chunk files `<base>.0000`, `<base>.0001`, ... (DESIGN.md 14.3), published
 /// through two slots of a counter file: the length and the chunk count.
 ///
-/// The writer role appends past the published length and publishes, or rolls back. An entry (one `append`) never
-/// crosses a chunk: when it does not fit, a new chunk starts at the current logical offset. The reader role maps the
-/// published chunks read-only and maps more on [`Region::refresh`].
+/// This is the part that readers share: it maps the published chunks and maps more on [`Region::refresh`]. A writable
+/// region comes with its one [`RegionWriter`], which appends past the published length and publishes, or rolls back.
+/// An entry (one `append`) never crosses a chunk: when it does not fit, a new chunk starts at the current logical
+/// offset.
 pub(crate) struct Region {
+    /// Tells the regions of this process apart, so that a writer is only used with its own region.
+    id: u64,
     base: PathBuf,
     counters: Arc<CounterFile>,
     len_slot: usize,
     chunks_slot: usize,
     sizes: ChunkSizes,
     writable: bool,
-    /// Mapped chunks in order. The writer also holds chunks created since the last publish (not counted yet).
-    chunks: RwLock<Vec<Arc<Chunk>>>,
-    /// Writer: logical length written so far (published or not).
-    cursor: Mutex<u64>,
+    /// Mapped chunks in order. In a writable region the list also holds the chunks created since the last publish
+    /// (not counted yet), and it is stored by the region's one `RegionWriter` (`append`, `rollback`); `refresh` finds
+    /// nothing to map there once the region is open, because the counters never name more chunks than the writer has
+    /// mapped. In a read-only region any reading thread stores it, in `refresh`, with `rcu`: the longer list wins.
+    chunks: Snapshot<Vec<Arc<Chunk>>>,
+}
+
+/// The writer of one writable [`Region`]: its cursor. There is exactly one per writable region (it comes from
+/// [`Region::open`] and cannot be cloned), and its methods take `&mut self`, so appends to a region are never
+/// concurrent. The store keeps it in its writer state, behind the writer token.
+pub(crate) struct RegionWriter {
+    /// The region this writer belongs to ([`Region::id`]).
+    region: u64,
+    /// Logical length written so far (published or not).
+    cursor: u64,
+    /// The last chunk of the region's list, so that an append does not load the list.
+    last: Option<Arc<Chunk>>,
 }
 
 /// The path of chunk `index` of the region at `base`.
@@ -290,12 +309,14 @@ pub(crate) fn chunk_path(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(name)
 }
 
+static NEXT_REGION: AtomicU64 = AtomicU64::new(1);
+
 impl Region {
     /// Opens the region at `base` whose length and chunk count are in slots `len_slot` and `chunks_slot` of `counters`.
     /// A new region is opened the same way (its counters are 0).
     ///
     /// A writable open recovers: it maps the published chunks writable, deletes chunk files the counters do not publish
-    /// (and leftover temporary files), and continues writing at the published length.
+    /// (and leftover temporary files), and returns the writer, which continues at the published length.
     pub(crate) fn open(
         base: &Path,
         counters: Arc<CounterFile>,
@@ -303,25 +324,26 @@ impl Region {
         chunks_slot: usize,
         sizes: ChunkSizes,
         writable: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<RegionWriter>)> {
         assert!(!writable || counters.writable, "a writable region needs writable counters");
         let region = Self {
+            id: NEXT_REGION.fetch_add(1, Ordering::Relaxed),
             base: base.to_path_buf(),
             counters,
             len_slot,
             chunks_slot,
             sizes,
             writable,
-            chunks: RwLock::new(Vec::new()),
-            cursor: Mutex::new(0),
+            chunks: Snapshot::new(Vec::new()),
         };
         let len = region.refresh()?;
-        if writable {
-            let counted = region.chunks.read().or_poisoned()?.len();
-            remove_chunk_files(base, counted)?;
-            *region.cursor.lock().or_poisoned()? = len;
+        if !writable {
+            return Ok((region, None));
         }
-        Ok(region)
+        let chunks = region.chunks.load();
+        remove_chunk_files(base, chunks.len())?;
+        let writer = RegionWriter { region: region.id, cursor: len, last: chunks.last().cloned() };
+        Ok((region, Some(writer)))
     }
 
     /// The published length.
@@ -329,14 +351,9 @@ impl Region {
         self.counters.load(self.len_slot)
     }
 
-    /// Writer: the length written so far, published or not.
-    pub(crate) fn written_len(&self) -> u64 {
-        *self.cursor.lock().ignore_poison()
-    }
-
-    /// Number of mapped chunks (the writer counts unpublished ones too).
+    /// Number of mapped chunks (the writer's unpublished ones too).
     pub(crate) fn chunk_count(&self) -> usize {
-        self.chunks.read().ignore_poison().len()
+        self.chunks.load().len()
     }
 
     /// Loads the published length and maps any newly published chunks. Returns the published length; slices up to it
@@ -345,10 +362,11 @@ impl Region {
         // The writer stores the chunk count before the length, so a count loaded after the length covers it.
         let len = self.counters.load(self.len_slot);
         let count = usize::try_from(self.counters.load(self.chunks_slot)).map_err(|_| Error::Corrupt("chunk count"))?;
-        if self.chunks.read().or_poisoned()?.len() >= count {
+        let current = self.chunks.load();
+        if current.len() >= count {
             return Ok(len);
         }
-        let mut chunks = self.chunks.write().or_poisoned()?;
+        let mut chunks: Vec<Arc<Chunk>> = current.to_vec();
         while chunks.len() < count {
             let chunk = self.map_chunk(chunks.len())?;
             let ordered = match chunks.last() {
@@ -360,6 +378,10 @@ impl Region {
             }
             chunks.push(Arc::new(chunk));
         }
+        // Another thread may have mapped the same chunks meanwhile: the longer list stays, and the maps of the loser
+        // are dropped. Both lists are maps of the same files in the same order, so either serves every reader.
+        let mine = Arc::new(chunks);
+        self.chunks.rcu(|stored| if stored.len() >= mine.len() { Arc::clone(stored) } else { Arc::clone(&mine) });
         Ok(len)
     }
 
@@ -387,7 +409,10 @@ impl Region {
         Ok(Chunk { map, start, capacity })
     }
 
-    fn new_chunk(&self, chunks: &mut Vec<Arc<Chunk>>, start: u64, need: u64) -> Result<Arc<Chunk>> {
+    /// Writer: creates and maps the next chunk file, for `need` bytes at the logical offset `start`, and adds it to
+    /// the list (called by the region's writer only, which is what makes the load and store here one step).
+    fn new_chunk(&self, start: u64, need: u64) -> Result<Arc<Chunk>> {
+        let chunks = self.chunks.load();
         let index = chunks.len();
         let capacity = self.sizes.capacity(index, need);
         let mut header = Vec::with_capacity(40);
@@ -402,81 +427,10 @@ impl Region {
         remove_if_present(&path)?;
         let file = create_file(&path, &header, PAGE + capacity)?;
         let chunk = Arc::new(Chunk { map: map(&file, true)?, start, capacity });
-        chunks.push(chunk.clone());
+        let mut next: Vec<Arc<Chunk>> = chunks.to_vec();
+        next.push(chunk.clone());
+        self.chunks.store(next);
         Ok(chunk)
-    }
-
-    /// Writer: appends `bytes` after everything written so far, without publishing them, and returns their logical
-    /// offset. The bytes never cross a chunk.
-    pub(crate) fn append(&self, bytes: &[u8]) -> Result<u64> {
-        assert!(self.writable, "append to a read-only region");
-        let mut cursor = self.cursor.lock().or_poisoned()?;
-        let offset = *cursor;
-        if bytes.is_empty() {
-            return Ok(offset);
-        }
-        let len = bytes.len() as u64;
-        let chunk = {
-            let mut chunks = self.chunks.write().or_poisoned()?;
-            match chunks.last() {
-                // every chunk starts at or before the cursor (rollback removes the others)
-                Some(last) if offset - last.start + len <= last.capacity => last.clone(),
-                _ => self.new_chunk(&mut chunks, offset, len)?,
-            }
-        };
-        // SAFETY: `offset - start + len <= capacity`, so the destination is inside the chunk's data. The bytes at and after
-        // the cursor are not published, so no reader holds a slice of them, and the writer is serialized by `cursor`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), chunk.data().add((offset - chunk.start) as usize), bytes.len());
-        }
-        *cursor = offset + len;
-        Ok(offset)
-    }
-
-    /// Writer: publishes everything written so far (the chunk count, then the length).
-    pub(crate) fn publish(&self) {
-        assert!(self.writable, "publish on a read-only region");
-        let cursor = self.cursor.lock().ignore_poison();
-        let count = self.chunks.read().ignore_poison().len();
-        self.counters.store(self.chunks_slot, count as u64);
-        self.counters.store(self.len_slot, *cursor);
-    }
-
-    /// Writer: forgets everything written since the last publish and deletes the chunk files created for it.
-    pub(crate) fn rollback(&self) -> Result<()> {
-        assert!(self.writable, "rollback on a read-only region");
-        let mut cursor = self.cursor.lock().or_poisoned()?;
-        *cursor = self.counters.load(self.len_slot);
-        let counted = self.counters.load(self.chunks_slot) as usize;
-        let mut chunks = self.chunks.write().or_poisoned()?;
-        if chunks.len() > counted {
-            // Unpublished chunks are only referenced here: unmap them before deleting (required on Windows).
-            chunks.truncate(counted);
-            remove_chunk_files(&self.base, counted)?;
-        }
-        Ok(())
-    }
-
-    /// Writer: whether the written bytes at `offset` (published or not) equal `bytes` (for the whole-string dedup, which
-    /// may reuse an entry written earlier in the same row).
-    pub(crate) fn written_eq(&self, offset: u64, bytes: &[u8]) -> bool {
-        assert!(self.writable, "written_eq on a read-only region");
-        let cursor = self.cursor.lock().ignore_poison();
-        let len = bytes.len() as u64;
-        if offset.checked_add(len).is_none_or(|end| end > *cursor) {
-            return false;
-        }
-        let chunks = self.chunks.read().ignore_poison();
-        let index = chunks.partition_point(|c| c.start <= offset);
-        let Some(chunk) = index.checked_sub(1).map(|i| &chunks[i]) else { return false };
-        let end = chunks.get(index).map_or(u64::MAX, |c| c.start).min(chunk.end());
-        if offset + len > end {
-            return false;
-        }
-        // SAFETY: the range is inside the chunk's data and below the cursor. The cursor lock is held, so the writer cannot
-        // write to it now, and bytes below the cursor are never written again until a rollback (which needs this lock).
-        let written = unsafe { std::slice::from_raw_parts(chunk.data().add((offset - chunk.start) as usize), bytes.len()) };
-        written == bytes
     }
 
     /// A snapshot of the published bytes up to `limit` (at most the published length), readable without locks. Holds
@@ -485,7 +439,7 @@ impl Region {
         // The chunk count is loaded after the length, so it covers every published byte (see `refresh`).
         let limit = limit.min(self.published_len());
         let counted = self.counters.load(self.chunks_slot) as usize;
-        let chunks = self.chunks.read().ignore_poison();
+        let chunks = self.chunks.load();
         // A reader that has not refreshed may have fewer chunks mapped: then the view ends where they end.
         let chunks: Vec<Arc<Chunk>> = chunks.iter().take(counted).cloned().collect();
         let limit = match chunks.last() {
@@ -498,7 +452,7 @@ impl Region {
     /// The chunk holding `offset` and the logical end of the readable bytes in it (at most `limit`).
     fn locate(&self, offset: u64, limit: u64) -> Result<(Arc<Chunk>, u64)> {
         let limit = limit.min(self.published_len());
-        let chunks = self.chunks.read().or_poisoned()?;
+        let chunks = self.chunks.load();
         let index = chunks.partition_point(|c| c.start <= offset);
         let chunk = index.checked_sub(1).map(|i| &chunks[i]).ok_or(Error::Corrupt("mapped offset"))?;
         let next = chunks.get(index).map_or(u64::MAX, |c| c.start);
@@ -548,6 +502,97 @@ impl Region {
             at += take as u64;
         }
         Ok(RegionBytes::Owned(out))
+    }
+}
+
+impl RegionWriter {
+    /// Whether this is the writer of `region`.
+    pub(crate) fn belongs_to(&self, region: &Region) -> bool {
+        region.writable && region.id == self.region
+    }
+
+    /// Panics if `region` is not the region this writer was made for: the writer's cursor says nothing about another
+    /// region, and the soundness of `append` rests on it.
+    fn check(&self, region: &Region) {
+        assert!(self.belongs_to(region), "a region writer used with another region");
+    }
+
+    /// The length written so far, published or not.
+    pub(crate) fn written_len(&self) -> u64 {
+        self.cursor
+    }
+
+    /// Appends `bytes` after everything written so far, without publishing them, and returns their logical offset. The
+    /// bytes never cross a chunk.
+    pub(crate) fn append(&mut self, region: &Region, bytes: &[u8]) -> Result<u64> {
+        self.check(region);
+        let offset = self.cursor;
+        if bytes.is_empty() {
+            return Ok(offset);
+        }
+        let len = bytes.len() as u64;
+        // every chunk starts at or before the cursor (rollback removes the others)
+        let fits = self.last.as_ref().is_some_and(|last| offset - last.start + len <= last.capacity);
+        if !fits {
+            self.last = Some(region.new_chunk(offset, len)?);
+        }
+        let chunk = self.last.as_ref().expect("the last chunk was just checked or made");
+        // SAFETY: `offset - start + len <= capacity`, so the destination is inside the chunk's data. The bytes at and after
+        // the cursor are not published, so no reader holds a slice of them. The writer is unique: `append` takes
+        // `&mut RegionWriter`, and one `RegionWriter` exists per writable region (created by `Region::open`, not
+        // `Clone`; `check` made sure that this one belongs to `region`), so no other write to these bytes runs now.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), chunk.data().add((offset - chunk.start) as usize), bytes.len());
+        }
+        self.cursor = offset + len;
+        Ok(offset)
+    }
+
+    /// Publishes everything written so far (the chunk count, then the length).
+    pub(crate) fn publish(&mut self, region: &Region) {
+        self.check(region);
+        let count = region.chunks.load().len();
+        region.counters.store(region.chunks_slot, count as u64);
+        region.counters.store(region.len_slot, self.cursor);
+    }
+
+    /// Forgets everything written since the last publish and deletes the chunk files created for it.
+    pub(crate) fn rollback(&mut self, region: &Region) -> Result<()> {
+        self.check(region);
+        self.cursor = region.counters.load(region.len_slot);
+        let counted = region.counters.load(region.chunks_slot) as usize;
+        let chunks = region.chunks.load();
+        if chunks.len() > counted {
+            // Unpublished chunks are unmapped before they are deleted (required on Windows): the list and this writer
+            // hold them, and a reader only for the moment it copies the published part of a list it loaded before.
+            self.last = chunks[..counted].last().cloned();
+            region.chunks.store(chunks[..counted].to_vec());
+            drop(chunks);
+            remove_chunk_files(&region.base, counted)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the written bytes at `offset` (published or not) equal `bytes` (for the whole-string dedup, which may
+    /// reuse an entry written earlier in the same row).
+    pub(crate) fn written_eq(&self, region: &Region, offset: u64, bytes: &[u8]) -> bool {
+        self.check(region);
+        let len = bytes.len() as u64;
+        if offset.checked_add(len).is_none_or(|end| end > self.cursor) {
+            return false;
+        }
+        let chunks = region.chunks.load();
+        let index = chunks.partition_point(|c| c.start <= offset);
+        let Some(chunk) = index.checked_sub(1).map(|i| &chunks[i]) else { return false };
+        let end = chunks.get(index).map_or(u64::MAX, |c| c.start).min(chunk.end());
+        if offset + len > end {
+            return false;
+        }
+        // SAFETY: the range is inside the chunk's data and below the cursor. Only this writer writes to the region
+        // (see `append`), it writes at or after its cursor, and the cursor only goes back in `rollback`: both need
+        // `&mut self`, which the borrow of `self` excludes while the slice exists. `chunks` keeps the chunk mapped.
+        let written = unsafe { std::slice::from_raw_parts(chunk.data().add((offset - chunk.start) as usize), bytes.len()) };
+        written == bytes
     }
 }
 
@@ -626,15 +671,22 @@ mod tests {
 
     const SMALL: ChunkSizes = ChunkSizes { min: 4096, max: 16384 };
 
-    fn writer(dir: &Path, sizes: ChunkSizes) -> (Arc<CounterFile>, Region) {
+    fn open_writer(base: &Path, counters: Arc<CounterFile>) -> (Region, RegionWriter) {
+        let (region, writer) = Region::open(base, counters, 0, 1, SMALL, true).unwrap();
+        (region, writer.expect("a writable region has a writer"))
+    }
+
+    fn writer(dir: &Path) -> (Arc<CounterFile>, Region, RegionWriter) {
         let counters = Arc::new(CounterFile::create(&dir.join("r.ctr"), 4).unwrap());
-        let region = Region::open(&dir.join("r"), counters.clone(), 0, 1, sizes, true).unwrap();
-        (counters, region)
+        let (region, writer) = open_writer(&dir.join("r"), counters.clone());
+        (counters, region, writer)
     }
 
     fn reader(dir: &Path, sizes: ChunkSizes) -> Region {
         let counters = Arc::new(CounterFile::open(&dir.join("r.ctr"), false).unwrap());
-        Region::open(&dir.join("r"), counters, 0, 1, sizes, false).unwrap()
+        let (region, writer) = Region::open(&dir.join("r"), counters, 0, 1, sizes, false).unwrap();
+        assert!(writer.is_none(), "a read-only region has no writer");
+        region
     }
 
     /// A test record: `[u64 number][u32 payload length][payload]`, the payload bytes derived from the number.
@@ -709,34 +761,34 @@ mod tests {
     #[test]
     fn appends_are_invisible_until_published() {
         let dir = tempfile::tempdir().unwrap();
-        let (_counters, region) = writer(dir.path(), SMALL);
+        let (_counters, region, mut w) = writer(dir.path());
         let other = reader(dir.path(), SMALL);
-        assert_eq!(region.append(&record(0, 10)).unwrap(), 0);
-        assert_eq!((region.written_len(), region.published_len(), other.refresh().unwrap()), (22, 0, 0));
+        assert_eq!(w.append(&region, &record(0, 10)).unwrap(), 0);
+        assert_eq!((w.written_len(), region.published_len(), other.refresh().unwrap()), (22, 0, 0));
         assert!(region.slice_from(0, u64::MAX).is_err(), "unpublished bytes cannot be read, even by the writer");
-        region.publish();
+        w.publish(&region);
         assert_eq!(other.refresh().unwrap(), 22);
         assert_eq!(read_all(&other, 22), [0]);
         assert_eq!(read_all(&region, region.published_len()), [0]);
-        assert_eq!(region.append(&[]).unwrap(), 22);
+        assert_eq!(w.append(&region, &[]).unwrap(), 22);
     }
 
     #[test]
     fn entries_never_cross_chunks_and_readers_follow_new_chunks() {
         let dir = tempfile::tempdir().unwrap();
-        let (_counters, region) = writer(dir.path(), SMALL);
+        let (_counters, region, mut w) = writer(dir.path());
         let other = reader(dir.path(), SMALL);
         let mut expected_len = 0;
         for number in 0..400 {
             let bytes = record(number, payload_of(number));
-            let offset = region.append(&bytes).unwrap();
+            let offset = w.append(&region, &bytes).unwrap();
             assert_eq!(offset, expected_len, "logical offsets are dense");
             expected_len += bytes.len() as u64;
             if number % 7 == 0 {
-                region.publish();
+                w.publish(&region);
             }
         }
-        region.publish();
+        w.publish(&region);
         assert!(region.chunk_count() > 10);
         let len = other.refresh().unwrap();
         assert_eq!(len, expected_len);
@@ -754,21 +806,59 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "a region writer used with another region")]
+    fn a_writer_only_writes_its_own_region() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_counters_a, region_a, _writer_a) = writer(a.path());
+        let (_counters_b, _region_b, mut writer_b) = writer(b.path());
+        let _ = writer_b.append(&region_a, b"bytes");
+    }
+
+    /// Reader threads that map the same new chunks at once all end with the whole list, whoever stores it.
+    #[test]
+    fn concurrent_refreshes_keep_every_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_counters, region, mut w) = writer(dir.path());
+        let other = Arc::new(reader(dir.path(), SMALL));
+        let mut len = 0;
+        for round in 0..20u64 {
+            for number in round * 20..(round + 1) * 20 {
+                len += record(number, 3000).len() as u64;
+                w.append(&region, &record(number, 3000)).unwrap();
+            }
+            w.publish(&region);
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    let other = other.clone();
+                    std::thread::spawn(move || {
+                        let seen = other.refresh().unwrap();
+                        read_all(&other, seen).len() as u64
+                    })
+                })
+                .collect();
+            for t in threads {
+                assert_eq!(t.join().unwrap(), (round + 1) * 20);
+            }
+            assert_eq!((other.refresh().unwrap(), other.chunk_count()), (len, region.chunk_count()));
+        }
+    }
+
+    #[test]
     fn rollback_forgets_unpublished_bytes_and_chunks() {
         let dir = tempfile::tempdir().unwrap();
-        let (_counters, region) = writer(dir.path(), SMALL);
-        region.append(&record(0, 3000)).unwrap();
-        region.publish();
+        let (_counters, region, mut w) = writer(dir.path());
+        w.append(&region, &record(0, 3000)).unwrap();
+        w.publish(&region);
         // does not fit in the first chunk: creates chunk 1, which is never published
-        region.append(&record(1, 3000)).unwrap();
+        w.append(&region, &record(1, 3000)).unwrap();
         assert!(chunk_path(&dir.path().join("r"), 1).exists());
-        region.rollback().unwrap();
+        w.rollback(&region).unwrap();
         assert!(!chunk_path(&dir.path().join("r"), 1).exists());
-        assert_eq!((region.written_len(), region.chunk_count()), (3012, 1));
+        assert_eq!((w.written_len(), region.chunk_count()), (3012, 1));
         // writing continues as if the rolled-back row never happened
-        region.append(&record(2, 50)).unwrap();
-        region.append(&record(3, 3000)).unwrap();
-        region.publish();
+        w.append(&region, &record(2, 50)).unwrap();
+        w.append(&region, &record(3, 3000)).unwrap();
+        w.publish(&region);
         assert_eq!(read_all(&region, region.published_len()), [0, 2, 3]);
         assert_eq!(read_all(&reader(dir.path(), SMALL), region.published_len()), [0, 2, 3]);
     }
@@ -777,25 +867,25 @@ mod tests {
     fn reopening_a_writer_recovers_the_published_state() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let (_counters, region) = writer(dir.path(), SMALL);
+            let (_counters, region, mut w) = writer(dir.path());
             for number in 0..50 {
-                region.append(&record(number, payload_of(number))).unwrap();
+                w.append(&region, &record(number, payload_of(number))).unwrap();
             }
-            region.publish();
+            w.publish(&region);
             // unpublished: a partial row in the last chunk and a new chunk, as left by a crash
-            region.append(&record(50, 100)).unwrap();
-            region.append(&record(51, 20_000)).unwrap();
+            w.append(&region, &record(50, 100)).unwrap();
+            w.append(&region, &record(51, 20_000)).unwrap();
             std::fs::write(tmp_path(&chunk_path(&dir.path().join("r"), region.chunk_count())), b"junk").unwrap();
         }
         let counters = Arc::new(CounterFile::open(&dir.path().join("r.ctr"), true).unwrap());
-        let region = Region::open(&dir.path().join("r"), counters, 0, 1, SMALL, true).unwrap();
+        let (region, mut w) = open_writer(&dir.path().join("r"), counters);
         let published = region.published_len();
-        assert_eq!(region.written_len(), published);
+        assert_eq!(w.written_len(), published);
         assert!(!chunk_path(&dir.path().join("r"), region.chunk_count()).exists());
         assert!(!tmp_path(&chunk_path(&dir.path().join("r"), region.chunk_count() + 1)).exists());
         assert_eq!(read_all(&region, published), (0..50).collect::<Vec<_>>());
-        region.append(&record(52, 10)).unwrap();
-        region.publish();
+        w.append(&region, &record(52, 10)).unwrap();
+        w.publish(&region);
         let mut expected: Vec<u64> = (0..50).collect();
         expected.push(52);
         assert_eq!(read_all(&reader(dir.path(), SMALL), region.published_len()), expected);
@@ -804,17 +894,17 @@ mod tests {
     #[test]
     fn corrupt_chunk_headers_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let (_counters, region) = writer(dir.path(), SMALL);
-        region.append(&record(0, 3000)).unwrap();
-        region.append(&record(1, 3000)).unwrap();
-        region.publish();
+        let (_counters, region, mut w) = writer(dir.path());
+        w.append(&region, &record(0, 3000)).unwrap();
+        w.append(&region, &record(1, 3000)).unwrap();
+        w.publish(&region);
         drop(region);
         let path = chunk_path(&dir.path().join("r"), 1);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[24..32].copy_from_slice(&0u64.to_le_bytes()); // start offset 0 for the second chunk
         std::fs::write(&path, &bytes).unwrap();
         let counters = Arc::new(CounterFile::open(&dir.path().join("r.ctr"), false).unwrap());
-        assert!(matches!(Region::open(&dir.path().join("r"), counters, 0, 1, SMALL, false), Err(Error::Corrupt(_))));
+        assert!(matches!(Region::open(&dir.path().join("r"), counters, 0, 1, SMALL, false).map(|_| ()), Err(Error::Corrupt(_))));
     }
 
     /// Entry point of the child processes of the cross-process tests; does nothing in a normal test run.
@@ -823,26 +913,26 @@ mod tests {
         let Ok(spec) = std::env::var("LSQ_MAPPED_CHILD") else { return };
         let (role, dir) = spec.split_once(':').unwrap();
         let dir = Path::new(dir);
-        let (counters, region) = writer(dir, SMALL);
+        let (counters, region, mut w) = writer(dir);
         match role {
             "write" => {
                 for number in 0..3000 {
-                    region.append(&record(number, payload_of(number))).unwrap();
+                    w.append(&region, &record(number, payload_of(number))).unwrap();
                     if number % 5 == 0 {
-                        region.publish();
+                        w.publish(&region);
                     }
                 }
-                region.publish();
+                w.publish(&region);
                 counters.store(2, 1);
             }
             "abort" => {
                 for number in 0..10 {
-                    region.append(&record(number, 1000)).unwrap();
+                    w.append(&region, &record(number, 1000)).unwrap();
                 }
-                region.publish();
+                w.publish(&region);
                 counters.store(2, region.chunk_count() as u64);
                 // half a row in a new chunk, then the process dies without unwinding
-                region.append(&record(10, 20_000)).unwrap();
+                w.append(&region, &record(10, 20_000)).unwrap();
                 std::process::abort();
             }
             other => panic!("unknown child role {other}"),
@@ -869,7 +959,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let counters = Arc::new(CounterFile::open(&dir.path().join("r.ctr"), false).unwrap());
-        let region = Region::open(&dir.path().join("r"), counters.clone(), 0, 1, SMALL, false).unwrap();
+        let (region, _) = Region::open(&dir.path().join("r"), counters.clone(), 0, 1, SMALL, false).unwrap();
         let (mut at, mut next, mut refreshes) = (0, 0, 0);
         loop {
             assert!(Instant::now() < deadline, "the reader did not see every record");
@@ -902,15 +992,14 @@ mod tests {
         assert!(chunk_path(&base, counted).exists(), "the unpublished chunk was left behind");
 
         // a reader sees the published rows while the writer is gone
-        let other =
-            Region::open(&base, Arc::new(CounterFile::open(&dir.path().join("r.ctr"), false).unwrap()), 0, 1, SMALL, false).unwrap();
+        let other = reader(dir.path(), SMALL);
         assert_eq!(read_all(&other, other.refresh().unwrap()), (0..10).collect::<Vec<_>>());
 
-        let region = Region::open(&base, counters, 0, 1, SMALL, true).unwrap();
+        let (region, mut w) = open_writer(&base, counters);
         assert!(!chunk_path(&base, counted).exists(), "recovery deletes the unpublished chunk");
-        assert_eq!(region.written_len(), 10 * 1012);
-        region.append(&record(11, 20_000)).unwrap();
-        region.publish();
+        assert_eq!(w.written_len(), 10 * 1012);
+        w.append(&region, &record(11, 20_000)).unwrap();
+        w.publish(&region);
         let mut expected: Vec<u64> = (0..10).collect();
         expected.push(11);
         assert_eq!(other.refresh().unwrap(), region.published_len());

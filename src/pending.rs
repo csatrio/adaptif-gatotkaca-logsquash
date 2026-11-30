@@ -18,21 +18,22 @@ use crate::dataframe::{DataFrameOptions, Prepared, RowEncoder};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
 pub(crate) use crate::mapped::ChunkSizes;
-use crate::mapped::{CounterFile, Region, RegionView};
+use crate::mapped::{CounterFile, Region, RegionView, RegionWriter};
 use crate::query::RowSource;
 use crate::schema::Schema;
 use crate::segment::SegmentInput;
-use crate::sync::Unpoison;
+use crate::snapshot::SnapshotOption;
 use crate::types::Value;
 use crate::varint;
-use crate::words::{SharedWords, WordStore};
+use crate::words::{Words, WordsWriter};
 use bytes::BytesMut;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // Slots of the epoch header.
 const SUPERSEDED: usize = 0;
@@ -146,17 +147,10 @@ pub(crate) fn remove_epoch(dir: &Path, store_id: u128, number: u64) {
     }
 }
 
-/// Progress of the words region: what the writer wrote and published, or what a reader loaded.
-struct WordsProgress {
-    /// Words written to the region (writer; equals `published` for a reader).
-    written: u32,
-    /// Words published (writer) or loaded into the word store (reader and recovery).
-    published: u32,
-    /// Bytes of the region loaded into the word store.
-    loaded_bytes: u64,
-}
-
 /// The files of one epoch that are shared by all its frames: the header and the words region.
+///
+/// This is the part that readers share. The writer's side of the words region is the [`EpochWriter`] that
+/// [`Epoch::create`] and a writable [`Epoch::open`] return.
 pub(crate) struct Epoch {
     number: u64,
     dir: PathBuf,
@@ -167,13 +161,25 @@ pub(crate) struct Epoch {
     base_words: u32,
     sizes: ChunkSizes,
     writable: bool,
-    progress: Mutex<WordsProgress>,
+    /// Words of the region that are in the word store: published by the writer, or loaded by a reader or by recovery.
+    /// With `loaded_bytes`, it is stored only by a thread that holds the writer of the word store (`publish_words` in
+    /// a push, `load_words`), so the two change together for everyone who holds it; `has_new_words` reads one of them
+    /// without it, as a hint.
+    loaded_words: AtomicU32,
+    /// Bytes of the region that hold those words.
+    loaded_bytes: AtomicU64,
+}
+
+/// The writer of the words region of one epoch. One exists per writable epoch; the store keeps it in its writer state,
+/// behind the writer token.
+pub(crate) struct EpochWriter {
+    region: RegionWriter,
 }
 
 impl Epoch {
     /// Creates the empty epoch `number` (its header; regions get chunk files on first use). Leftover files of the same
     /// epoch (from a commit that failed before its manifest) are deleted first.
-    pub(crate) fn create(dir: &Path, store_id: u128, number: u64, base_words: u32, sizes: ChunkSizes) -> Result<Arc<Self>> {
+    pub(crate) fn create(dir: &Path, store_id: u128, number: u64, base_words: u32, sizes: ChunkSizes) -> Result<(Arc<Self>, EpochWriter)> {
         std::fs::create_dir_all(dir)?;
         let prefix = epoch_prefix(store_id, number);
         for entry in std::fs::read_dir(dir)?.flatten() {
@@ -183,10 +189,12 @@ impl Epoch {
             }
         }
         let header = Arc::new(CounterFile::create(&dir.join(format!("{prefix}.hdr")), HEADER_SLOTS)?);
-        Self::with_header(dir, prefix, number, header, base_words, sizes, true)
+        let (epoch, writer) = Self::with_header(dir, prefix, number, header, base_words, sizes, true)?;
+        Ok((epoch, writer.ok_or(Error::ReadOnly)?))
     }
 
-    /// Opens epoch `number`; `None` if its header does not exist (never created, or lost with a tmpfs directory).
+    /// Opens epoch `number`; `None` if its header does not exist (never created, or lost with a tmpfs directory). A
+    /// writable open returns the epoch's writer too.
     pub(crate) fn open(
         dir: &Path,
         store_id: u128,
@@ -194,7 +202,7 @@ impl Epoch {
         base_words: u32,
         sizes: ChunkSizes,
         writable: bool,
-    ) -> Result<Option<Arc<Self>>> {
+    ) -> Result<Option<(Arc<Self>, Option<EpochWriter>)>> {
         let prefix = epoch_prefix(store_id, number);
         let header = match CounterFile::open(&dir.join(format!("{prefix}.hdr")), writable) {
             Ok(header) => Arc::new(header),
@@ -215,9 +223,9 @@ impl Epoch {
         base_words: u32,
         sizes: ChunkSizes,
         writable: bool,
-    ) -> Result<Arc<Self>> {
-        let words = Region::open(&dir.join(format!("{prefix}.words")), header.clone(), WORDS_LEN, WORDS_CHUNKS, sizes, writable)?;
-        Ok(Arc::new(Self {
+    ) -> Result<(Arc<Self>, Option<EpochWriter>)> {
+        let (words, writer) = Region::open(&dir.join(format!("{prefix}.words")), header.clone(), WORDS_LEN, WORDS_CHUNKS, sizes, writable)?;
+        let epoch = Self {
             number,
             dir: dir.to_path_buf(),
             prefix,
@@ -226,8 +234,10 @@ impl Epoch {
             base_words,
             sizes,
             writable,
-            progress: Mutex::new(WordsProgress { written: 0, published: 0, loaded_bytes: 0 }),
-        }))
+            loaded_words: AtomicU32::new(0),
+            loaded_bytes: AtomicU64::new(0),
+        };
+        Ok((Arc::new(epoch), writer.map(|region| EpochWriter { region })))
     }
 
     /// The epoch number.
@@ -261,65 +271,76 @@ impl Epoch {
         self.header.store(NEXT, next);
     }
 
-    /// Writer: appends the words of `words` that are not in the region yet (unpublished until [`Epoch::publish_words`]).
-    fn mirror_words(&self, words: &WordStore) -> Result<()> {
-        let mut progress = self.progress.lock().or_poisoned()?;
+    /// Writer: appends the words of `words`, staged ones included, that are not in the region yet (unpublished until
+    /// [`Epoch::publish_words`]). Returns how many words of the region `words` then holds.
+    fn mirror_words(&self, writer: &mut EpochWriter, words: &WordsWriter<'_>) -> Result<u32> {
+        let mut written = self.loaded_words.load(Ordering::Relaxed);
         let mut buf = BytesMut::new();
-        while self.base_words + progress.written < words.word_count() {
-            let word = words.get(self.base_words + progress.written).ok_or(Error::Corrupt("missing word"))?;
+        while self.base_words + written < words.word_count() {
+            let word = words.get(self.base_words + written).ok_or(Error::Corrupt("missing word"))?;
             buf.clear();
             varint::put(&mut buf, word.len() as u64);
             buf.extend_from_slice(word.as_bytes());
-            self.words.append(&buf)?;
-            progress.written += 1;
+            writer.region.append(&self.words, &buf)?;
+            written += 1;
         }
-        Ok(())
+        Ok(written)
     }
 
-    fn publish_words(&self) {
-        let mut progress = self.progress.lock().ignore_poison();
-        self.words.publish();
-        progress.published = progress.written;
-        progress.loaded_bytes = self.words.written_len();
+    /// Writer: publishes the words appended by [`Epoch::mirror_words`], which returned `written`. The caller holds the
+    /// writer of the word store (see `loaded_words`).
+    fn publish_words(&self, writer: &mut EpochWriter, written: u32) {
+        writer.region.publish(&self.words);
+        self.loaded_words.store(written, Ordering::Relaxed);
+        self.loaded_bytes.store(writer.region.written_len(), Ordering::Release);
     }
 
-    fn rollback_words(&self) -> Result<()> {
-        let mut progress = self.progress.lock().or_poisoned()?;
-        progress.written = progress.published;
-        self.words.rollback()
+    fn rollback_words(&self, writer: &mut EpochWriter) -> Result<()> {
+        writer.region.rollback(&self.words)
     }
 
     /// Whether the region has published words that were not loaded yet (a cheap check before taking the word store).
     pub(crate) fn has_new_words(&self) -> bool {
-        self.words.published_len() > self.progress.lock().ignore_poison().loaded_bytes
+        self.words.published_len() > self.loaded_bytes.load(Ordering::Acquire)
     }
 
-    /// Adds the published words that are not in `words` yet, with the ordinals the writer gave them (readers, and the
-    /// writer when it recovers). `words` must hold exactly the words before them.
-    pub(crate) fn load_words(&self, words: &mut WordStore) -> Result<()> {
-        let mut progress = self.progress.lock().or_poisoned()?;
+    /// Adds the published words that are not in the word store yet, with the ordinals the writer gave them, and
+    /// publishes them there (readers, and the writer when it recovers). The store must hold exactly the words before
+    /// them, and `words` nothing staged. The `&mut WordsWriter` is the lock of the word store, which is what
+    /// serializes the callers (see `loaded_words`).
+    pub(crate) fn load_words(&self, words: &mut WordsWriter<'_>) -> Result<()> {
         let len = self.words.refresh()?;
-        if progress.loaded_bytes >= len {
+        let mut loaded_bytes = self.loaded_bytes.load(Ordering::Relaxed);
+        if loaded_bytes >= len {
             return Ok(());
         }
-        if words.word_count() != self.base_words + progress.published {
+        let mut loaded_words = self.loaded_words.load(Ordering::Relaxed);
+        if words.word_count() != self.base_words + loaded_words {
             return Err(Error::Corrupt("the word store and the pending words disagree"));
         }
         let view = self.words.view(len);
-        while progress.loaded_bytes < view.len() {
-            let slice = view.slice_from(progress.loaded_bytes)?;
-            let mut pos = 0;
-            let n = varint::get(slice, &mut pos)? as usize;
-            let bytes = slice.get(pos..pos + n).ok_or(Error::Corrupt("pending word length"))?;
-            let word = std::str::from_utf8(bytes).map_err(|_| Error::Corrupt("pending word is not UTF-8"))?;
-            if words.intern(word)? != self.base_words + progress.published {
-                return Err(Error::Corrupt("pending word ordinal"));
+        let mut load = || -> Result<()> {
+            while loaded_bytes < view.len() {
+                let slice = view.slice_from(loaded_bytes)?;
+                let mut pos = 0;
+                let n = varint::get(slice, &mut pos)? as usize;
+                let bytes = slice.get(pos..pos + n).ok_or(Error::Corrupt("pending word length"))?;
+                let word = std::str::from_utf8(bytes).map_err(|_| Error::Corrupt("pending word is not UTF-8"))?;
+                if words.intern(word)? != self.base_words + loaded_words {
+                    return Err(Error::Corrupt("pending word ordinal"));
+                }
+                loaded_bytes += (pos + n) as u64;
+                loaded_words += 1;
             }
-            progress.loaded_bytes += (pos + n) as u64;
-            progress.published += 1;
-            progress.written = progress.published;
-        }
-        Ok(())
+            Ok(())
+        };
+        let loaded = load();
+        // Also after an error: the words before it are right, and the counts must say what the store holds. The words
+        // first, so that a reader that sees the count finds them.
+        words.publish();
+        self.loaded_words.store(loaded_words, Ordering::Relaxed);
+        self.loaded_bytes.store(loaded_bytes, Ordering::Release);
+        loaded
     }
 
     fn frame_paths(&self, id: usize) -> (PathBuf, PathBuf, PathBuf) {
@@ -332,15 +353,16 @@ impl Epoch {
         (with(".ctr"), with(".cells"), with(".rheap"))
     }
 
-    /// Opens the buffer of frame `id` in this epoch. A writer creates its files if they are missing and recovers the
-    /// published rows (14.8); a reader gets `None` when the files do not exist (yet).
+    /// Opens the buffer of frame `id` in this epoch. A writer creates its files if they are missing, recovers the
+    /// published rows (14.8) and gets the buffer's [`FrameWriter`]; a reader gets `None` when the files do not exist
+    /// (yet).
     pub(crate) fn open_frame(
         self: &Arc<Self>,
         id: usize,
         schema: Arc<Schema>,
-        words: &SharedWords,
+        words: &Arc<Words>,
         options: &DataFrameOptions,
-    ) -> Result<Option<MappedFrame>> {
+    ) -> Result<Option<(MappedFrame, Option<FrameWriter>)>> {
         let (ctr, cells_base, rheap_base) = self.frame_paths(id);
         let counters = match CounterFile::open(&ctr, self.writable) {
             Ok(counters) => Arc::new(counters),
@@ -355,15 +377,27 @@ impl Epoch {
         if counters.slots() < FRAME_SLOTS {
             return Err(Error::Corrupt("frame counter slot count"));
         }
-        let cells = Region::open(&cells_base, counters.clone(), CELLS_LEN, CELLS_CHUNKS, self.sizes, self.writable)?;
-        let rheap = Region::open(&rheap_base, counters.clone(), RHEAP_LEN, RHEAP_CHUNKS, self.sizes, self.writable)?;
+        let (cells, cells_writer) = Region::open(&cells_base, counters.clone(), CELLS_LEN, CELLS_CHUNKS, self.sizes, self.writable)?;
+        let (rheap, rheap_writer) = Region::open(&rheap_base, counters.clone(), RHEAP_LEN, RHEAP_CHUNKS, self.sizes, self.writable)?;
         let columns = schema.len();
-        let mut frame = MappedFrame { epoch: self.clone(), columns, stride: stride(columns), counters, cells, rheap, writer: None };
-        if self.writable {
-            let writer = frame.recover(RowEncoder::new(schema, words.clone(), options.tokenizer.clone()), options)?;
-            frame.writer = Some(Mutex::new(writer));
-        }
-        Ok(Some(frame))
+        let frame = MappedFrame {
+            epoch: self.clone(),
+            columns,
+            stride: stride(columns),
+            counters,
+            cells,
+            rheap,
+            frozen_blocks: SnapshotOption::empty(),
+        };
+        let writer = match (cells_writer, rheap_writer) {
+            (Some(cells), Some(rheap)) => {
+                let encoder = RowEncoder::new(schema, words.clone(), options.tokenizer.clone());
+                let state = frame.recover(encoder.schema(), options)?;
+                Some(FrameWriter { encoder, state, entries: BytesMut::new(), prepared: Vec::new(), row: Vec::new(), cells, rheap })
+            }
+            _ => None,
+        };
+        Ok(Some((frame, writer)))
     }
 }
 
@@ -377,15 +411,21 @@ struct EntryState {
     added: Vec<u64>,
 }
 
-struct FrameWriter {
+/// The writer of the buffer of one frame in one epoch: the row encoder, the dedup and block state, and the writers of
+/// the two regions. One exists per writable buffer ([`Epoch::open_frame`]); the store keeps it in its writer state,
+/// behind the writer token, and hands it to [`MappedFrame::push_row`].
+pub(crate) struct FrameWriter {
     encoder: RowEncoder,
     state: EntryState,
     entries: BytesMut,
     prepared: Vec<Prepared>,
     row: Vec<u8>,
+    cells: RegionWriter,
+    rheap: RegionWriter,
 }
 
-/// The pending rows of one frame in one epoch.
+/// The pending rows of one frame in one epoch: the part that readers share. A writable buffer is written through its
+/// [`FrameWriter`].
 pub(crate) struct MappedFrame {
     epoch: Arc<Epoch>,
     columns: usize,
@@ -393,14 +433,17 @@ pub(crate) struct MappedFrame {
     counters: Arc<CounterFile>,
     cells: Region,
     rheap: Region,
-    writer: Option<Mutex<FrameWriter>>,
+    /// The row-heap block starts of the whole buffer, from which its segment is written. Stored by
+    /// [`MappedFrame::freeze`], under the writer token, when a commit takes the buffer over: it gets no more rows
+    /// after that (a seal that fails gives it rows again; the next freeze stores the starts again).
+    frozen_blocks: SnapshotOption<Vec<u64>>,
 }
 
 impl MappedFrame {
     /// Rebuilds the dedup map and the row-heap block starts from the published rows (DESIGN.md 14.8): the distinct
     /// row-heap offsets of all cells, in ascending order, are exactly the entry starts, because entries are appended back
     /// to back and every published entry belongs to a published row.
-    fn recover(&self, encoder: RowEncoder, options: &DataFrameOptions) -> Result<FrameWriter> {
+    fn recover(&self, schema: &Schema, options: &DataFrameOptions) -> Result<EntryState> {
         let mut state = EntryState {
             dedup: HashMap::new(),
             dedup_entries: options.dedup_entries,
@@ -411,7 +454,6 @@ impl MappedFrame {
         let rows = self.published_rows()?;
         if rows > 0 {
             let source = self.source(rows)?;
-            let schema = encoder.schema();
             let mut starts: Vec<(u64, bool)> = Vec::new();
             for row in 0..rows {
                 for (column, col) in schema.columns().iter().enumerate() {
@@ -442,7 +484,7 @@ impl MappedFrame {
                 }
             }
         }
-        Ok(FrameWriter { encoder, state, entries: BytesMut::new(), prepared: Vec::new(), row: Vec::new() })
+        Ok(state)
     }
 
     /// Published rows, after mapping any new chunks (readers).
@@ -471,52 +513,73 @@ impl MappedFrame {
         self.rheap.refresh()?;
         let rheap = self.rheap.view(u64::MAX);
         let rows = cells.len() / self.stride;
-        Ok(MappedSource { cells, rheap, rows, columns: self.columns, stride: self.stride, block_starts: Vec::new() })
+        Ok(MappedSource { cells, rheap, rows, columns: self.columns, stride: self.stride, block_starts: None })
     }
 
-    /// Writer: a source over every row with the row-heap block starts, to write a segment from.
+    /// Writer: a commit takes this buffer over. Keeps the row-heap block starts of `writer` (this buffer's), which
+    /// [`MappedFrame::segment_source`] needs; the caller holds the writer token, so no row is being pushed.
+    pub(crate) fn freeze(&self, writer: &FrameWriter) {
+        debug_assert!(writer.rheap.belongs_to(&self.rheap), "the writer of another buffer");
+        self.frozen_blocks.store(writer.state.block_starts.clone());
+    }
+
+    /// Writer: a source over every row with the row-heap block starts, to write a segment from. The buffer must have
+    /// been frozen ([`MappedFrame::freeze`]); a buffer without a writer (of a read-only store) never is.
     pub(crate) fn segment_source(&self) -> Result<MappedSource> {
-        let writer = self.writer.as_ref().ok_or(Error::ReadOnly)?.lock().or_poisoned()?;
+        let blocks = self.frozen_blocks.load().ok_or(Error::ReadOnly)?;
         let rows = self.published_rows()?;
         let mut source = self.source(rows)?;
-        source.block_starts = writer.state.block_starts.clone();
+        source.block_starts = Some(blocks);
         Ok(source)
     }
 
     /// Appends a row and publishes it; returns its number in this buffer. On an error nothing is published and every
-    /// in-memory structure is as before (the row is atomic, as in [`crate::DataFrame::push_row`]).
-    pub(crate) fn push_row(&self, row: &[Value<'_>]) -> Result<u64> {
-        let mut guard = self.writer.as_ref().ok_or(Error::ReadOnly)?.lock().or_poisoned()?;
-        let FrameWriter { encoder, state, entries, prepared, row: bytes } = &mut *guard;
-        let mut words = encoder.words().write().or_poisoned()?;
-        let checkpoint = words.checkpoint();
+    /// in-memory structure is as before (the row is atomic, as in [`crate::DataFrame::push_row`]). `writer` and `epoch`
+    /// are the writers of this buffer and of its epoch (a writer of another buffer is refused by its regions).
+    pub(crate) fn push_row(&self, writer: &mut FrameWriter, epoch: &mut EpochWriter, row: &[Value<'_>]) -> Result<u64> {
+        let FrameWriter { encoder, state, entries, prepared, row: bytes, cells, rheap } = writer;
+        // The new words of the row are staged in the writer of the word store and mirrored into the words region; both
+        // are published below, before the row. Any failure discards them.
+        let mut words = encoder.words().writer()?;
         encoder.prepare_row(&mut words, row, entries, prepared)?;
         let blocks = state.block_starts.len();
         state.added.clear();
-        let written = self.write_row(state, entries, prepared, bytes).and_then(|()| self.epoch.mirror_words(&words));
-        if let Err(e) = written {
-            let _ = self.cells.rollback();
-            let _ = self.rheap.rollback();
-            let _ = self.epoch.rollback_words();
-            for key in state.added.drain(..) {
-                state.dedup.remove(&key);
+        let written = self.write_row(state, (cells, rheap), entries, prepared, bytes).and_then(|()| self.epoch.mirror_words(epoch, &words));
+        let mirrored = match written {
+            Ok(mirrored) => mirrored,
+            Err(e) => {
+                let _ = cells.rollback(&self.cells);
+                let _ = rheap.rollback(&self.rheap);
+                let _ = self.epoch.rollback_words(epoch);
+                for key in state.added.drain(..) {
+                    state.dedup.remove(&key);
+                }
+                state.block_starts.truncate(blocks);
+                words.discard();
+                return Err(e);
             }
-            state.block_starts.truncate(blocks);
-            words.rollback(checkpoint);
-            return Err(e);
-        }
+        };
         let number = self.cells.published_len() / self.stride;
         if number == 0 && self.counters.load(FIRST_PUSH) == 0 {
             self.counters.store(FIRST_PUSH, now_unix_ms().max(1));
         }
-        // the commit point of the row is the cells length, stored last
-        self.epoch.publish_words();
-        self.rheap.publish();
-        self.cells.publish();
+        // The words first (in this process, then in the region for the others): a reader that sees the row finds its
+        // words. The commit point of the row is the cells length, stored last.
+        words.publish();
+        self.epoch.publish_words(epoch, mirrored);
+        rheap.publish(&self.rheap);
+        cells.publish(&self.cells);
         Ok(number)
     }
 
-    fn write_row(&self, state: &mut EntryState, entries: &[u8], prepared: &[Prepared], row: &mut Vec<u8>) -> Result<()> {
+    fn write_row(
+        &self,
+        state: &mut EntryState,
+        (cells, rheap): (&mut RegionWriter, &mut RegionWriter),
+        entries: &[u8],
+        prepared: &[Prepared],
+        row: &mut Vec<u8>,
+    ) -> Result<()> {
         row.clear();
         row.resize(self.stride as usize, 0);
         let bits = self.columns * 8;
@@ -524,33 +587,33 @@ impl MappedFrame {
             let (cell, null) = match *p {
                 Prepared::Cell(Some(cell)) => (cell, false),
                 Prepared::Cell(None) | Prepared::Null => (0, true),
-                Prepared::Entry { start, end, dedup } => (self.store_entry(state, &entries[start..end], dedup)? + 1, false),
+                Prepared::Entry { start, end, dedup } => (self.store_entry(state, rheap, &entries[start..end], dedup)? + 1, false),
             };
             row[column * 8..column * 8 + 8].copy_from_slice(&cell.to_le_bytes());
             if null {
                 row[bits + column / 8] |= 1 << (column % 8);
             }
         }
-        self.cells.append(row)?;
+        cells.append(&self.cells, row)?;
         Ok(())
     }
 
     /// Appends an entry to the row heap (or reuses an identical earlier one when `remember` is set), with the same rules
     /// as the in-memory buffer, so the segment is the same.
-    fn store_entry(&self, state: &mut EntryState, bytes: &[u8], remember: bool) -> Result<u64> {
+    fn store_entry(&self, state: &mut EntryState, rheap: &mut RegionWriter, bytes: &[u8], remember: bool) -> Result<u64> {
         let key = remember.then(|| xxh3(bytes, 0));
         if let Some(key) = key {
             if let Some(&(offset, len)) = state.dedup.get(&key) {
-                if len as usize == bytes.len() && self.rheap.written_eq(offset, bytes) {
+                if len as usize == bytes.len() && rheap.written_eq(&self.rheap, offset, bytes) {
                     return Ok(offset);
                 }
             }
         }
-        let offset = self.rheap.written_len();
+        let offset = rheap.written_len();
         if state.block_starts.last().is_none_or(|&last| offset - last >= state.block_bytes) {
             state.block_starts.push(offset);
         }
-        self.rheap.append(bytes)?;
+        rheap.append(&self.rheap, bytes)?;
         if let Some(key) = key {
             if state.dedup.len() < state.dedup_entries {
                 if let Entry::Vacant(slot) = state.dedup.entry(key) {
@@ -571,7 +634,7 @@ pub(crate) struct MappedSource {
     columns: usize,
     stride: u64,
     /// Row-heap block starts (only for writing a segment).
-    block_starts: Vec<u64>,
+    block_starts: Option<Arc<Vec<u64>>>,
 }
 
 impl RowSource for MappedSource {
@@ -592,7 +655,7 @@ impl RowSource for MappedSource {
         Ok((cell, null))
     }
 
-    fn with_entry(&self, cell: u64, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         f(self.rheap.slice_from(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?)
     }
 
@@ -622,12 +685,13 @@ impl SegmentInput for MappedSource {
     }
 
     fn heap_blocks(&self) -> usize {
-        self.block_starts.len()
+        self.block_starts.as_ref().map_or(0, |starts| starts.len())
     }
 
     fn heap_block(&self, index: usize) -> Result<(u64, Cow<'_, [u8]>)> {
-        let start = self.block_starts[index];
-        let end = self.block_starts.get(index + 1).copied().unwrap_or(self.rheap.len());
+        let starts = self.block_starts.as_deref().ok_or(Error::Corrupt("row heap block of a buffer that is not frozen"))?;
+        let start = *starts.get(index).ok_or(Error::Corrupt("row heap block index"))?;
+        let end = starts.get(index + 1).copied().unwrap_or(self.rheap.len());
         Ok((start, self.rheap.range(start, end)?))
     }
 }

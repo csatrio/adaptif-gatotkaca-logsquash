@@ -7,7 +7,7 @@ use crate::query::RowSource;
 use crate::schema::Schema;
 use crate::segment::SegmentInput;
 use crate::types::Value;
-use crate::words::{SharedWords, WordStore};
+use crate::words::{Words, WordsWriter};
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
@@ -42,13 +42,26 @@ fn unsupported() -> Error {
 
 pub(crate) enum Epoch {}
 
+/// The writer of an epoch's words region (see the `pending` module); there is none without the `mmap` feature.
+pub(crate) enum EpochWriter {}
+
+/// The writer of a mapped buffer (see the `pending` module); there is none without the `mmap` feature.
+pub(crate) enum FrameWriter {}
+
 impl Epoch {
-    pub(crate) fn create(_: &Path, _: u128, _: u64, _: u32, _: ChunkSizes) -> Result<Arc<Self>> {
+    pub(crate) fn create(_: &Path, _: u128, _: u64, _: u32, _: ChunkSizes) -> Result<(Arc<Self>, EpochWriter)> {
         Err(unsupported())
     }
 
     /// Readers see no pending rows; a writer cannot recover them.
-    pub(crate) fn open(_: &Path, _: u128, _: u64, _: u32, _: ChunkSizes, writable: bool) -> Result<Option<Arc<Self>>> {
+    pub(crate) fn open(
+        _: &Path,
+        _: u128,
+        _: u64,
+        _: u32,
+        _: ChunkSizes,
+        writable: bool,
+    ) -> Result<Option<(Arc<Self>, Option<EpochWriter>)>> {
         if writable { Err(unsupported()) } else { Ok(None) }
     }
 
@@ -80,7 +93,7 @@ impl Epoch {
         match *self {}
     }
 
-    pub(crate) fn load_words(&self, _: &mut WordStore) -> Result<()> {
+    pub(crate) fn load_words(&self, _: &mut WordsWriter<'_>) -> Result<()> {
         match *self {}
     }
 
@@ -88,9 +101,9 @@ impl Epoch {
         self: &Arc<Self>,
         _: usize,
         _: Arc<Schema>,
-        _: &SharedWords,
+        _: &Arc<Words>,
         _: &DataFrameOptions,
-    ) -> Result<Option<MappedFrame>> {
+    ) -> Result<Option<(MappedFrame, Option<FrameWriter>)>> {
         match **self {}
     }
 }
@@ -118,7 +131,11 @@ impl MappedFrame {
         match *self {}
     }
 
-    pub(crate) fn push_row(&self, _: &[Value<'_>]) -> Result<u64> {
+    pub(crate) fn freeze(&self, _: &FrameWriter) {
+        match *self {}
+    }
+
+    pub(crate) fn push_row(&self, _: &mut FrameWriter, _: &mut EpochWriter, _: &[Value<'_>]) -> Result<u64> {
         match *self {}
     }
 }
@@ -134,7 +151,7 @@ impl RowSource for MappedSource {
         match *self {}
     }
 
-    fn with_entry(&self, _: u64, _: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    fn with_entry(&self, _: u64, _: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         match *self {}
     }
 

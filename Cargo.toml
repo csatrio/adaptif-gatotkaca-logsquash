@@ -15,6 +15,7 @@ categories = ["compression", "database-implementations", "data-structures"]
 include = ["src/**", "examples/**", "benches/**", "Cargo.toml", "/README.md", "AGENTS.md", "CHANGELOG.md", "DESIGN.md", "LICENSE-*"]
 
 [dependencies]
+arc-swap = "1.9"
 base64 = "0.23.1"
 bytes = "1.12.2"
 caseless = "0.2.2"
@@ -27,7 +28,7 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zstd = "0.14.4"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", features = ["fs"] }
+nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 criterion = "0.7.0"

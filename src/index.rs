@@ -15,7 +15,8 @@
 //! | posting lists | u64 xxh3 checksum of everything before it
 //! ```
 //! Files are read through [`FileBytes`] (memory-mapped), so a lookup touches only the pages it needs. The checksum is
-//! only checked by [`SegmentIndex::verify`], not on every open, to keep opening lazy.
+//! only checked by [`SegmentIndex::verify`], not on every open, to keep opening lazy. This module builds the bytes of
+//! the files and does not write them: the store does, through its file system (see [`crate::fs`]).
 //!
 //! Optionally the whole file is stored zstd-compressed (`"LSQIDXZ1" | u32 raw length | zstd bytes`), which is roughly
 //! 2.7 times smaller; such a file is decompressed into memory when it is opened instead of being mapped.
@@ -24,15 +25,13 @@ use crate::codec::{Reader, Writer};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
 use crate::filebytes::FileBytes;
-use crate::heap::Heap;
 use crate::query::RowSource;
 use crate::schema::Schema;
 use crate::tokenizer::{Symbol, decode_with, symbols};
 use crate::types::ColumnType;
 use crate::varint;
-use crate::words::WordStore;
+use crate::words::Words;
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
 use std::path::Path;
 
 pub(crate) const KIND_WORD: u8 = 0;
@@ -47,25 +46,6 @@ const DIR_ENTRY: usize = 8 + 8 + 4;
 /// Hash of the case-folded word (full Unicode case folding).
 pub(crate) fn fold_hash(word: &str) -> u64 {
     xxh3(caseless::default_case_fold_str(word).as_bytes(), 0)
-}
-
-/// Writes `bytes` to `<path>.tmp`, syncs it and renames it to `path`, so a crash never leaves a half-written `path`.
-pub(crate) fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
-    write_new_file(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-/// Writes `bytes` to a new file and syncs it.
-pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
 }
 
 /// What an index needs to know about one distinct string entry.
@@ -92,28 +72,8 @@ pub(crate) fn compress_index(raw: &[u8], level: i32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The word store an index build reads: borrowed for the whole build, or a shared one locked again for each entry, so a
-/// commit that builds an index does not hold up the inserts that add words meanwhile (DESIGN.md 14.17). The words a build
-/// needs are older than the rows it indexes and never change.
-pub(crate) trait WordSource<H: Heap> {
-    fn with_words<R>(&self, f: impl FnOnce(&WordStore<H>) -> Result<R>) -> Result<R>;
-}
-
-impl<H: Heap> WordSource<H> for WordStore<H> {
-    fn with_words<R>(&self, f: impl FnOnce(&WordStore<H>) -> Result<R>) -> Result<R> {
-        f(self)
-    }
-}
-
-impl<H: Heap> WordSource<H> for std::sync::RwLock<WordStore<H>> {
-    fn with_words<R>(&self, f: impl FnOnce(&WordStore<H>) -> Result<R>) -> Result<R> {
-        use crate::sync::Unpoison;
-        f(&*self.read().or_poisoned()?)
-    }
-}
-
 /// Builds the index file of a segment from its rows, wherever they are (the buffer they are written from, or a written segment).
-pub(crate) fn build_index<H: Heap>(src: &dyn RowSource, schema: &Schema, words: &impl WordSource<H>) -> Result<Vec<u8>> {
+pub(crate) fn build_index(src: &impl RowSource, schema: &Schema, words: &Words) -> Result<Vec<u8>> {
     let mut tables: Vec<(u32, u8, BTreeMap<u64, Vec<u32>>)> = Vec::new();
     let mut fold_of: HashMap<u32, u64> = HashMap::new();
     for (c, column) in schema.columns().iter().enumerate() {
@@ -137,7 +97,7 @@ pub(crate) fn build_index<H: Heap>(src: &dyn RowSource, schema: &Schema, words: 
             }
             if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(cell) {
                 let mut info = EntryInfo::default();
-                src.with_entry(cell, &mut |tail| {
+                src.with_entry(cell, |tail| {
                     if want_words || want_fold {
                         info.ordinals =
                             symbols(tail)?.into_iter().filter_map(|s| if let Symbol::Word(o) = s { Some(o) } else { None }).collect();
@@ -147,22 +107,20 @@ pub(crate) fn build_index<H: Heap>(src: &dyn RowSource, schema: &Schema, words: 
                     if !(want_fold || want_equal) {
                         return Ok(());
                     }
-                    words.with_words(|words| {
-                        if want_fold {
-                            for &ordinal in &info.ordinals {
-                                let word = words.get(ordinal).ok_or(Error::Corrupt("unknown word ordinal"))?;
-                                info.folds.push(*fold_of.entry(ordinal).or_insert_with(|| fold_hash(word)));
-                            }
-                            info.folds.sort_unstable();
-                            info.folds.dedup();
+                    if want_fold {
+                        for &ordinal in &info.ordinals {
+                            let word = words.get(ordinal).ok_or(Error::Corrupt("unknown word ordinal"))?;
+                            info.folds.push(*fold_of.entry(ordinal).or_insert_with(|| fold_hash(word)));
                         }
-                        if want_equal {
-                            let mut text = Vec::new();
-                            decode_with(words, tail, &mut text)?;
-                            info.text_hash = xxh3(&text, 0);
-                        }
-                        Ok(())
-                    })
+                        info.folds.sort_unstable();
+                        info.folds.dedup();
+                    }
+                    if want_equal {
+                        let mut text = Vec::new();
+                        decode_with(words, tail, &mut text)?;
+                        info.text_hash = xxh3(&text, 0);
+                    }
+                    Ok(())
                 })?;
                 slot.insert(info);
             }
@@ -337,8 +295,8 @@ pub(crate) struct WordTable {
 const WORD_MAGIC: &[u8; 8] = b"LSQWRD01";
 
 impl WordTable {
-    /// Writes the table for all words of `words`.
-    pub(crate) fn write<H: Heap>(path: &Path, words: &WordStore<H>) -> Result<()> {
+    /// The bytes of the table file for all words of `words`.
+    pub(crate) fn encode(words: &Words) -> Vec<u8> {
         let mut ordinals: Vec<u32> = (0..words.word_count()).collect();
         ordinals.sort_by(|&a, &b| words.get(a).map(str::as_bytes).cmp(&words.get(b).map(str::as_bytes)));
         let mut out = Vec::with_capacity(12 + 4 * ordinals.len() + 8);
@@ -347,7 +305,7 @@ impl WordTable {
         ordinals.iter().for_each(|o| out.extend_from_slice(&o.to_le_bytes()));
         let checksum = xxh3(&out, 0);
         out.extend_from_slice(&checksum.to_le_bytes());
-        write_new_file(path, &out)
+        out
     }
 
     pub(crate) fn open(path: &Path) -> Result<Self> {
@@ -364,7 +322,7 @@ impl WordTable {
     }
 
     /// Index of the first entry whose word is not below `key`.
-    fn lower_bound<H: Heap>(&self, words: &WordStore<H>, key: &[u8]) -> usize {
+    fn lower_bound(&self, words: &Words, key: &[u8]) -> usize {
         let (mut lo, mut hi) = (0, self.count);
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -378,13 +336,13 @@ impl WordTable {
     }
 
     /// The ordinal of `word`.
-    pub(crate) fn lookup<H: Heap>(&self, words: &WordStore<H>, word: &str) -> Option<u32> {
+    pub(crate) fn lookup(&self, words: &Words, word: &str) -> Option<u32> {
         let i = self.lower_bound(words, word.as_bytes());
         (i < self.count).then(|| self.ordinal_at(i)).filter(|&o| words.get(o) == Some(word))
     }
 
     /// Up to `limit` words starting with `prefix`, in byte order.
-    pub(crate) fn prefix<H: Heap>(&self, words: &WordStore<H>, prefix: &str, limit: usize) -> Vec<String> {
+    pub(crate) fn prefix(&self, words: &Words, prefix: &str, limit: usize) -> Vec<String> {
         let start = self.lower_bound(words, prefix.as_bytes());
         (start..self.count)
             .filter_map(|i| words.get(self.ordinal_at(i)))
@@ -408,15 +366,13 @@ mod tests {
     use super::*;
     use crate::cell;
     use crate::dataframe::DataFrame;
-    use crate::dictionary::Dictionary;
-    use crate::heap::MemHeap;
     use crate::query::BufferSource;
     use crate::schema::Column;
     use crate::types::Value;
-    use crate::words::SharedWords;
+    use std::sync::Arc;
 
-    fn shared() -> SharedWords {
-        WordStore::new(MemHeap::new(), Dictionary::new(1 << 20)).into_shared()
+    fn shared() -> Arc<Words> {
+        Words::new(1 << 20)
     }
 
     fn schema() -> Schema {
@@ -428,7 +384,7 @@ mod tests {
         .unwrap()
     }
 
-    fn frame(shared: &SharedWords) -> DataFrame {
+    fn frame(shared: &Arc<Words>) -> DataFrame {
         let frame = DataFrame::new(schema(), shared.clone());
         for i in 0..50i64 {
             let msg = format!("Error code {} in Module{}", i % 3, i % 4);
@@ -438,9 +394,8 @@ mod tests {
         frame
     }
 
-    fn built(frame: &DataFrame, shared: &SharedWords) -> SegmentIndex {
-        let words = shared.read().unwrap();
-        SegmentIndex::from_vec(frame.with_inner(|i| build_index(&BufferSource::all(i), frame.schema(), &*words)).unwrap()).unwrap()
+    fn built(frame: &DataFrame, shared: &Arc<Words>) -> SegmentIndex {
+        SegmentIndex::from_vec(frame.with_inner(|i| build_index(&BufferSource::all(i), frame.schema(), shared)).unwrap()).unwrap()
     }
 
     #[test]
@@ -453,7 +408,7 @@ mod tests {
         assert!(!index.has(2, KIND_WORD) && !index.has(0, KIND_WORD));
 
         let expect = |pred: &dyn Fn(i64) -> bool| (0..50i64).filter(|&i| pred(i)).map(|i| i as u32).collect::<Vec<_>>();
-        let words = shared.read().unwrap();
+        let words = &shared;
         let ordinal = |w: &str| u64::from(words.lookup(w).unwrap());
         assert_eq!(index.postings(1, KIND_WORD, ordinal("Error")).unwrap().unwrap(), expect(&|i| i % 7 != 0));
         assert_eq!(index.postings(1, KIND_WORD, ordinal("Module2")).unwrap().unwrap(), expect(&|i| i % 7 != 0 && i % 4 == 2));
@@ -470,11 +425,11 @@ mod tests {
     fn files_round_trip_and_damage_is_detected() {
         let shared = shared();
         let frame = frame(&shared);
-        let words = shared.read().unwrap();
+        let words = &shared;
         let bytes = frame.with_inner(|i| build_index(&BufferSource::all(i), frame.schema(), &*words)).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.idx");
-        write_new_file(&path, &bytes).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
         let index = SegmentIndex::open(&path).unwrap();
         index.verify().unwrap();
         assert!(index.postings(0, KIND_EQUAL, cell::from_signed(0)).unwrap().is_some());
@@ -499,13 +454,13 @@ mod tests {
     fn compressed_index_files_open_like_plain_ones() {
         let shared = shared();
         let frame = frame(&shared);
-        let words = shared.read().unwrap();
+        let words = &shared;
         let raw = frame.with_inner(|i| build_index(&BufferSource::all(i), frame.schema(), &*words)).unwrap();
         let packed = compress_index(&raw, 3).unwrap();
         assert!(packed.len() < raw.len());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("z.idx");
-        write_new_file(&path, &packed).unwrap();
+        std::fs::write(&path, &packed).unwrap();
         let index = SegmentIndex::open(&path).unwrap();
         index.verify().unwrap();
         let plain = SegmentIndex::from_vec(raw).unwrap();
@@ -520,21 +475,24 @@ mod tests {
     #[test]
     fn word_table_looks_up_words_and_prefixes() {
         let shared = shared();
-        let mut store = shared.write().unwrap();
+        let mut writer = shared.writer().unwrap();
         for w in ["banana", "apple", "applesauce", "Apple", "cherry", "app", "zebra"] {
-            store.intern(w).unwrap();
+            writer.intern(w).unwrap();
         }
+        writer.publish();
+        drop(writer);
+        let store = &shared;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("words.idx");
-        WordTable::write(&path, &store).unwrap();
+        std::fs::write(&path, WordTable::encode(store)).unwrap();
         let table = WordTable::open(&path).unwrap();
         table.verify().unwrap();
-        assert_eq!(table.lookup(&store, "cherry"), store.lookup("cherry"));
-        assert_eq!(table.lookup(&store, "cherries"), None);
-        assert_eq!(table.prefix(&store, "app", 10), ["app", "apple", "applesauce"]);
-        assert_eq!(table.prefix(&store, "app", 2), ["app", "apple"]);
-        assert_eq!(table.prefix(&store, "", 100).len(), 7);
-        assert!(table.prefix(&store, "q", 5).is_empty());
+        assert_eq!(table.lookup(store, "cherry"), store.lookup("cherry"));
+        assert_eq!(table.lookup(store, "cherries"), None);
+        assert_eq!(table.prefix(store, "app", 10), ["app", "apple", "applesauce"]);
+        assert_eq!(table.prefix(store, "app", 2), ["app", "apple"]);
+        assert_eq!(table.prefix(store, "", 100).len(), 7);
+        assert!(table.prefix(store, "q", 5).is_empty());
         std::fs::write(&path, b"junk").unwrap();
         assert!(WordTable::open(&path).is_err());
     }

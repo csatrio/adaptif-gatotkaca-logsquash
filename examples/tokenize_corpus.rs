@@ -7,7 +7,8 @@
 //! `zstd(row heap) + zstd(heap) + 8-byte cells`, the layout planned for the first file format.
 
 use adaptif_gatotkaca_logsquash::{
-    DefaultSplitter, Dictionary, Error, JsonEscapeSplitter, MemHeap, Splitter, StreamStats, Tokenizer, TokenizerOptions, WordStore, analyze,
+    DefaultSplitter, ENTRY_COST_BYTES, Error, JsonEscapeSplitter, Splitter, StreamStats, Tokenizer, TokenizerOptions, Words, analyze,
+    varint,
 };
 use bytes::BytesMut;
 use serde_json::Value;
@@ -16,6 +17,16 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 const COLUMNS: u64 = 12;
+
+/// The words as they are stored in the word heap of a folder: `[varint length][bytes]` per word, in ordinal order.
+fn heap_bytes(words: &Words) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.byte_len() as usize);
+    for word in (0..words.word_count()).filter_map(|ordinal| words.get(ordinal)) {
+        varint::put(&mut out, word.len() as u64);
+        out.extend_from_slice(word.as_bytes());
+    }
+    out
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -29,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     files.sort();
     let files: Vec<PathBuf> = files.into_iter().step_by(step).collect();
 
-    let words = WordStore::new(MemHeap::new(), Dictionary::new(dictionary_mb << 20)).into_shared();
+    let words = Words::new(dictionary_mb << 20);
     let tokenizer = Tokenizer::new(words.clone(), TokenizerOptions::default());
     let (plain, json): (&dyn Splitter, &dyn Splitter) = (&DefaultSplitter, &JsonEscapeSplitter);
 
@@ -87,8 +98,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let elapsed = started.elapsed();
 
-    let store = words.read().unwrap();
-    let heap_bytes = store.heap().as_bytes();
+    let store = &words;
+    let heap_bytes = &heap_bytes(store)[..];
     let z_row_heap = zstd::encode_all(&row_heap[..], level)?.len() as u64;
     let z_heap = zstd::encode_all(heap_bytes, level)?.len() as u64;
     let cells = rows * COLUMNS * 8;
@@ -101,7 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("raw                   {:8.2} MB", mb(raw_bytes));
     println!("strings               {strings} ({:.2} MB of text)", mb(string_bytes));
     println!("words in heap         {} ({:.2} MB)", store.word_count(), mb(heap_bytes.len() as u64));
-    println!("dictionary            {:.2} MB estimated", store.dictionary().estimated_bytes() as f64 / 1e6);
+    println!("dictionary            {:.2} MB estimated", (store.word_count() as usize * ENTRY_COST_BYTES) as f64 / 1e6);
     println!(
         "symbol streams        {:8.2} MB, {:.2} MB after whole-string dedup ({} unique)",
         mb(stream_bytes),

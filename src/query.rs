@@ -14,7 +14,7 @@ use crate::schema::Schema;
 use crate::splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter, split_words};
 use crate::tokenizer::{Symbol, decode_with, symbols};
 use crate::types::{ColumnType, OwnedValue, Value};
-use crate::words::WordStore;
+use crate::words::Words;
 
 /// One condition of a [`Query`].
 #[derive(Debug, Clone, PartialEq)]
@@ -131,16 +131,15 @@ pub(crate) trait RowSource {
     fn row_count(&self) -> u64;
     fn cell(&self, row: u64, column: usize) -> Result<(u64, bool)>;
     /// Calls `f` with the row-heap bytes that start at the entry of a string cell.
-    fn with_entry(&self, cell: u64, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
+    fn with_entry(&self, cell: u64, f: impl FnMut(&[u8]) -> Result<()>) -> Result<()>;
     /// Rows whose non-null cell in `column` lies in `lo..=hi`.
     fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>>;
 }
 
 /// The rows buffered in a dataframe, as a query (and index) source, over a buffer lock the caller already holds.
 ///
-/// Lock order: the caller takes the buffer lock (`DataFrame::with_inner`) **before** the word store, as `push_row` does
-/// (buffer, then words). A source that locked the buffer per cell while the caller held the words would invert that
-/// order and deadlock against a concurrent `push_row` (and read-lock the buffer recursively).
+/// The caller holds the buffer lock (`DataFrame::with_inner`) for the whole source: a source that locked the buffer per
+/// cell would read-lock it recursively. Reading the words takes no lock.
 pub(crate) struct BufferSource<'a> {
     inner: &'a Inner,
     /// Rows visible through this source (a snapshot: rows pushed later are not seen).
@@ -176,7 +175,7 @@ impl RowSource for BufferSource<'_> {
         Ok((data.cells[row as usize], data.nulls.get(row as usize)))
     }
 
-    fn with_entry(&self, cell: u64, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let tail = self.inner.row_heap.get((cell - 1) as usize..).ok_or(Error::Corrupt("row heap offset"))?;
         f(tail)
     }
@@ -264,7 +263,7 @@ fn encode_bound(col: &crate::schema::Column, ty: ColumnType, value: &OwnedValue)
 }
 
 /// Resolves the words and values of `query`. Fails on bad columns, types and bounds.
-pub(crate) fn prepare(query: &Query, schema: &Schema, words: &WordStore) -> Result<Vec<Prepared>> {
+pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<Vec<Prepared>> {
     let mut out = Vec::new();
     for filter in &query.filters {
         out.push(match filter {
@@ -358,20 +357,20 @@ fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
-fn row_symbols(src: &dyn RowSource, row: u64, column: usize) -> Result<Option<Vec<Symbol>>> {
+fn row_symbols(src: &impl RowSource, row: u64, column: usize) -> Result<Option<Vec<Symbol>>> {
     let (cell, null) = src.cell(row, column)?;
     if null {
         return Ok(None);
     }
     let mut found = None;
-    src.with_entry(cell, &mut |tail| {
+    src.with_entry(cell, |tail| {
         found = Some(symbols(tail)?);
         Ok(())
     })?;
     Ok(found)
 }
 
-fn row_matches(src: &dyn RowSource, words: &WordStore, filter: &Prepared, row: u64) -> Result<bool> {
+fn row_matches(src: &impl RowSource, words: &Words, filter: &Prepared, row: u64) -> Result<bool> {
     Ok(match filter {
         Prepared::Nothing => false,
         Prepared::WordMulti { column, ordinal, folded, ci, .. } => match row_symbols(src, row, *column)? {
@@ -410,7 +409,7 @@ fn row_matches(src: &dyn RowSource, words: &WordStore, filter: &Prepared, row: u
                         return Ok(false);
                     }
                     let mut equal = false;
-                    src.with_entry(cell, &mut |tail| {
+                    src.with_entry(cell, |tail| {
                         let mut decoded = Vec::new();
                         decode_with(words, tail, &mut decoded)?;
                         equal = decoded == text.as_bytes();
@@ -428,7 +427,7 @@ fn row_matches(src: &dyn RowSource, words: &WordStore, filter: &Prepared, row: u
 }
 
 /// The ascending row numbers of `src` that match every filter. `index` is the index of these rows, if there is one.
-pub(crate) fn evaluate(src: &dyn RowSource, index: Option<&SegmentIndex>, words: &WordStore, filters: &[Prepared]) -> Result<Vec<u32>> {
+pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words: &Words, filters: &[Prepared]) -> Result<Vec<u32>> {
     let mut exact: Vec<Vec<u32>> = Vec::new();
     let mut scans: Vec<&Prepared> = Vec::new();
     let usable = |column: usize, kind: u8| index.filter(|i| i.has(column, kind));

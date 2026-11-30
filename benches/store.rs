@@ -3,8 +3,8 @@
 //! examples (`tune_corpus`, `search_corpus`).
 
 use adaptif_gatotkaca_logsquash::{
-    Column, ColumnType, DataFrame, DefaultSplitter, Dictionary, MemHeap, OrderBy, Page, PendingMode, Query, Schema, Store, StoreOptions,
-    Tokenizer, TokenizerOptions, Value, WordStore,
+    Column, ColumnType, DataFrame, DefaultSplitter, OrderBy, Page, PendingMode, Query, Schema, Store, StoreOptions, Tokenizer,
+    TokenizerOptions, Value, Words,
 };
 use bytes::BytesMut;
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -98,7 +98,7 @@ fn committed() -> &'static Path {
 }
 
 fn tokenizing(c: &mut Criterion) {
-    let words = WordStore::<MemHeap>::new(MemHeap::new(), Dictionary::new(64 << 20)).into_shared();
+    let words = Words::new(64 << 20);
     let tokenizer = Tokenizer::new(words, TokenizerOptions::default());
     let mut rng = Rng(1);
     let lines: Vec<String> = (0..1000).map(|i| row(i, &mut rng).2).collect();
@@ -125,7 +125,7 @@ fn inserting(c: &mut Criterion) {
     group.throughput(Throughput::Elements(rows.len() as u64));
     group.bench_function("push_row x1000 (in memory)", |b| {
         b.iter_batched(
-            || DataFrame::new(schema(), WordStore::<MemHeap>::new(MemHeap::new(), Dictionary::new(64 << 20)).into_shared()),
+            || DataFrame::new(schema(), Words::new(64 << 20)),
             |frame| {
                 for (level, msg, data, id, ts) in &rows {
                     frame.push_row(&[Value::I64(*id), Value::Str(ts), Value::Str(level), Value::Str(msg), Value::Str(data)]).unwrap();

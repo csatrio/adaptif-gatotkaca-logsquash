@@ -13,18 +13,15 @@ use crate::codec::{Reader, Writer};
 use crate::dataframe::{Inner, decode_value};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
-use crate::heap::Heap;
+use crate::fs::{FileHandle, FileStat, FileSystem, OpenMode};
 use crate::schema::Schema;
-use crate::sync::Unpoison;
+use crate::snapshot::{Snapshot, SnapshotOption};
 use crate::types::OwnedValue;
-use crate::words::WordStore;
+use crate::words::Words;
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 const MAGIC: &[u8; 8] = b"LSQSEG01";
 const FOOTER_MAGIC: &[u8; 8] = b"LSQSEGEN";
@@ -113,25 +110,25 @@ impl Index {
     }
 }
 
-/// Settings of [`write_segment`].
+/// Settings of [`encode_segment`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WriteOptions {
     pub block_rows: usize,
     pub zstd_level: i32,
 }
 
-struct BlockWriter<W: Write> {
-    out: W,
-    pos: u64,
+/// The bytes of a segment file while they are put together.
+struct BlockWriter {
+    out: Vec<u8>,
     level: i32,
 }
 
-impl<W: Write> BlockWriter<W> {
+impl BlockWriter {
     fn put(&mut self, raw: &[u8]) -> Result<BlockRef> {
         let comp = zstd::bulk::compress(raw, self.level)?;
-        let block = BlockRef { offset: self.pos, comp_len: comp.len() as u32, raw_len: raw.len() as u32, checksum: xxh3(&comp, 0) };
-        self.out.write_all(&comp)?;
-        self.pos += comp.len() as u64;
+        let offset = self.out.len() as u64;
+        let block = BlockRef { offset, comp_len: comp.len() as u32, raw_len: raw.len() as u32, checksum: xxh3(&comp, 0) };
+        self.out.extend_from_slice(&comp);
         Ok(block)
     }
 }
@@ -173,12 +170,10 @@ impl SegmentInput for Inner {
     }
 }
 
-/// Writes the buffered rows of a dataframe as a segment file and syncs it to disk.
-pub(crate) fn write_segment(path: &Path, data: &dyn SegmentInput, options: WriteOptions) -> Result<()> {
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    let mut writer = BlockWriter { out: std::io::BufWriter::new(file), pos: 0, level: options.zstd_level };
-    writer.out.write_all(MAGIC)?;
-    writer.pos = MAGIC.len() as u64;
+/// The bytes of the segment file of the buffered rows of a dataframe. It does no I/O: the caller writes them with
+/// [`crate::fs::write_new_file`].
+pub(crate) fn encode_segment(data: &impl SegmentInput, options: WriteOptions) -> Result<Vec<u8>> {
+    let mut writer = BlockWriter { out: MAGIC.to_vec(), level: options.zstd_level };
 
     let block_rows = options.block_rows.max(1);
     let rows = data.rows() as usize;
@@ -225,18 +220,16 @@ pub(crate) fn write_segment(path: &Path, data: &dyn SegmentInput, options: Write
     let index = Index { rows: data.rows(), block_rows: block_rows as u32, columns: columns as u32, column_blocks, heap_blocks };
     let raw = index.encode();
     let comp = zstd::bulk::compress(&raw, options.zstd_level)?;
-    let index_offset = writer.pos;
-    writer.out.write_all(&comp)?;
+    let index_offset = writer.out.len() as u64;
+    writer.out.extend_from_slice(&comp);
     let mut footer = Writer::new();
     footer.u64(index_offset);
     footer.u32(comp.len() as u32);
     footer.u32(raw.len() as u32);
     footer.u64(xxh3(&comp, 0));
     footer.buf.extend_from_slice(FOOTER_MAGIC);
-    writer.out.write_all(&footer.buf)?;
-    writer.out.flush()?;
-    writer.out.into_inner().map_err(|e| Error::Io(e.into_error()))?.sync_all()?;
-    Ok(())
+    writer.out.extend_from_slice(&footer.buf);
+    Ok(writer.out)
 }
 
 /// Decoded cells of one column block.
@@ -251,213 +244,184 @@ impl ColumnData {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
-enum CacheKey {
-    Column { block: u64, column: u32 },
-    Heap(usize),
-}
-
-enum Cached {
-    Column(Arc<ColumnData>),
-    Heap(Arc<Vec<u8>>),
-}
-
-/// An open segment file shared by the pool and the reads that use it. Dropping it closes the file.
-struct Handle {
-    file: Mutex<File>,
+/// An open segment file shared by the pool and the reads that use it. Dropping it closes the file. Reads are
+/// positional, so any number of them use the handle at once.
+struct Handle<F: FileSystem> {
+    file: F::File,
     live: Arc<AtomicUsize>,
 }
 
-impl Drop for Handle {
+impl<F: FileSystem> Drop for Handle<F> {
     fn drop(&mut self) {
         self.live.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-#[derive(Default)]
-struct PoolState {
-    /// Most files kept open (at least 1).
-    limit: usize,
-    /// Counter of uses, for least-recently-used eviction.
-    tick: u64,
-    next_id: u64,
-    /// Open file of each reader that has one: `reader id -> (handle, last use)`.
-    open: HashMap<u64, (Arc<Handle>, u64)>,
+/// The place of one segment reader in its [`FilePool`].
+struct ReaderSlot<F: FileSystem> {
+    /// The open file of the reader; empty after the pool closed it. Stored by any thread that opens the file
+    /// (`FilePool::insert`) or closes it (`FilePool::close`), with no exclusion: each is one atomic swap, and whatever
+    /// order they come in, a file that was swapped out closes when the last read that uses it ends.
+    file: SnapshotOption<Handle<F>>,
+    /// The pool's tick when the file was last asked for: the smallest is closed first.
+    used: AtomicU64,
 }
 
-impl PoolState {
-    /// Closes the least recently used files until at most `limit` are open, never the one of `keep`. The handles are
-    /// returned so that the caller drops (closes) them after releasing the pool lock.
-    fn evict(&mut self, keep: Option<u64>) -> Vec<Arc<Handle>> {
-        let mut closed = Vec::new();
-        while self.open.len() > self.limit {
-            let oldest = self.open.iter().filter(|(id, _)| Some(**id) != keep).min_by_key(|(_, (_, used))| *used).map(|(id, _)| *id);
-            match oldest.and_then(|id| self.open.remove(&id)) {
-                Some((handle, _)) => closed.push(handle),
-                None => break,
-            }
-        }
-        closed
-    }
-}
-
-/// The open segment files of one store, bounded by a limit and evicted least recently used first. A reader whose file
+/// The open segment files of one store, bounded by a limit and closed least recently used first. A reader whose file
 /// was closed opens it again on its next read.
 ///
-/// Locking: the pool lock is only held to look up, insert or remove a handle, never while a file lock or a reader's
-/// cache lock is held, and no other lock is taken while it is held. A read clones the handle out of the pool, releases
-/// the pool lock and then locks the file, so an eviction during a read only closes the file once that read is done
-/// (the number of open files can exceed the limit by the reads in progress).
-pub(crate) struct FilePool {
-    state: Mutex<PoolState>,
-    /// Open files, including evicted ones still used by a read.
+/// There is no lock: the limit, the tick and the counts are atomics, each reader's file is a snapshot cell, and a read
+/// clones the handle out of the cell before it reads, so a file that is closed during a read closes when that read is
+/// done. The counts are therefore approximate while files are opened and closed on several threads at once: the number
+/// of open files can exceed the limit by the reads in progress and by the threads that are opening a file at that
+/// moment, and two threads that open at once may close two files where one would do. When they are done at most
+/// `limit` files stay open.
+pub(crate) struct FilePool<F: FileSystem> {
+    /// Most files kept open (at least 1).
+    limit: AtomicUsize,
+    /// Counter of uses, for least-recently-used eviction.
+    tick: AtomicU64,
+    /// Files held by a reader's slot. Counted up before a file is put into a slot and down after one is taken out, so
+    /// it is never below the true number.
+    pooled: AtomicUsize,
+    /// Open files, including closed-by-the-pool ones that a read still uses.
     live: Arc<AtomicUsize>,
+    /// The slots of the readers, to find the file to close. Replaced with `rcu` when a reader is added (which also
+    /// drops the slots of readers that are gone): readers are added under the commit or reload gate or at open, but a
+    /// store and a `build_indexes` are not excluded from each other by a gate, so the cell does not rely on one.
+    readers: Snapshot<Vec<Weak<ReaderSlot<F>>>>,
 }
 
-impl FilePool {
+impl<F: FileSystem> FilePool<F> {
     pub(crate) fn new(limit: usize) -> Arc<Self> {
-        let state = PoolState { limit: limit.max(1), ..PoolState::default() };
-        Arc::new(Self { state: Mutex::new(state), live: Arc::new(AtomicUsize::new(0)) })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
-        self.state.lock().ignore_poison()
+        Arc::new(Self {
+            limit: AtomicUsize::new(limit.max(1)),
+            tick: AtomicU64::new(0),
+            pooled: AtomicUsize::new(0),
+            live: Arc::new(AtomicUsize::new(0)),
+            readers: Snapshot::new(Vec::new()),
+        })
     }
 
     /// The limit of open files.
     pub(crate) fn limit(&self) -> usize {
-        self.lock().limit
+        self.limit.load(Ordering::Relaxed)
     }
 
     /// Changes the limit (at least 1), closing files if there are too many.
     pub(crate) fn set_limit(&self, limit: usize) {
-        let closed = {
-            let mut state = self.lock();
-            state.limit = limit.max(1);
-            state.evict(None)
-        };
-        drop(closed);
+        self.limit.store(limit.max(1), Ordering::Relaxed);
+        self.evict(None);
     }
 
-    /// Segment files open now (those in the pool plus evicted ones that a read still uses).
+    /// Segment files open now (those in the pool plus closed ones that a read still uses).
     pub(crate) fn open_files(&self) -> usize {
         self.live.load(Ordering::Relaxed)
     }
 
-    fn register(&self) -> u64 {
-        let mut state = self.lock();
-        state.next_id += 1;
-        state.next_id
+    /// A slot for a new reader.
+    fn register(&self) -> Arc<ReaderSlot<F>> {
+        let slot = Arc::new(ReaderSlot { file: SnapshotOption::empty(), used: AtomicU64::new(0) });
+        self.readers.rcu(|readers| {
+            let mut next: Vec<Weak<ReaderSlot<F>>> = readers.iter().filter(|r| r.strong_count() > 0).cloned().collect();
+            next.push(Arc::downgrade(&slot));
+            Arc::new(next)
+        });
+        slot
     }
 
-    fn get(&self, id: u64) -> Option<Arc<Handle>> {
-        let mut state = self.lock();
-        state.tick += 1;
-        let tick = state.tick;
-        state.open.get_mut(&id).map(|(handle, used)| {
-            *used = tick;
-            Arc::clone(handle)
-        })
+    /// The open file of `slot`, if the pool did not close it; marks it as just used.
+    fn get(&self, slot: &ReaderSlot<F>) -> Option<Arc<Handle<F>>> {
+        slot.used.store(self.tick.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        slot.file.load()
     }
 
-    /// Adds the file of reader `id` (or returns the one another thread added meanwhile), closing the least recently used.
-    fn insert(&self, id: u64, file: File) -> Arc<Handle> {
-        let (handle, closed) = {
-            let mut state = self.lock();
-            state.tick += 1;
-            let tick = state.tick;
-            if let Some((handle, used)) = state.open.get_mut(&id) {
-                *used = tick;
-                return Arc::clone(handle);
-            }
-            self.live.fetch_add(1, Ordering::Relaxed);
-            let handle = Arc::new(Handle { file: Mutex::new(file), live: Arc::clone(&self.live) });
-            state.open.insert(id, (Arc::clone(&handle), tick));
-            (handle, state.evict(Some(id)))
-        };
-        drop(closed);
+    /// Puts the just opened `file` into `slot`, then closes the least recently used files of other readers while there
+    /// are too many. If another thread opened the file of the same reader meanwhile, this one replaces it.
+    fn insert(&self, slot: &Arc<ReaderSlot<F>>, file: F::File) -> Arc<Handle<F>> {
+        self.live.fetch_add(1, Ordering::Relaxed);
+        let handle = Arc::new(Handle { file, live: Arc::clone(&self.live) });
+        self.pooled.fetch_add(1, Ordering::Relaxed);
+        if slot.file.store_arc(Arc::clone(&handle)).is_some() {
+            self.pooled.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.evict(Some(slot));
         handle
     }
 
-    fn remove(&self, id: u64) {
-        let closed = self.lock().open.remove(&id);
-        drop(closed);
-    }
-}
-
-/// What identifies the file a reader opened, checked when it is opened again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileId {
-    len: u64,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl FileId {
-    fn of(file: &File) -> Result<Self> {
-        let meta = file.metadata()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Ok(Self { len: meta.len(), dev: meta.dev(), ino: meta.ino() })
+    /// Takes the file out of `slot`: it closes now, or when the reads that use it end.
+    fn close(&self, slot: &ReaderSlot<F>) {
+        if slot.file.take().is_some() {
+            self.pooled.fetch_sub(1, Ordering::Relaxed);
         }
-        #[cfg(not(unix))]
-        Ok(Self { len: meta.len() })
+    }
+
+    /// Closes the least recently used files until at most `limit` are held, never the one of `keep`.
+    fn evict(&self, keep: Option<&Arc<ReaderSlot<F>>>) {
+        while self.pooled.load(Ordering::Relaxed) > self.limit() {
+            let readers = self.readers.load();
+            let candidates = readers.iter().filter_map(Weak::upgrade);
+            let oldest = candidates
+                .filter(|slot| !keep.is_some_and(|keep| Arc::ptr_eq(keep, slot)) && slot.file.is_some())
+                .min_by_key(|slot| slot.used.load(Ordering::Relaxed));
+            match oldest {
+                Some(slot) => self.close(&slot),
+                // the count runs ahead of the slots for a moment (see `pooled`), or only `keep` has a file
+                None => break,
+            }
+        }
     }
 }
 
 /// Reads rows of one segment file lazily, block by block. The file is opened through the store's [`FilePool`]; when the
 /// pool has closed it, the next block read opens it again.
-pub(crate) struct SegmentReader {
+///
+/// Decoded blocks are kept for reuse in one snapshot cell per block, without a lock. Any reading thread stores into a
+/// cell: two threads may decode the same block, both results are equal and the last store wins. `cached_bytes` is
+/// the sum of what was stored since the cells were last emptied; when it would pass `cache_limit`, every cell is
+/// emptied (the policy of the locked cache it replaces). Threads that insert and empty at the same moment can leave
+/// the sum off by the blocks they hold, so the limit is a target that is passed by at most a block per reading thread.
+pub(crate) struct SegmentReader<F: FileSystem> {
+    fs: F,
     path: PathBuf,
-    file_id: FileId,
-    id: u64,
-    pool: Arc<FilePool>,
+    /// What identified the file when it was opened, checked when it is opened again.
+    file_id: FileStat,
+    slot: Arc<ReaderSlot<F>>,
+    pool: Arc<FilePool<F>>,
     index: Index,
-    cache: Mutex<Cache>,
+    /// Decoded column blocks, in the order of `Index::column_blocks` (`block * columns + column`).
+    columns: Box<[SnapshotOption<ColumnData>]>,
+    /// Decompressed row-heap blocks, in the order of `Index::heap_blocks`.
+    heap: Box<[SnapshotOption<Vec<u8>>]>,
+    cached_bytes: AtomicUsize,
     cache_limit: usize,
 }
 
-impl Drop for SegmentReader {
+impl<F: FileSystem> Drop for SegmentReader<F> {
     fn drop(&mut self) {
-        self.pool.remove(self.id);
+        self.pool.close(&self.slot);
     }
 }
 
-/// Decoded blocks kept for reuse, cleared when they exceed the size limit.
-#[derive(Default)]
-struct Cache {
-    map: HashMap<CacheKey, Cached>,
-    bytes: usize,
-}
-
-impl SegmentReader {
+impl<F: FileSystem> SegmentReader<F> {
     /// Opens a segment and verifies its header, footer and index. Its file stays open in `pool` until evicted.
-    pub(crate) fn open(path: &Path, columns: usize, pool: &Arc<FilePool>) -> Result<Self> {
-        let mut file = File::open(path)?;
-        let file_id = FileId::of(&file)?;
+    pub(crate) fn open(fs: &F, path: &Path, columns: usize, pool: &Arc<FilePool<F>>) -> Result<Self> {
+        let file = fs.open(path, OpenMode::Read)?;
+        let file_id = file.stat()?;
         let len = file_id.len;
         if len < MAGIC.len() as u64 + FOOTER_LEN {
             return Err(Error::Corrupt("segment file is too short"));
         }
-        let mut magic = [0u8; 8];
-        file.read_exact(&mut magic)?;
-        if &magic != MAGIC {
+        if file.read_exact_at(0, vec![0u8; MAGIC.len()])? != MAGIC {
             return Err(Error::Corrupt("segment magic"));
         }
-        let mut footer = vec![0u8; FOOTER_LEN as usize];
-        file.seek(SeekFrom::Start(len - FOOTER_LEN))?;
-        file.read_exact(&mut footer)?;
+        let footer = file.read_exact_at(len - FOOTER_LEN, vec![0u8; FOOTER_LEN as usize])?;
         let mut r = Reader::new(&footer);
         let (offset, comp_len, raw_len, checksum) = (r.u64()?, r.u32()?, r.u32()?, r.u64()?);
         if r.take(8)? != FOOTER_MAGIC || offset.checked_add(u64::from(comp_len)) != Some(len - FOOTER_LEN) {
             return Err(Error::Corrupt("segment footer"));
         }
-        let mut comp = vec![0u8; comp_len as usize];
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut comp)?;
+        let comp = file.read_exact_at(offset, vec![0u8; comp_len as usize])?;
         if xxh3(&comp, 0) != checksum {
             return Err(Error::Corrupt("segment index checksum"));
         }
@@ -465,30 +429,33 @@ impl SegmentReader {
         if index.columns as usize != columns {
             return Err(Error::Corrupt("segment column count"));
         }
-        let id = pool.register();
-        pool.insert(id, file);
+        let slot = pool.register();
+        pool.insert(&slot, file);
         Ok(Self {
+            fs: fs.clone(),
             path: path.to_path_buf(),
             file_id,
-            id,
+            slot,
             pool: Arc::clone(pool),
+            columns: index.column_blocks.iter().map(|_| SnapshotOption::empty()).collect(),
+            heap: index.heap_blocks.iter().map(|_| SnapshotOption::empty()).collect(),
             index,
-            cache: Mutex::new(Cache::default()),
+            cached_bytes: AtomicUsize::new(0),
             cache_limit: DEFAULT_CACHE_BYTES,
         })
     }
 
     /// The open file of the segment, opened again if the pool closed it. A file that is gone fails with the error of
     /// opening it; a different file at the same path (another length or, on Unix, another inode) is an error too.
-    fn handle(&self) -> Result<Arc<Handle>> {
-        if let Some(handle) = self.pool.get(self.id) {
+    fn handle(&self) -> Result<Arc<Handle<F>>> {
+        if let Some(handle) = self.pool.get(&self.slot) {
             return Ok(handle);
         }
-        let file = File::open(&self.path)?;
-        if FileId::of(&file)? != self.file_id {
+        let file = self.fs.open(&self.path, OpenMode::Read)?;
+        if file.stat()? != self.file_id {
             return Err(Error::Io(std::io::Error::other("segment file was replaced while the store was open")));
         }
-        Ok(self.pool.insert(self.id, file))
+        Ok(self.pool.insert(&self.slot, file))
     }
 
     /// Reads and checks every block of the segment.
@@ -521,36 +488,32 @@ impl SegmentReader {
     }
 
     fn read_block(&self, block: &BlockRef) -> Result<Vec<u8>> {
-        let mut comp = vec![0u8; block.comp_len as usize];
-        {
-            // the pool lock is released by now: only the file lock is held while reading
-            let handle = self.handle()?;
-            let mut file = handle.file.lock().or_poisoned()?;
-            file.seek(SeekFrom::Start(block.offset))?;
-            file.read_exact(&mut comp)?;
-        }
+        // the handle keeps the file open for this read, whatever the pool does meanwhile
+        let comp = self.handle()?.file.read_exact_at(block.offset, vec![0u8; block.comp_len as usize])?;
         if xxh3(&comp, 0) != block.checksum {
             return Err(Error::Corrupt("block checksum"));
         }
         zstd::bulk::decompress(&comp, block.raw_len as usize).map_err(|_| Error::Corrupt("block does not decompress"))
     }
 
-    fn remember(&self, key: CacheKey, value: Cached, size: usize) {
-        let mut cache = self.cache.lock().ignore_poison();
-        if cache.bytes + size > self.cache_limit {
-            cache.map.clear();
-            cache.bytes = 0;
+    /// Keeps a decoded block for reuse (see the type's documentation for the policy).
+    fn remember<T>(&self, slot: &SnapshotOption<T>, value: Arc<T>, size: usize) {
+        if self.cached_bytes.load(Ordering::Relaxed) + size > self.cache_limit {
+            // only the cells that hold something: emptying a cell costs more than looking at it
+            self.columns.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
+            self.heap.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
+            self.cached_bytes.store(0, Ordering::Relaxed);
         }
-        cache.bytes += size;
-        cache.map.insert(key, value);
+        self.cached_bytes.fetch_add(size, Ordering::Relaxed);
+        slot.store_arc(value);
     }
 
     fn column_data(&self, block: u64, column: u32) -> Result<Arc<ColumnData>> {
-        let key = CacheKey::Column { block, column };
-        if let Some(Cached::Column(data)) = self.cache.lock().or_poisoned()?.map.get(&key) {
-            return Ok(Arc::clone(data));
+        let at = block as usize * self.index.columns as usize + column as usize;
+        if let Some(data) = self.columns[at].load() {
+            return Ok(data);
         }
-        let entry = &self.index.column_blocks[block as usize * self.index.columns as usize + column as usize];
+        let entry = &self.index.column_blocks[at];
         let raw = self.read_block(&entry.block)?;
         let n = (self.index.rows - block * u64::from(self.index.block_rows)).min(u64::from(self.index.block_rows)) as usize;
         let (&flags, rest) = raw.split_first().ok_or(Error::Corrupt("empty column block"))?;
@@ -567,17 +530,16 @@ impl SegmentReader {
         }
         let data = Arc::new(ColumnData { cells, nulls: (flags == 1).then(|| bitmap.to_vec()) });
         let size = data.cells.len() * 8 + data.nulls.as_ref().map_or(0, Vec::len);
-        self.remember(key, Cached::Column(Arc::clone(&data)), size);
+        self.remember(&self.columns[at], Arc::clone(&data), size);
         Ok(data)
     }
 
     fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>> {
-        let key = CacheKey::Heap(index);
-        if let Some(Cached::Heap(data)) = self.cache.lock().or_poisoned()?.map.get(&key) {
-            return Ok(Arc::clone(data));
+        if let Some(data) = self.heap[index].load() {
+            return Ok(data);
         }
         let data = Arc::new(self.read_block(&self.index.heap_blocks[index].1)?);
-        self.remember(key, Cached::Heap(Arc::clone(&data)), data.len());
+        self.remember(&self.heap[index], Arc::clone(&data), data.len());
         Ok(data)
     }
 
@@ -604,7 +566,7 @@ impl SegmentReader {
     }
 
     /// Calls `f` with the row-heap bytes starting at the entry of a string cell.
-    pub(crate) fn with_entry(&self, cell: u64, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    pub(crate) fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let (block, pos) = self.heap_at(cell - 1)?;
         f(&block[pos..])
     }
@@ -633,7 +595,7 @@ impl SegmentReader {
     }
 
     /// Reads one value.
-    pub(crate) fn value<H: Heap>(&self, schema: &Schema, words: &WordStore<H>, row: u64, column: usize) -> Result<OwnedValue> {
+    pub(crate) fn value(&self, schema: &Schema, words: &Words, row: u64, column: usize) -> Result<OwnedValue> {
         let ty = schema.columns().get(column).ok_or(Error::ColumnOutOfRange)?.ty;
         let (cell, null) = self.cell(row, column)?;
         if ty.is_variable() && !null {
@@ -645,13 +607,7 @@ impl SegmentReader {
     }
 
     /// Writes the text of a string cell into `out`; `false` for null.
-    pub(crate) fn write_string<H: Heap>(
-        &self,
-        words: &WordStore<H>,
-        row: u64,
-        column: usize,
-        out: &mut impl bytes::BufMut,
-    ) -> Result<bool> {
+    pub(crate) fn write_string(&self, words: &Words, row: u64, column: usize, out: &mut impl bytes::BufMut) -> Result<bool> {
         let (cell, null) = self.cell(row, column)?;
         if null {
             return Ok(false);
@@ -662,7 +618,7 @@ impl SegmentReader {
     }
 
     /// Reads one row.
-    pub(crate) fn row<H: Heap>(&self, schema: &Schema, words: &WordStore<H>, row: u64) -> Result<Vec<OwnedValue>> {
+    pub(crate) fn row(&self, schema: &Schema, words: &Words, row: u64) -> Result<Vec<OwnedValue>> {
         (0..schema.len()).map(|column| self.value(schema, words, row, column)).collect()
     }
 }
@@ -671,14 +627,13 @@ impl SegmentReader {
 mod tests {
     use super::*;
     use crate::dataframe::{DataFrame, DataFrameOptions};
-    use crate::dictionary::Dictionary;
-    use crate::heap::MemHeap;
+    use crate::fs::StdFs;
     use crate::schema::Column;
     use crate::types::{ColumnType, Value};
-    use crate::words::SharedWords;
+    use std::sync::Arc;
 
-    fn words() -> SharedWords {
-        WordStore::new(MemHeap::new(), Dictionary::new(1 << 20)).into_shared()
+    fn words() -> Arc<Words> {
+        Words::new(1 << 20)
     }
 
     fn schema() -> Schema {
@@ -692,7 +647,7 @@ mod tests {
         .unwrap()
     }
 
-    fn filled(shared: &SharedWords, rows: i64) -> DataFrame {
+    fn filled(shared: &Arc<Words>, rows: i64) -> DataFrame {
         let options = DataFrameOptions { row_heap_block_bytes: 200, ..DataFrameOptions::default() };
         let frame = DataFrame::with_options(schema(), shared.clone(), options);
         for i in 0..rows {
@@ -710,13 +665,14 @@ mod tests {
         frame
     }
 
-    fn pool() -> Arc<FilePool> {
+    fn pool() -> Arc<FilePool<StdFs>> {
         FilePool::new(DEFAULT_MAX_OPEN_SEGMENTS)
     }
 
     fn write(frame: &DataFrame, dir: &Path, block_rows: usize) -> std::path::PathBuf {
         let path = dir.join("a.seg");
-        frame.with_inner(|inner| write_segment(&path, inner, WriteOptions { block_rows, zstd_level: 3 })).unwrap();
+        let bytes = frame.with_inner(|inner| encode_segment(inner, WriteOptions { block_rows, zstd_level: 3 })).unwrap();
+        crate::fs::write_new_file(&StdFs, &path, bytes).unwrap();
         path
     }
 
@@ -726,17 +682,17 @@ mod tests {
         let frame = filled(&shared, 1000);
         let dir = tempfile::tempdir().unwrap();
         let path = write(&frame, dir.path(), 64);
-        let reader = SegmentReader::open(&path, 5, &pool()).unwrap();
+        let reader = SegmentReader::open(&StdFs, &path, 5, &pool()).unwrap();
         assert_eq!(reader.rows(), 1000);
-        let store = shared.read().unwrap();
+        let store = &shared;
         for row in (0..1000).chain([999, 0, 500]) {
-            assert_eq!(reader.row(frame.schema(), &store, row).unwrap(), frame.row(row).unwrap(), "row {row}");
+            assert_eq!(reader.row(frame.schema(), store, row).unwrap(), frame.row(row).unwrap(), "row {row}");
         }
         let mut out = bytes::BytesMut::new();
-        assert!(reader.write_string(&store, 1, 2, &mut out).unwrap());
+        assert!(reader.write_string(store, 1, 2, &mut out).unwrap());
         assert_eq!(&out[..], b"message number 1 says hello to 1");
-        assert!(!reader.write_string(&store, 0, 2, &mut out).unwrap());
-        assert!(matches!(reader.value(frame.schema(), &store, 1000, 0), Err(Error::RowOutOfRange)));
+        assert!(!reader.write_string(store, 0, 2, &mut out).unwrap());
+        assert!(matches!(reader.value(frame.schema(), store, 1000, 0), Err(Error::RowOutOfRange)));
     }
 
     #[test]
@@ -744,7 +700,7 @@ mod tests {
         let shared = words();
         let frame = filled(&shared, 100);
         let dir = tempfile::tempdir().unwrap();
-        let reader = SegmentReader::open(&write(&frame, dir.path(), 40), 5, &pool()).unwrap();
+        let reader = SegmentReader::open(&StdFs, &write(&frame, dir.path(), 40), 5, &pool()).unwrap();
         let (min, max, non_null) = reader.column_block_stats(1, 0); // ids 40..79 are -10..29
         assert_eq!((min, max, non_null), (crate::cell::from_signed(-10), crate::cell::from_signed(29), 40));
         let (_, _, score_non_null) = reader.column_block_stats(0, 1); // rows 0, 5, 10, ... are null
@@ -756,14 +712,14 @@ mod tests {
         let shared = words();
         let dir = tempfile::tempdir().unwrap();
         let empty = DataFrame::new(schema(), shared.clone());
-        let reader = SegmentReader::open(&write(&empty, dir.path(), 64), 5, &pool()).unwrap();
+        let reader = SegmentReader::open(&StdFs, &write(&empty, dir.path(), 64), 5, &pool()).unwrap();
         assert_eq!(reader.rows(), 0);
         let nulls = DataFrame::new(schema(), shared.clone());
         nulls.push_row(&[Value::Null, Value::Null, Value::Null, Value::Null, Value::Null]).unwrap();
         let dir2 = tempfile::tempdir().unwrap();
-        let reader = SegmentReader::open(&write(&nulls, dir2.path(), 64), 5, &pool()).unwrap();
-        let store = shared.read().unwrap();
-        assert_eq!(reader.row(nulls.schema(), &store, 0).unwrap(), vec![OwnedValue::Null; 5]);
+        let reader = SegmentReader::open(&StdFs, &write(&nulls, dir2.path(), 64), 5, &pool()).unwrap();
+        let store = &shared;
+        assert_eq!(reader.row(nulls.schema(), store, 0).unwrap(), vec![OwnedValue::Null; 5]);
         assert_eq!(reader.column_block_stats(0, 2), (0, 0, 0));
     }
 
@@ -774,14 +730,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write(&frame, dir.path(), 64);
         let good = std::fs::read(&path).unwrap();
-        let store = shared.read().unwrap();
+        let store = &shared;
 
         // a flipped byte inside a data block is caught by that block's checksum when it is read
         let mut bad = good.clone();
         bad[100] ^= 0xff;
         std::fs::write(&path, &bad).unwrap();
-        let reader = SegmentReader::open(&path, 5, &pool()).unwrap();
-        let all_ok = (0..300).all(|row| reader.row(frame.schema(), &store, row).is_ok());
+        let reader = SegmentReader::open(&StdFs, &path, 5, &pool()).unwrap();
+        let all_ok = (0..300).all(|row| reader.row(frame.schema(), store, row).is_ok());
         assert!(!all_ok);
 
         // damage to the index, the footer or the length is caught when opening
@@ -789,13 +745,13 @@ mod tests {
             let mut bad = good.clone();
             bad[position] ^= 0x55;
             std::fs::write(&path, &bad).unwrap();
-            assert!(SegmentReader::open(&path, 5, &pool()).is_err(), "byte {position}");
+            assert!(SegmentReader::open(&StdFs, &path, 5, &pool()).is_err(), "byte {position}");
         }
         std::fs::write(&path, &good[..good.len() - 5]).unwrap();
-        assert!(SegmentReader::open(&path, 5, &pool()).is_err());
+        assert!(SegmentReader::open(&StdFs, &path, 5, &pool()).is_err());
         std::fs::write(&path, &good).unwrap();
-        assert!(SegmentReader::open(&path, 4, &pool()).is_err()); // wrong column count
-        assert!(SegmentReader::open(&path, 5, &pool()).is_ok());
+        assert!(SegmentReader::open(&StdFs, &path, 4, &pool()).is_err()); // wrong column count
+        assert!(SegmentReader::open(&StdFs, &path, 5, &pool()).is_ok());
     }
 
     #[test]
@@ -803,17 +759,17 @@ mod tests {
         let shared = words();
         let frame = filled(&shared, 300);
         let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
-        let pool = FilePool::new(2);
-        let readers: Vec<_> = dirs.iter().map(|d| SegmentReader::open(&write(&frame, d.path(), 32), 5, &pool).unwrap()).collect();
+        let pool = FilePool::<StdFs>::new(2);
+        let readers: Vec<_> = dirs.iter().map(|d| SegmentReader::open(&StdFs, &write(&frame, d.path(), 32), 5, &pool).unwrap()).collect();
         assert_eq!(pool.open_files(), 2);
-        let store = shared.read().unwrap();
+        let store = &shared;
         for round in 0..3 {
             for (i, reader) in readers.iter().enumerate() {
                 // a fresh reader of the same file has an empty cache, so every block read goes to the file
-                let fresh = SegmentReader::open(&dirs[i].path().join("a.seg"), 5, &pool).unwrap().with_cache_limit(0);
+                let fresh = SegmentReader::open(&StdFs, &dirs[i].path().join("a.seg"), 5, &pool).unwrap().with_cache_limit(0);
                 for row in (round..300).step_by(37) {
-                    assert_eq!(reader.row(frame.schema(), &store, row).unwrap(), frame.row(row).unwrap());
-                    assert_eq!(fresh.row(frame.schema(), &store, row).unwrap(), frame.row(row).unwrap());
+                    assert_eq!(reader.row(frame.schema(), store, row).unwrap(), frame.row(row).unwrap());
+                    assert_eq!(fresh.row(frame.schema(), store, row).unwrap(), frame.row(row).unwrap());
                     assert!(pool.open_files() <= 2);
                 }
             }
@@ -822,7 +778,7 @@ mod tests {
         assert!(pool.open_files() <= 2);
         pool.set_limit(1);
         assert!(pool.open_files() <= 1);
-        let reader = SegmentReader::open(&dirs[0].path().join("a.seg"), 5, &pool).unwrap();
+        let reader = SegmentReader::open(&StdFs, &dirs[0].path().join("a.seg"), 5, &pool).unwrap();
         drop(reader);
         assert_eq!(pool.open_files(), 0, "a dropped reader closes its file");
     }
@@ -832,24 +788,22 @@ mod tests {
         let shared = words();
         let frame = filled(&shared, 300);
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let pool = FilePool::new(1);
-        let first = SegmentReader::open(&write(&frame, a.path(), 32), 5, &pool).unwrap().with_cache_limit(0);
-        let second = SegmentReader::open(&write(&frame, b.path(), 32), 5, &pool).unwrap().with_cache_limit(0);
-        let store = shared.read().unwrap();
-        assert!(first.row(frame.schema(), &store, 1).is_ok());
-        assert!(second.row(frame.schema(), &store, 1).is_ok()); // closes the file of `first`
+        let pool = FilePool::<StdFs>::new(1);
+        let first = SegmentReader::open(&StdFs, &write(&frame, a.path(), 32), 5, &pool).unwrap().with_cache_limit(0);
+        let second = SegmentReader::open(&StdFs, &write(&frame, b.path(), 32), 5, &pool).unwrap().with_cache_limit(0);
+        let store = &shared;
+        assert!(first.row(frame.schema(), store, 1).is_ok());
+        assert!(second.row(frame.schema(), store, 1).is_ok()); // closes the file of `first`
 
         std::fs::remove_file(a.path().join("a.seg")).unwrap();
-        let err = first.row(frame.schema(), &store, 2).unwrap_err();
+        let err = first.row(frame.schema(), store, 2).unwrap_err();
         assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound), "{err:?}");
-        assert!(second.row(frame.schema(), &store, 2).is_ok());
+        assert!(second.row(frame.schema(), store, 2).is_ok());
 
         // a different file under the same name is not read in place of the old one
-        drop(store);
         let other = filled(&shared, 299);
         write(&other, a.path(), 32);
-        let store = shared.read().unwrap();
-        assert!(matches!(first.row(frame.schema(), &store, 2), Err(Error::Io(_))));
-        assert!(second.row(frame.schema(), &store, 3).is_ok());
+        assert!(matches!(first.row(frame.schema(), store, 2), Err(Error::Io(_))));
+        assert!(second.row(frame.schema(), store, 3).is_ok());
     }
 }
