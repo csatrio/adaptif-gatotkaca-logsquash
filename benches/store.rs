@@ -105,6 +105,25 @@ fn unindexed() -> &'static Path {
     DIR.get_or_init(|| sealed(StoreOptions { indexing: false, ..options() })).path()
 }
 
+/// A sealed store of `ROWS` rows with a key in no order, to sort by: (key, level).
+fn shuffled() -> &'static Path {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let schema = Schema::new(vec![Column::new("key", ColumnType::I64), Column::new("level", ColumnType::String).index_equality()]);
+        let frame = store.create_frame("logs", schema.unwrap()).unwrap();
+        let mut rng = Rng(13);
+        for _ in 0..ROWS {
+            let level = LEVELS[rng.next() as usize % LEVELS.len()];
+            frame.push_row(&[Value::I64(rng.next() as i64), Value::Str(level)]).unwrap();
+        }
+        store.seal().unwrap();
+        dir
+    })
+    .path()
+}
+
 /// As [`committed`], in 10 segments of 10,000 rows.
 fn segmented() -> &'static Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
@@ -275,6 +294,11 @@ fn reading(c: &mut Criterion) {
     let errors = Query::new().equals(2, Value::Str("ERROR"));
     group.bench_function("page of 50, sorted by id", |b| b.iter(|| black_box(frame.search_page(&errors, &page).unwrap())));
     group.bench_function("prefix suggestions 'rej'", |b| b.iter(|| black_box(store.words_with_prefix("rej", 10))));
+    let unordered = Store::open_read_only(shuffled(), options()).unwrap();
+    let unordered_frame = unordered.frame("logs").unwrap();
+    group.bench_function("page of 50, sorted by a key in no order", |b| {
+        b.iter(|| black_box(unordered_frame.search_page(&Query::new().equals(1, Value::Str("ERROR")), &page).unwrap()))
+    });
     let day = |query: Query| query.range(1, Some(Value::Str("2026-11-18T00:00:00Z")), Some(Value::Str("2026-11-18T23:59:59Z")));
     let whole_day = day(Query::new().word(3, "user7"));
     group.bench_function("word 'user7' + whole-day range", |b| b.iter(|| black_box(frame.count(&whole_day).unwrap())));
