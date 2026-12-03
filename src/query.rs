@@ -394,6 +394,10 @@ struct Verdicts {
     hits: u32,
     /// The trial ended with too few hits: the filter looks at every entry from here on.
     off: bool,
+    /// A case-insensitive filter: whether the fold of a word (key: its ordinal) or of a single character (key:
+    /// `1 << 32 | code point`) equals the fold of the filter's word. Words repeat from row to row, so each is folded
+    /// once, not once per row. At most `VERDICT_ENTRIES` entries; it stays when the memo of the cells is given up.
+    folds: FastU64Map<bool>,
 }
 
 impl Verdicts {
@@ -415,6 +419,19 @@ impl Verdicts {
             }
         }
         known
+    }
+
+    /// Whether the text that `key` stands for folds to `folded`; `text` gives it when it is not known yet (`None`: the
+    /// store has no such word, which matches nothing).
+    fn fold_equals<T: AsRef<str>>(&mut self, key: u64, folded: &str, text: impl FnOnce() -> Option<T>) -> bool {
+        if let Some(&known) = self.folds.get(&key) {
+            return known;
+        }
+        let equal = text().is_some_and(|text| caseless::default_case_fold_str(text.as_ref()) == folded);
+        if self.folds.len() < VERDICT_ENTRIES {
+            self.folds.insert(key, equal);
+        }
+        equal
     }
 
     fn remember(&mut self, cell: u64, verdict: bool) {
@@ -454,13 +471,13 @@ fn row_matches(
         return Ok(false);
     }
     if verdicts.off {
-        return decide(src, words, filter, cell, scratch);
+        return decide(src, words, filter, cell, scratch, verdicts);
     }
     if let Some(known) = verdicts.get(cell) {
         return Ok(known);
     }
     let skipped = src.skipped();
-    let verdict = decide(src, words, filter, cell, scratch)?;
+    let verdict = decide(src, words, filter, cell, scratch, verdicts)?;
     // not for an entry the source could not look at: its `false` means "not decided"
     if src.skipped() == skipped {
         verdicts.remember(cell, verdict);
@@ -470,7 +487,14 @@ fn row_matches(
 
 /// Whether the string entry of `cell` satisfies `filter`, which is one of the filters that look at an entry: a word, a
 /// single character, a phrase, or equality with a text. `false` if the source skipped the entry.
-fn decide(src: &impl RowSource, words: &Words, filter: &Prepared, cell: u64, scratch: &mut Scratch) -> Result<bool> {
+fn decide(
+    src: &impl RowSource,
+    words: &Words,
+    filter: &Prepared,
+    cell: u64,
+    scratch: &mut Scratch,
+    verdicts: &mut Verdicts,
+) -> Result<bool> {
     if let Prepared::Equals { target: Target::Text { text, .. }, .. } = filter {
         let mut read = false;
         scratch.text.clear();
@@ -492,12 +516,13 @@ fn decide(src: &impl RowSource, words: &Words, filter: &Prepared, cell: u64, scr
     Ok(match filter {
         Prepared::WordMulti { ordinal, folded, ci, .. } => symbols.iter().any(|s| match s {
             Symbol::Word(o) if !ci => Some(*o) == *ordinal,
-            Symbol::Word(o) => words.get(*o).is_some_and(|w| caseless::default_case_fold_str(w) == *folded),
+            Symbol::Word(o) => verdicts.fold_equals(u64::from(*o), folded, || words.get(*o)),
             _ => false,
         }),
         Prepared::WordSingle { c, folded, ci, .. } => symbols.iter().any(|s| match s {
-            Symbol::Char(x) if !ci => x == c,
-            Symbol::Char(x) => caseless::default_case_fold_str(&x.to_string()) == *folded,
+            // the same character has the same fold, so it needs none
+            Symbol::Char(x) if !ci || x == c => x == c,
+            Symbol::Char(x) => verdicts.fold_equals(1 << 32 | u64::from(*x), folded, || Some(x.to_string())),
             _ => false,
         }),
         Prepared::Phrase { syms, .. } => symbols.windows(syms.len()).any(|window| {
