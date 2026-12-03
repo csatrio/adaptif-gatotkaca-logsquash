@@ -621,7 +621,9 @@ mod tests {
         produce(&writer, producers, rows).into_iter().for_each(|t| t.join().unwrap());
         assert_eq!(writer.flush().unwrap(), u64::from(producers) * rows);
         assert_complete_and_ordered(&stored(&frame), producers, rows);
-        // a sender made after the others are gone, and a push on this thread beside the writer
+        // a sender made after the others are gone, and a push on this thread beside the writer; the ingest thread may
+        // hold the lane of the last row for a moment after the flush
+        wait_until("nothing holds the lanes of the dropped senders", || writer.shared.lanes().is_empty());
         let mut late = writer.sender().unwrap();
         late.send(row(9, 0)).unwrap();
         assert_eq!(writer.shared.lanes.load().len(), 1, "the lanes of dropped senders are forgotten");
