@@ -46,8 +46,6 @@ What is left:
 6. **Latent flake:** `ingest::tests::rows_arrive_in_send_order_per_sender` asserts the lane list has one entry right
    after a flush, while the ingest thread may still hold the last row's lane for a moment. Wait for it, as the newer
    scenario does.
-7. **`loom_words` is a stand-in.** `Words` uses `OnceLock` and `arc-swap`, which loom cannot see. If the chain
-   protocol changes, the stand-in must change with it by hand.
 8. **A build with `--cfg gk_loom`** gives a `Store`, `PoolFs` and `IngestWriter` made of loom types, usable only in a
    loom model. A dependent that sets `gk_loom` for its own models gets them too. Decide whether to use a cfg name of
    this crate's own for everything outside `pool.rs`.
