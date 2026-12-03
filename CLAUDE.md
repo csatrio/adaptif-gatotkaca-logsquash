@@ -104,9 +104,10 @@ A design that belongs to the crate goes into `DESIGN.md`.
 |---|---|
 | List the recipes | `just --list` |
 | Format everything | `just fmt` |
-| Format check, clippy (with and without default features), shell lint, `just locks`, `just unsafe-modules` | `just check` |
+| Format check, clippy (with and without default features), shell lint, `just locks`, `just unsafe-modules`, `just zstd-calls` | `just check` |
 | No lock outside the places `DESIGN.md` section 16.1 lists | `just locks` |
 | `unsafe` allowed in exactly the three modules | `just unsafe-modules` |
+| No one-shot `zstd::bulk::compress` outside `src/codec.rs` (it makes a context per block) | `just zstd-calls` |
 | Tests (with and without default features) | `just test` |
 | **Done gate (run before declaring work finished)** | `just verify` |
 | Benchmarks | `cargo bench` (`-- --quick` for a fast pass) |

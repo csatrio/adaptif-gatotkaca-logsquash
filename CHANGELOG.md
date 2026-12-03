@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hour skips the segments of the other hours before it reads an index (0.70).
 - A sorted page orders only the rows it returns (a page of 50 by an unordered key: 0.31), and `count` builds no row
   numbers (indexed counts: 0.6).
+- A commit keeps one zstd compressor for the blocks of a segment: at `zstd_level: 3` it takes 0.67 of its time; at
+  the default level 19, where the compression itself is the cost, 0.98 to 0.99 (`DESIGN.md` decision 176).
 - Benchmarks and examples: `examples/readers.rs` (readers alone on a store), `examples/reader_memory.rs`, and new
   groups in `benches/store.rs` (`scan`, a store in 10 segments, the default zstd level).
 

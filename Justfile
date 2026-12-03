@@ -8,7 +8,7 @@ default:
 fmt: fmt-rust fmt-shell
 
 # Format check, lint, and the two source checks below. Writes nothing.
-check: check-rust check-shell locks unsafe-modules
+check: check-rust check-shell locks unsafe-modules zstd-calls
 
 # Fails if a `Mutex<`, `RwLock<` or `Condvar` is in `src/` outside the places that may hold one (DESIGN.md section 16.1).
 locks:
@@ -17,6 +17,11 @@ locks:
 # Fails unless `unsafe` is allowed in exactly `src/mapped.rs`, `src/filebytes.rs` and `src/pool.rs`.
 unsafe-modules:
     @scripts/check_unsafe.sh
+
+# Fails if `zstd::bulk::compress` is called in `src/` outside `src/codec.rs`: it makes a zstd context for every block,
+# where `codec::Compressor` keeps one for the blocks of a file (DESIGN.md decision 176).
+zstd-calls:
+    @! rg -n 'zstd::bulk::compress\(' src -g '!codec.rs' || { echo "zstd: a one-shot compress outside src/codec.rs makes a context per block; use codec::Compressor (DESIGN.md decision 176)"; exit 1; }
 
 # Tests.
 test: test-rust
