@@ -19,9 +19,9 @@ something quieter than the 8-reader contention figure (decision 163).
 - **`MappedSource::range` chunk by chunk** (`pending.rs`, `impl RowSource for MappedSource`): a range query over
   pending rows calls `cell` once per row; reading the cells of a column a chunk at a time would leave out the
   per-row lookup.
-- **The cached-block read of S3 again** (decision 166): it made several searches 5 to 30% faster and was reverted on a
-  figure it does not reach and on the noisy contention figure. `git revert 5f2f793` brings it back; its two new tests
-  have not run under Miri.
+- **`Frame::len`, `is_empty` and `pending_rows` count a failed view as 0 rows** (decision 172): they return no
+  `Result`, so a read-only store that cannot pick up a commit reads as empty, and `commit_if_full` sees nothing to
+  commit. `Frame::rows` no longer ends silently for this reason. Open: `try_` variants, which add public methods.
 
 ## Platforms
 

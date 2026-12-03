@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `Frame::rows` (and the row cursor of an `AsyncFrame`) ended without an error when a read-only store failed to pick
+  up a commit of its writer: the caller got fewer rows and no sign of it. It now yields that error once and then
+  ends (`DESIGN.md` decision 172).
+
 ### Changed
+
+- Reads write fewer shared counters, which matters with several reading threads (`DESIGN.md` decisions 169 to 171,
+  measured on Linux x86_64, AMD Ryzen 5 7520U): a page of 50 sorted results and a time-range count take 0.63 and
+  0.64 of their time; 4 threads paging through a sealed store get 1.50 times as many pages; 4 threads reading single
+  rows get 1.04 to 1.06 times as many, twice over (two changes).
+- Benchmarks and examples: `examples/readers.rs` (readers alone on a store), `examples/reader_memory.rs`, and new
+  groups in `benches/store.rs` (`scan`, a store in 10 segments, the default zstd level).
 
 - Dependency: `adaptif-gatotkaca-utils` updated from 0.17.0 to 0.17.1.
 - Documentation: `README.md` ("Benchmarks") and `DESIGN.md` section 16.13 give the speed of 0.4.0 against 0.2.2 on

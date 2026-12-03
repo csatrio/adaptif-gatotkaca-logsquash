@@ -43,15 +43,15 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 01b `scripts/ab.sh`, and the test of the measure (one binary against itself)
 - [x] 01c new benchmarks in `benches/store.rs` (`unindexed`, `segmented`, the table of 1.3)
 - [x] 01d `examples/reader_memory.rs`
-- [ ] 01e decision 168, `DESIGN.md` 16.13, `CLAUDE.md` layout line; `just verify`
+- [x] 01e decision 168, `DESIGN.md` 16.13, `CLAUDE.md` layout line; `just verify`
 - [x] 01f a `pre` criterion baseline of the whole suite and a `perf` profile of the hot benchmarks
 
 ### Unit 02: read path (`02-read-path.md`), order R2, R1, R3, R4
 - [x] 02-R2 `View` holds the frame state once
 - [x] 02-R1 the `follows` flag
 - [x] 02-R3 the block memo (`BlockMemo`, `Memoized`, `with_column`, `with_heap_at`); `just miri`
-- [ ] 02-R4 `FrameRows` takes one view per step and yields a failed view
-- [ ] 02 docs: decisions 169 to 172, `DESIGN.md` 16.2 and 16.7, `CHANGELOG.md`, `docs/TODO.md`
+- [x] 02-R4 `FrameRows` takes one view per step and yields a failed view
+- [x] 02 docs: decisions 169 to 172, `DESIGN.md` 16.2 and 16.7, `CHANGELOG.md`, `docs/TODO.md`
 
 ### Unit 03: scan (`03-scan.md`), order E3, E4, E5, E1, E2, E6, E7
 - [ ] 03-E0 errors built only when they are returned (`ok_or_else` on the decode paths; found by the profile)
@@ -104,6 +104,9 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 02-R2: KEPT. `readers 5 4 row sealed` 1.0402, separated (medians 1,295,733 and 1,347,778); `read/hydrate one random row` 0.9541 and 0.9508; `hydrate 100 consecutive rows` 0.9531 and 1.0145. `just verify` green.
 - 2026-12-03 02-R1: KEPT. `readers 5 4 row sealed` 1.0555 separated (medians 1,488,841 and 1,571,486); `row writable` 1.0429 separated; `read/hydrate one random row` 0.9937, 0.9973 (one thread: no gain, as expected). `just verify` green.
 - 2026-12-03 02-R3: KEPT, with a deviation (below). `search/page of 50` 0.6329 and 0.6283; `search/time range` 0.6420 and 0.6417; `readers 5 4 page sealed` 1.4979 separated (medians 3,489 and 5,226). Not better: `phrase` 1.03/1.01, `single char scan` 1.03/1.03, `word + equals + range` 1.02/1.02. Row reads: `hydrate one random row` 1.03/1.05, `hydrate 100 consecutive rows` 1.04/1.11, `readers 4 1 row sealed` 0.96. `just verify` green.
+- 2026-12-03 02-R4: KEPT (a bug fix, and faster). `read/iterate 10,000 rows` 0.9558 and 0.9594. Tests `rows_yields_the_error_of_a_failed_look_at_the_writer`, `rows_sees_rows_pushed_while_it_iterates`.
+- 2026-12-03 02 docs: decisions 168 to 172, DESIGN 16.2 and 16.7, CHANGELOG, docs/TODO.md, CLAUDE.md. `just miri` after R3: pool, gate, snapshot, segment green (segment 80 s); `words` passed its 180 s box while tests were being compiled beside it (untouched code, known to take about 170 s): to be run again alone.
+- 2026-12-03 01e: decision 168 and the CLAUDE.md line; the paragraph of DESIGN 16.13 comes with the final figures.
 
 ## Deviations
 

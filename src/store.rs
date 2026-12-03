@@ -1038,7 +1038,7 @@ impl<F> Frame<F>, async trait FrameAsync {
 impl<F: FileSystem> Frame<F> {
     /// An iterator over all rows in insertion order.
     pub fn rows(&self) -> FrameRows<'_, F> {
-        FrameRows { frame: self, next: 0 }
+        FrameRows::new(self)
     }
 }
 
@@ -1092,14 +1092,40 @@ impl<F: FileSystem> Iterator for RowIds<'_, F> {
 pub struct FrameRows<'a, F: FsBase = StdFs> {
     frame: &'a Frame<F>,
     next: u64,
+    /// Rows the dataframe had when it was last looked at: rows below it are read without looking again.
+    known: u64,
+    /// A look at the dataframe failed: the error was yielded and the iterator has ended.
+    failed: bool,
+}
+
+impl<'a, F: FsBase> FrameRows<'a, F> {
+    pub(crate) fn new(frame: &'a Frame<F>) -> Self {
+        Self { frame, next: 0, known: 0, failed: false }
+    }
 }
 
 io_impl! {
 impl<F> FrameRows<'_, F>, async trait FrameRowsAsync {
     /// The next row: `Iterator::next`, and the `next` of an [`AsyncFrameRows`].
+    ///
+    /// The dataframe is looked at again (for rows pushed meanwhile, and in a read-only store for news of the writer)
+    /// only when every row known so far was yielded. If that look fails, its error is yielded once and the iteration
+    /// is over: every later look would fail the same way, and it must not end as if the dataframe were finished.
     fn next_row(&mut self) -> Option<Result<Vec<OwnedValue>>> {
-        if self.next >= aw!(self.frame.len()) {
+        if self.failed {
             return None;
+        }
+        if self.next >= self.known {
+            match aw!(self.frame.view()) {
+                Ok(view) => self.known = view.len(),
+                Err(e) => {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if self.next >= self.known {
+                return None;
+            }
         }
         self.next += 1;
         Some(aw!(self.frame.row(self.next - 1)))
@@ -4441,6 +4467,50 @@ mod tests {
             assert!(matches!(run!(reader.create_frame("x", schema())).map(drop), Err(Error::ReadOnly)));
             assert!(matches!(seen.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)));
         }
+    }
+
+    #[test]
+    fn rows_sees_rows_pushed_while_it_iterates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..3).for_each(|id| _ = push(&frame, id));
+        let mut rows = frame.rows();
+        let ids = |rows: &mut FrameRows<'_>| -> Vec<OwnedValue> { rows.map(|row| row.unwrap()[0].clone()).collect() };
+        assert_eq!(ids(&mut rows), [OwnedValue::U64(0), OwnedValue::U64(1), OwnedValue::U64(2)]);
+        // at the end it looks again, every time it is asked
+        assert!(rows.next().is_none());
+        (3..5).for_each(|id| _ = push(&frame, id));
+        store.commit().unwrap();
+        assert_eq!(ids(&mut rows), [OwnedValue::U64(3), OwnedValue::U64(4)]);
+        assert!(rows.next().is_none());
+        push(&frame, 5);
+        assert_eq!(ids(&mut rows), [OwnedValue::U64(5)]);
+    }
+
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn rows_yields_the_error_of_a_failed_look_at_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let writer = store.create_frame("logs", schema()).unwrap();
+        let reader = Store::open_read_only(dir.path(), options()).unwrap();
+        let frame = reader.frame("logs").unwrap();
+        (0..3).for_each(|id| _ = push(&writer, id));
+        let mut rows = frame.rows();
+        for id in 0..3 {
+            assert_eq!(rows.next().unwrap().unwrap()[0], OwnedValue::U64(id));
+        }
+        // the writer commits, and the manifest the reader then has to read is damaged
+        store.commit().unwrap();
+        let manifest = dir.path().join("manifest");
+        let good = std::fs::read(&manifest).unwrap();
+        std::fs::write(&manifest, b"not a manifest").unwrap();
+        assert!(matches!(rows.next(), Some(Err(Error::Corrupt(_)))), "the failure is told, the dataframe has not ended");
+        assert!(rows.next().is_none() && rows.next().is_none(), "after the error the iteration is over");
+        // a new iteration over the repaired folder reads everything
+        std::fs::write(&manifest, good).unwrap();
+        assert_eq!(frame.rows().filter(|row| row.is_ok()).count(), 3);
     }
 
     #[test]

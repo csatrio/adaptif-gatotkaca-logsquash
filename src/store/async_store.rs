@@ -325,7 +325,7 @@ impl<F: AsyncFileSystem> AsyncFrame<F> {
     /// A cursor over all rows in insertion order: [`AsyncFrameRows::next`] gives them one by one. It ends at the rows
     /// the dataframe has when it gets there, as the iterator of [`Frame::rows`] does.
     pub fn rows(&self) -> AsyncFrameRows<'_, F> {
-        AsyncFrameRows { rows: FrameRows { frame: &self.frame, next: 0 } }
+        AsyncFrameRows { rows: FrameRows::new(&self.frame) }
     }
 }
 

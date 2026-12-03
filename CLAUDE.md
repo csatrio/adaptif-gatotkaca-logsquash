@@ -92,8 +92,9 @@ A design that belongs to the crate goes into `DESIGN.md`.
 - `examples/`: `quickstart.rs`, and the harnesses that measure size and speed on a corpus.
 - `benches/store.rs`: criterion benchmarks on synthetic logs.
 - `scratch/`: the local sample corpus, ignored by git. Never commit it or copy its contents into the repository.
-- `skills/`: vendored skill pages (below). `scripts/`: the format hook, the two source checks of `just check`, and the
-  time box of `just miri` and `just loom`.
+- `skills/`: vendored skill pages (below). `scripts/`: the format hook, the two source checks of `just check`, the
+  time box of `just miri` and `just loom`, and `ab.sh`, which runs two builds of an example alternately to compare
+  a figure (`DESIGN.md` decision 168).
   `docs/`: the document index and gotchas.
 - `Cargo.toml` `include`: what is published. Check a change to it, or a new top-level file, with
   `cargo package --list`.
