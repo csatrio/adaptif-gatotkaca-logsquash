@@ -15,7 +15,7 @@ categories = ["compression", "database-implementations", "data-structures"]
 include = ["src/**", "examples/**", "benches/**", "Cargo.toml", "/README.md", "AGENTS.md", "CHANGELOG.md", "DESIGN.md", "LICENSE-*"]
 
 [dependencies]
-adaptif-gatotkaca-utils = "0.17.0"
+adaptif-gatotkaca-utils = "0.17.1"
 arc-swap = "1.9"
 base64 = "0.23.1"
 bytes = "1.12.2"

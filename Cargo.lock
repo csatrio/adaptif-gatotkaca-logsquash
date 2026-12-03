@@ -27,9 +27,9 @@ dependencies = [
 
 [[package]]
 name = "adaptif-gatotkaca-utils"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74ee458b416ec1b2e61619b7234e33514488752207641974fa65731a7e229def"
+checksum = "6b5a0f57f0b92f5926781af21bfda618b3110f8cc24e0841f9d0b184814c5971"
 dependencies = [
  "crossbeam-utils",
  "loom",
