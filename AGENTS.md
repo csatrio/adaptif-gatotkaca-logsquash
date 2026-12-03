@@ -381,5 +381,7 @@ as errors, the shell lint, two source checks (`just locks`: no lock outside the 
 `cargo test --no-default-features`. When a lock-free module changes (`pool.rs`, `gate.rs`, `snapshot.rs`, `words.rs`,
 `ingest.rs`, the block cache and the file pool in `segment.rs`), also run `just miri` and `just loom`: each runs its
 groups in a time box of 180 s, and a group that passes its box has failed (a deadlock or a lost wake-up).
+A build with `--cfg gk_loom` has a store made of loom types (`Store`, `PoolFs`, `IngestWriter`), so a program that
+sets that flag for loom models of its own must not use this crate's store in them.
 Platform-specific behaviour (for example Windows file deletion) is covered by tests that run when someone runs
 `cargo test` on that platform by hand.
