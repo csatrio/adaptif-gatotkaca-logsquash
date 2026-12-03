@@ -39,15 +39,15 @@ before it is acted on.
 Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason beside it).
 
 ### Unit 01: measure (`01-measure.md`)
-- [ ] 01a `examples/readers.rs`
-- [ ] 01b `scripts/ab.sh`, and the test of the measure (one binary against itself)
-- [ ] 01c new benchmarks in `benches/store.rs` (`unindexed`, `segmented`, the table of 1.3)
-- [ ] 01d `examples/reader_memory.rs`
+- [x] 01a `examples/readers.rs`
+- [x] 01b `scripts/ab.sh`, and the test of the measure (one binary against itself)
+- [x] 01c new benchmarks in `benches/store.rs` (`unindexed`, `segmented`, the table of 1.3)
+- [x] 01d `examples/reader_memory.rs`
 - [ ] 01e decision 168, `DESIGN.md` 16.13, `CLAUDE.md` layout line; `just verify`
-- [ ] 01f a `pre` criterion baseline of the whole suite and a `perf` profile of the hot benchmarks
+- [x] 01f a `pre` criterion baseline of the whole suite and a `perf` profile of the hot benchmarks
 
 ### Unit 02: read path (`02-read-path.md`), order R2, R1, R3, R4
-- [ ] 02-R2 `View` holds the frame state once
+- [x] 02-R2 `View` holds the frame state once
 - [ ] 02-R1 the `follows` flag
 - [ ] 02-R3 the block memo (`BlockMemo`, `Memoized`, `with_column`, `with_heap_at`); `just miri`
 - [ ] 02-R4 `FrameRows` takes one view per step and yields a failed view
@@ -94,6 +94,20 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 
 (newest last: date, task, commit, figures)
 
+- 2026-12-03 01a to 01d: commit "01: examples readers and reader_memory, scripts/ab.sh, and the benchmarks".
+  The measure against itself (`scripts/ab.sh 7 /tmp/readers-pre /tmp/readers-pre -- 5 4 row sealed`): ratio 1.0032,
+  not separated; values 1.28 to 1.34 M reads/s. `page` spreads about 10% (2,780 to 3,160): use it with care.
+- 2026-12-03 01f: `perf` works. Profiles taken with `perf record <bench binary> --bench --profile-time 3 <filter>`
+  include the building of the store, so they only confirm: `phrase` spends its time in `tokenizer::symbols`,
+  `varint::get` and malloc.
+- 2026-12-03 02-R2: KEPT. `readers 5 4 row sealed` 1.0402, separated (medians 1,295,733 and 1,347,778); `read/hydrate one random row` 0.9541 and 0.9508; `hydrate 100 consecutive rows` 0.9531 and 1.0145. `just verify` green.
+
 ## Deviations
 
 (dated; what the specification said, what was done, why)
+
+- 2026-12-03, 01d: `examples/reader_memory.rs` builds its store in a run of its own (`build <folder>`), and reads in
+  another (`default <folder>`): in one process the peak memory would be the writer's.
+- 2026-12-03, 01b: one binary against itself came out "separated" once with 5 runs of 2 s (ratio 1.0144). With the
+  real settings (7 runs of 5 s) it is not. Rule K needs the ratio *and* the separation, so 1.4% never decides.
+- 2026-12-03: criterion baselines are taken per change with a filter (the named figures), not of the whole suite.
