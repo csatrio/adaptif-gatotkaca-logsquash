@@ -111,14 +111,6 @@ enum Message {
 mod lane {
     use super::{Arc, ORDER, model};
 
-    /// A counter on a cache line of its own. `sent` is written by the sender's thread and `done` by the ingest
-    /// thread, once per row each; side by side (and beside the counts of the `Arc` that holds the lane) every row
-    /// would move one line between two cores twice. 128: the line of x86_64 and aarch64 with its neighbour, which
-    /// the prefetcher of both pulls in.
-    #[repr(align(128))]
-    #[derive(Default)]
-    struct Line(model::AtomicU64);
-
     /// The progress of one sender's rows. A row in the channel holds a reference, so a lane lives until its sender is
     /// dropped and its last row is through.
     #[derive(Default)]
@@ -126,9 +118,9 @@ mod lane {
         /// Rows the sender handed to the channel, and for a moment the one it is about to hand over or to refuse.
         /// Changed by the sender only: added to before the row goes to the channel, taken off again if the row is
         /// refused.
-        sent: Line,
+        sent: model::AtomicU64,
         /// Rows that are through: pushed or failed. Added to by the ingest thread only, in the order of the sender.
-        done: Line,
+        done: model::AtomicU64,
     }
 
     impl Lane {
@@ -139,33 +131,33 @@ mod lane {
         /// `sent` first, then the flag: a close sets the flag first and then reads `sent` ([`Flush::close`]). One of
         /// the two sees the other.
         pub fn offer(&self, closed: &model::AtomicBool) -> bool {
-            self.sent.0.fetch_add(1, ORDER);
+            self.sent.fetch_add(1, ORDER);
             model::seq_cst();
             !closed.load(ORDER)
         }
 
         /// The sender: the row it offered goes nowhere. Without this a flush would wait for it.
         pub fn take_back(&self) {
-            self.sent.0.fetch_sub(1, ORDER);
+            self.sent.fetch_sub(1, ORDER);
         }
 
         /// The ingest thread: the next row of this sender is through (pushed or failed).
         pub fn finish(&self) {
-            self.done.0.fetch_add(1, ORDER);
+            self.done.fetch_add(1, ORDER);
         }
 
         pub fn sent(&self) -> u64 {
-            self.sent.0.load(ORDER)
+            self.sent.load(ORDER)
         }
 
         pub fn done(&self) -> u64 {
-            self.done.0.load(ORDER)
+            self.done.load(ORDER)
         }
 
         /// Whether a row among the first `target` of this sender is still on the way. The smaller of `target` and the
         /// `sent` of now counts: a row counted in `target` may have been refused and taken off `sent` since.
         fn behind(&self, target: u64) -> bool {
-            self.done.0.load(ORDER) < target.min(self.sent.0.load(ORDER))
+            self.done.load(ORDER) < target.min(self.sent.load(ORDER))
         }
     }
 
@@ -180,7 +172,7 @@ mod lane {
             let waiting = lanes
                 .into_iter()
                 .map(|lane| {
-                    let target = lane.sent.0.load(ORDER);
+                    let target = lane.sent.load(ORDER);
                     (lane, target)
                 })
                 .collect();
