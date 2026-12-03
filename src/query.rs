@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::index::{KIND_EQUAL, KIND_FOLD, KIND_WORD, SegmentIndex, fold_hash};
 use crate::schema::Schema;
 use crate::splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter, split_words};
-use crate::tokenizer::{Symbol, decode_with, symbols};
+use crate::tokenizer::{Symbol, decode_with, symbols_into};
 use crate::types::{ColumnType, OwnedValue, Value};
 use crate::words::Words;
 
@@ -365,72 +365,81 @@ fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
-fn row_symbols(src: &impl RowSource, row: u64, column: usize) -> Result<Option<Vec<Symbol>>> {
-    let (cell, null) = src.cell(row, column)?;
-    if null {
-        return Ok(None);
-    }
-    let mut found = None;
-    src.with_entry(cell, |tail| {
-        found = Some(symbols(tail)?);
-        Ok(())
-    })?;
-    Ok(found)
+/// What one evaluation reuses from row to row, so that a row allocates nothing. One per call of [`evaluate`].
+#[derive(Default)]
+struct Scratch {
+    /// The symbols of the entry being looked at.
+    symbols: Vec<Symbol>,
+    /// The decoded text of the entry being looked at (`Equals` on text).
+    text: Vec<u8>,
 }
 
-fn row_matches(src: &impl RowSource, words: &Words, filter: &Prepared, row: u64) -> Result<bool> {
-    Ok(match filter {
-        Prepared::Nothing => false,
-        Prepared::WordMulti { column, ordinal, folded, ci, .. } => match row_symbols(src, row, *column)? {
-            None => false,
-            Some(syms) => syms.iter().any(|s| match s {
-                Symbol::Word(o) if !ci => Some(*o) == *ordinal,
-                Symbol::Word(o) => words.get(*o).is_some_and(|w| caseless::default_case_fold_str(w) == *folded),
-                _ => false,
-            }),
-        },
-        Prepared::WordSingle { column, c, folded, ci } => match row_symbols(src, row, *column)? {
-            None => false,
-            Some(syms) => syms.iter().any(|s| match s {
-                Symbol::Char(x) if !ci => x == c,
-                Symbol::Char(x) => caseless::default_case_fold_str(&x.to_string()) == *folded,
-                _ => false,
-            }),
-        },
-        Prepared::Phrase { column, syms, .. } => match row_symbols(src, row, *column)? {
-            None => false,
-            Some(row_syms) => row_syms.windows(syms.len()).any(|window| {
-                window.iter().zip(syms).all(|(have, want)| match (have, want) {
-                    (Symbol::Word(a), QSym::Word(b)) => a == b,
-                    (Symbol::Char(a), QSym::Char(b)) => a == b,
-                    _ => false,
-                })
-            }),
-        },
-        Prepared::Equals { column, target } => {
+/// Whether `row` matches `filter`. A row whose entry the source skipped (see [`RowSource::skipped`]) does not match.
+fn row_matches(src: &impl RowSource, words: &Words, filter: &Prepared, row: u64, scratch: &mut Scratch) -> Result<bool> {
+    let column = match filter {
+        Prepared::Nothing => return Ok(false),
+        Prepared::Equals { column, target: Target::Null } => return Ok(src.cell(row, *column)?.1),
+        Prepared::Equals { column, target: Target::Cell(c) } => {
             let (cell, null) = src.cell(row, *column)?;
-            match target {
-                Target::Null => null,
-                Target::Cell(c) => !null && cell == *c,
-                Target::Text { text, .. } => {
-                    if null {
-                        return Ok(false);
-                    }
-                    let mut equal = false;
-                    src.with_entry(cell, |tail| {
-                        let mut decoded = Vec::new();
-                        decode_with(words, tail, &mut decoded)?;
-                        equal = decoded == text.as_bytes();
-                        Ok(())
-                    })?;
-                    equal
-                }
-            }
+            return Ok(!null && cell == *c);
         }
         Prepared::Range { column, lo, hi } => {
             let (cell, null) = src.cell(row, *column)?;
-            !null && cell >= *lo && cell <= *hi
+            return Ok(!null && cell >= *lo && cell <= *hi);
         }
+        Prepared::WordMulti { column, .. }
+        | Prepared::WordSingle { column, .. }
+        | Prepared::Phrase { column, .. }
+        | Prepared::Equals { column, target: Target::Text { .. } } => *column,
+    };
+    let (cell, null) = src.cell(row, column)?;
+    if null {
+        return Ok(false);
+    }
+    decide(src, words, filter, cell, scratch)
+}
+
+/// Whether the string entry of `cell` satisfies `filter`, which is one of the filters that look at an entry: a word, a
+/// single character, a phrase, or equality with a text. `false` if the source skipped the entry.
+fn decide(src: &impl RowSource, words: &Words, filter: &Prepared, cell: u64, scratch: &mut Scratch) -> Result<bool> {
+    if let Prepared::Equals { target: Target::Text { text, .. }, .. } = filter {
+        let mut read = false;
+        scratch.text.clear();
+        src.with_entry(cell, |tail| {
+            read = true;
+            decode_with(words, tail, &mut scratch.text).map(|_| ())
+        })?;
+        return Ok(read && scratch.text == text.as_bytes());
+    }
+    let mut read = false;
+    src.with_entry(cell, |tail| {
+        read = true;
+        symbols_into(tail, &mut scratch.symbols)
+    })?;
+    if !read {
+        return Ok(false);
+    }
+    let symbols = &scratch.symbols;
+    Ok(match filter {
+        Prepared::WordMulti { ordinal, folded, ci, .. } => symbols.iter().any(|s| match s {
+            Symbol::Word(o) if !ci => Some(*o) == *ordinal,
+            Symbol::Word(o) => words.get(*o).is_some_and(|w| caseless::default_case_fold_str(w) == *folded),
+            _ => false,
+        }),
+        Prepared::WordSingle { c, folded, ci, .. } => symbols.iter().any(|s| match s {
+            Symbol::Char(x) if !ci => x == c,
+            Symbol::Char(x) => caseless::default_case_fold_str(&x.to_string()) == *folded,
+            _ => false,
+        }),
+        Prepared::Phrase { syms, .. } => symbols.windows(syms.len()).any(|window| {
+            window.iter().zip(syms).all(|(have, want)| match (have, want) {
+                (Symbol::Word(a), QSym::Word(b)) => a == b,
+                (Symbol::Char(a), QSym::Char(b)) => a == b,
+                _ => false,
+            })
+        }),
+        // the filters that look at no entry were answered by the caller
+        Prepared::Nothing | Prepared::Equals { .. } | Prepared::Range { .. } => false,
     })
 }
 
@@ -482,6 +491,7 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
         Some((first, rest)) => rest.iter().fold(first.clone(), |acc, list| intersect(&acc, list)),
     };
     if !scans.is_empty() {
+        let mut scratch = Scratch::default();
         let mut kept = Vec::with_capacity(candidates.len());
         for row in candidates {
             let mut all = true;
@@ -489,7 +499,7 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
                 let skipped = src.skipped();
                 // A row that could not be looked at is not decided: its other filters are looked at too, so that one
                 // evaluation finds everything the source is missing for the row.
-                if !row_matches(src, words, filter, u64::from(row))? && src.skipped() == skipped {
+                if !row_matches(src, words, filter, u64::from(row), &mut scratch)? && src.skipped() == skipped {
                     all = false;
                     break;
                 }

@@ -453,7 +453,7 @@ impl Region {
         let limit = limit.min(self.published_len());
         let chunks = self.chunks.load();
         let index = chunks.partition_point(|c| c.start <= offset);
-        let chunk = index.checked_sub(1).map(|i| &chunks[i]).ok_or(Error::Corrupt("mapped offset"))?;
+        let chunk = index.checked_sub(1).map(|i| &chunks[i]).ok_or_else(|| Error::Corrupt("mapped offset"))?;
         let next = chunks.get(index).map_or(u64::MAX, |c| c.start);
         let end = next.min(limit).min(chunk.end());
         if offset >= end {
@@ -610,7 +610,7 @@ impl RegionView {
     /// The bytes from `offset` to the end of its chunk or of the view. A whole entry starting at `offset` is in it.
     pub(crate) fn slice_from(&self, offset: u64) -> Result<&[u8]> {
         let index = self.chunks.partition_point(|c| c.start <= offset);
-        let chunk = index.checked_sub(1).map(|i| &self.chunks[i]).ok_or(Error::Corrupt("mapped offset"))?;
+        let chunk = index.checked_sub(1).map(|i| &self.chunks[i]).ok_or_else(|| Error::Corrupt("mapped offset"))?;
         let end = self.chunks.get(index).map_or(u64::MAX, |c| c.start).min(self.limit).min(chunk.end());
         if offset >= end {
             return Err(Error::Corrupt("mapped offset past the published bytes"));
@@ -623,7 +623,7 @@ impl RegionView {
     /// The `len` bytes at `offset`, which must lie in one chunk.
     pub(crate) fn read(&self, offset: u64, len: u64) -> Result<&[u8]> {
         let slice = self.slice_from(offset)?;
-        slice.get(..len as usize).ok_or(Error::Corrupt("mapped read past the end of its chunk"))
+        slice.get(..len as usize).ok_or_else(|| Error::Corrupt("mapped read past the end of its chunk"))
     }
 
     /// The bytes `start..end`, borrowed when they lie in one chunk, copied otherwise.

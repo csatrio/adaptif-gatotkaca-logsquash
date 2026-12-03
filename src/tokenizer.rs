@@ -266,6 +266,13 @@ pub enum Symbol {
 /// Parses the stream at the start of `stream` into word-level symbols.
 pub fn symbols(stream: &[u8]) -> Result<Vec<Symbol>> {
     let mut out = Vec::new();
+    symbols_into(stream, &mut out)?;
+    Ok(out)
+}
+
+/// [`symbols`] into a buffer the caller reuses: `out` is cleared first. On an error it holds the symbols before it.
+pub(crate) fn symbols_into(stream: &[u8], out: &mut Vec<Symbol>) -> Result<()> {
+    out.clear();
     let mut pos = 0;
     for _ in 0..varint::get(stream, &mut pos)? {
         let value = varint::get(stream, &mut pos)?;
@@ -284,7 +291,7 @@ pub fn symbols(stream: &[u8]) -> Result<Vec<Symbol>> {
             }
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 fn take<'a>(stream: &'a [u8], pos: &mut usize, len: u64) -> Result<&'a [u8]> {
@@ -430,6 +437,20 @@ fn entropy_bits(bytes: &[u8]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbols_into_clears_and_matches_symbols() {
+        let tokenizer = Tokenizer::new(Words::new(1 << 20), TokenizerOptions::default());
+        let mut buffer = vec![Symbol::Inline; 3];
+        for text in ["", "one", "two words, and 0123456789abcdef0123456789abcdef", "x y"] {
+            let mut stream = BytesMut::new();
+            tokenizer.encode(text, &crate::splitter::DefaultSplitter, &mut stream).unwrap();
+            symbols_into(&stream, &mut buffer).unwrap();
+            assert_eq!(buffer, symbols(&stream).unwrap(), "{text:?}");
+        }
+        // a stream that is cut off: an error, and nothing of the stream before it is left out
+        assert!(symbols_into(&[2, 1], &mut buffer).is_err());
+    }
     use crate::dictionary::ENTRY_COST_BYTES;
     use crate::splitter::{DefaultSplitter, JsonEscapeSplitter};
     use proptest::prelude::*;

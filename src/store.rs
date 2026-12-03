@@ -261,7 +261,7 @@ fn read_schema(r: &mut Reader<'_>) -> Result<Schema> {
     let mut columns = Vec::new();
     for _ in 0..r.varint()? {
         let name = r.str()?;
-        let ty = ColumnType::from_code(r.u8()?).ok_or(Error::Corrupt("unknown column type"))?;
+        let ty = ColumnType::from_code(r.u8()?).ok_or_else(|| Error::Corrupt("unknown column type"))?;
         let bits = r.u8()?;
         let flags = ColumnFlags {
             json_escapes: bits & 1 != 0,
@@ -311,7 +311,7 @@ impl Manifest {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
-        let body_len = bytes.len().checked_sub(8).ok_or(Error::Corrupt("manifest is too short"))?;
+        let body_len = bytes.len().checked_sub(8).ok_or_else(|| Error::Corrupt("manifest is too short"))?;
         let (body, tail) = bytes.split_at(body_len);
         if body.get(..8) != Some(MANIFEST_MAGIC.as_slice()) {
             return Err(Error::Corrupt("manifest magic"));
@@ -369,7 +369,9 @@ fn decode_heap(bytes: &[u8], committed_words: u32, mut each: impl FnMut(u32, &st
         let mut pos = 0;
         for _ in 0..words {
             let len = varint::get(&raw, &mut pos)? as usize;
-            let word = raw.get(pos..pos.checked_add(len).ok_or(Error::Corrupt("word length"))?).ok_or(Error::Corrupt("heap block"))?;
+            let word = raw
+                .get(pos..pos.checked_add(len).ok_or_else(|| Error::Corrupt("word length"))?)
+                .ok_or_else(|| Error::Corrupt("heap block"))?;
             if ordinal >= committed_words {
                 return Err(Error::Corrupt("heap word count"));
             }
@@ -614,7 +616,7 @@ fn source_value(source: &impl RowSource, column: &Column, words: &Words, row: u6
         value = Some(decode_value(column.ty, false, cell, tail, words)?);
         Ok(())
     })?;
-    value.ok_or(Error::Corrupt("row heap entry"))
+    value.ok_or_else(|| Error::Corrupt("row heap entry"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -724,7 +726,7 @@ impl<F: FsBase> View<F> {
 
     /// The buffer holding an uncommitted `row`, its readable rows, and the row's number in it.
     fn buffer_row(&self, row: u64) -> Result<(&Arc<Pending>, u64, u64)> {
-        let mut local = row.checked_sub(self.committed_rows()).ok_or(Error::RowOutOfRange)?;
+        let mut local = row.checked_sub(self.committed_rows()).ok_or_else(|| Error::RowOutOfRange)?;
         if let Some((buffer, rows)) = self.committing() {
             if local < rows {
                 return Ok((buffer, rows, local));
@@ -901,7 +903,7 @@ impl<F> Frame<F>, async trait FrameAsync {
             }
             None => {
                 let (buffer, rows, local) = view.buffer_row(row)?;
-                let col = self.schema.columns().get(column).ok_or(Error::ColumnOutOfRange)?;
+                let col = self.schema.columns().get(column).ok_or_else(|| Error::ColumnOutOfRange)?;
                 buffer.with_source(rows, |source| source_value(source, col, &self.words, local, column))
             }
         }
@@ -909,7 +911,7 @@ impl<F> Frame<F>, async trait FrameAsync {
 
     /// Writes the text of a string cell into `out`; `false` for null.
     pub fn write_string(&self, row: u64, column: usize, out: &mut BytesMut) -> Result<bool> {
-        let col = self.schema.columns().get(column).ok_or(Error::ColumnOutOfRange)?;
+        let col = self.schema.columns().get(column).ok_or_else(|| Error::ColumnOutOfRange)?;
         if col.ty != ColumnType::String {
             return Err(Error::TypeMismatch { column: col.name.clone() });
         }
@@ -965,7 +967,7 @@ impl<F> Frame<F>, async trait FrameAsync {
         }
         let total = rows.len() as u64;
         if let Some(order) = page.order_by {
-            let column = self.schema.columns().get(order.column).ok_or(Error::ColumnOutOfRange)?;
+            let column = self.schema.columns().get(order.column).ok_or_else(|| Error::ColumnOutOfRange)?;
             if column.ty.is_variable() {
                 return Err(Error::TypeMismatch { column: column.name.clone() });
             }
@@ -1974,7 +1976,7 @@ impl<F> Store<F>, async trait StoreAsync {
             // the writer may have created it since this store was opened
             aw!(s.reload())?;
         }
-        find().ok_or(Error::UnknownFrame)
+        find().ok_or_else(|| Error::UnknownFrame)
     }
 
     /// Names of all dataframes.
@@ -2466,7 +2468,7 @@ impl<F> Shared<F>, async trait SharedAsync {
         let (heap_bytes, heap_words, old_id) = (committed.heap_bytes, committed.heap_words, committed.store_id);
         let o = &self.options;
         let new_words: Vec<&str> =
-            (heap_words..frozen.words).map(|i| self.words.get(i).ok_or(Error::Corrupt("missing word"))).collect::<Result<_>>()?;
+            (heap_words..frozen.words).map(|i| self.words.get(i).ok_or_else(|| Error::Corrupt("missing word"))).collect::<Result<_>>()?;
         let blocks = encode_heap_blocks(&new_words, o.heap_block_bytes, o.zstd_level)?;
         drop(new_words);
         let heap_len = aw!(self.fs.append_heap(&self.dir.join("heap.bin"), heap_bytes, blocks))?;
@@ -2831,7 +2833,7 @@ impl<F> Shared<F>, async trait SharedAsync {
             if let Plan::Fresh(_) = plan {
                 if let Some(heap) = &heap {
                     for ordinal in words.word_count()..manifest.heap_words {
-                        let word = heap.get((ordinal - have) as usize).ok_or(Error::Corrupt("missing word"))?;
+                        let word = heap.get((ordinal - have) as usize).ok_or_else(|| Error::Corrupt("missing word"))?;
                         if words.intern(word)? != ordinal {
                             return Err(Error::Corrupt("heap word ordinal"));
                         }

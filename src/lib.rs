@@ -14,7 +14,7 @@
 #![allow(clippy::module_name_repetitions)]
 // `x.ok_or(Error::Corrupt(..))` builds the error also when `x` is there, and then has to drop it: `Error` has variants
 // that own memory, so that drop is a call, once per decoded word. On the decode paths this was a third of the time of
-// a row read (DESIGN.md decision 173). They use `ok_or_else`, which clippy takes for needless.
+// a row read (DESIGN.md decision 185). They use `ok_or_else`, which clippy takes for needless.
 #![allow(clippy::unnecessary_lazy_evaluations)]
 
 pub mod cell;
