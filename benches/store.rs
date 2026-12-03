@@ -4,7 +4,7 @@
 
 use adaptif_gatotkaca_logsquash::{
     CacheOptions, Column, ColumnType, DataFrame, DefaultSplitter, IndexCache, IngestOptions, OrderBy, OwnedValue, Page, PendingMode, Query,
-    Schema, Store, StoreOptions, Tokenizer, TokenizerOptions, Value, Words,
+    Schema, Store, StoreLayout, StoreOptions, Tokenizer, TokenizerOptions, Value, Words,
 };
 use bytes::BytesMut;
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -130,6 +130,18 @@ fn segmented() -> &'static Path {
     DIR.get_or_init(|| sealed(StoreOptions { segment_rows: 10_000, ..options() })).path()
 }
 
+/// As [`segmented`], in a packed folder: the 10 segments in one file and their indexes in another.
+fn segmented_packed() -> &'static Path {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    DIR.get_or_init(|| sealed(StoreOptions { segment_rows: 10_000, layout: StoreLayout::Packed, ..options() })).path()
+}
+
+/// As [`committed`], in a packed folder.
+fn committed_packed() -> &'static Path {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    DIR.get_or_init(|| sealed(StoreOptions { layout: StoreLayout::Packed, ..options() })).path()
+}
+
 fn tokenizing(c: &mut Criterion) {
     let words = Words::new(64 << 20);
     let tokenizer = Tokenizer::new(words, TokenizerOptions::default());
@@ -196,12 +208,17 @@ fn inserting(c: &mut Criterion) {
 fn writing(c: &mut Criterion) {
     let mut group = c.benchmark_group("store");
     group.sample_size(10);
-    for (name, level) in [("commit 20k rows with indexes (zstd 3)", 3), ("commit 20k rows with indexes (zstd 19)", 19)] {
+    let (files, packed) = (StoreLayout::Files, StoreLayout::Packed);
+    for (name, level, layout) in [
+        ("commit 20k rows with indexes (zstd 3)", 3, files),
+        ("commit 20k rows with indexes (zstd 19)", 19, files),
+        ("commit 20k rows with indexes (zstd 3) (packed)", 3, packed),
+    ] {
         group.bench_function(name, |b| {
             b.iter_batched(
                 || {
                     let dir = tempfile::tempdir().unwrap();
-                    let store = Store::create(dir.path(), StoreOptions { zstd_level: level, ..options() }).unwrap();
+                    let store = Store::create(dir.path(), StoreOptions { zstd_level: level, layout, ..options() }).unwrap();
                     let frame = store.create_frame("logs", schema()).unwrap();
                     let mut rng = Rng(5);
                     for i in 0..20_000 {
@@ -272,6 +289,13 @@ fn reading(c: &mut Criterion) {
     group.bench_function("open_read_only (10 segments, indexes on demand)", |b| {
         b.iter(|| black_box(Store::open_read_only(segmented(), on_demand.clone()).unwrap()))
     });
+    let packed = segmented_packed();
+    group.bench_function("open_read_only (10 segments) (packed)", |b| {
+        b.iter(|| black_box(Store::open_read_only(packed, options()).unwrap()))
+    });
+    let packed = Store::open_read_only(committed_packed(), options()).unwrap();
+    let packed_frame = packed.frame("logs").unwrap();
+    group.bench_function("hydrate one random row (packed)", |b| b.iter(|| black_box(packed_frame.row(rng.next() % ROWS).unwrap())));
     group.finish();
 
     let mut group = c.benchmark_group("search");

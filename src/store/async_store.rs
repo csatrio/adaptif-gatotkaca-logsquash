@@ -8,7 +8,7 @@
 
 use super::{
     CommitTrigger, Frame, FrameAsync, FrameRows, FrameRowsAsync, IndexReport, RecoveryReport, RowIds, RowIdsAsync, Store, StoreAsync,
-    StoreOptions,
+    StoreLayout, StoreOptions,
 };
 use crate::error::Result;
 use crate::fs::{AsyncFileSystem, PoolFs};
@@ -123,6 +123,11 @@ impl<F: AsyncFileSystem> AsyncStore<F> {
     /// Bytes of decoded blocks, and of indexes loaded on demand, that the store holds now. See [`Store::cached_bytes`].
     pub fn cached_bytes(&self) -> usize {
         self.store.cached_bytes()
+    }
+
+    /// The layout of this folder. See [`Store::layout`].
+    pub fn layout(&self) -> StoreLayout {
+        self.store.layout()
     }
 
     /// The most segment files the store keeps open at once (default 64). See [`Store::max_open_segments`].

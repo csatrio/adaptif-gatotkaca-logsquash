@@ -82,11 +82,11 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 05 docs: decisions 178 to 180, `README.md`, `AGENTS.md`, `CHANGELOG.md`, `DESIGN.md`; memory figures
 
 ### Unit 06: packed layout (`06-packed.md`)
-- [ ] 06a manifest format 3, `StoreLayout`, create and open
-- [ ] 06b `SegmentReader::open_at`, `FileBytes::open_range`, the index and table ranges
-- [ ] 06c the packed commit, reload, `build_indexes`, `disk_bytes`
-- [ ] 06d tests of the matrices; both feature sets; `just miri`
-- [ ] 06 docs: decisions 181 and 182, `README.md`, `AGENTS.md`, `CHANGELOG.md`, `DESIGN.md` 7 and 16.12
+- [x] 06a manifest format 3, `StoreLayout`, create and open
+- [x] 06b `SegmentReader::open_at`, `FileBytes::open_range`, the index and table ranges
+- [x] 06c the packed commit, reload, `build_indexes`, `disk_bytes`
+- [x] 06d tests of the matrices; both feature sets; `just miri`
+- [x] 06 docs: decisions 181 and 182, `README.md`, `AGENTS.md`, `CHANGELOG.md`, `DESIGN.md` 7 and 16.12
 
 ### End
 - [ ] version 0.5.0 in `Cargo.toml`, `AGENTS.md` ("This guide describes"), `CHANGELOG.md`
@@ -125,6 +125,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 07 docs: decisions 183 and 184, DESIGN 14.7, CHANGELOG.
 - 2026-12-03 07-F3: KEPT (fixed alignment). Cause of a 2.6 times slower indexed search in the tree of unit 05: the compiler no longer inlined `varint::get` into `SegmentIndex::postings` (perf: 37% `postings`, 20% `varint::get`). `#[inline]` did not help (1.000, 0.998); `#[inline(always)]` did: with unit 05 `word 'rejected' in msg` 0.3955 (27.7 -> 10.9 us), `equals level = ERROR` 0.3823, `word in JSON 'line'` 0.3838. Without unit 05: `hydrate one random row` 0.8873, 0.9007; `hydrate 100 consecutive rows` 0.8792, 0.8909; `phrase 'in 5'` 0.7969, 0.8113; `word 'rejected'` 1.0025, 1.0001; not on its path: `tokenizer/encode` 1.04, 1.04, `push_row x1000 (in memory)` 1.02, 1.03. `just verify` green. Helper `/tmp/lsq/inl.sh` (the tree without and with `/tmp/lsq/varint.patch`).
 - 2026-12-03 05 (C1 to C3, one commit): DONE. Default not slower (fixed alignment, two rounds): `read/hydrate one random row` 0.9820, 0.9672; `(cache_bytes 0)` 1.0033, 0.9992; `open_read_only (10 segments)` 1.0047, 1.0004; `search/page of 50, sorted by id` 1.0066, 0.9757; `word 'rejected' in msg` 0.9990, 1.0078; `equals level = ERROR` 0.9927, 1.0071; `readers 5 4 row sealed` 1.0033 not separated. New `read/open_read_only (10 segments, indexes on demand)`: 0.769 ms against 8.93 ms at open. Memory (`reader_memory`, 2,000,000 rows, 200 segments, max resident, 3 runs, medians): default 529,572 KiB, small 73,060 KiB, tiny (4 MiB) 11,796 KiB; on 100,000 rows default 30,180 and small 30,248 (the store never reaches 64 MiB), tiny 10,208. `just verify` green (306 and 270 tests), `just miri` green (segment group about 80 s).
+- 2026-12-03 06 (a to d, one commit): DONE. Default layout not slower (fixed alignment, two rounds): `store/commit 20k rows with indexes (zstd 3)` 0.9704, 0.9927; `read/open_read_only (10 segments)` 0.9963, 0.9906; `read/hydrate one random row` 0.9197, 0.9395; `(cache_bytes 0)` 1.0013, 0.9990. Packed, recorded: commit 87.1 and 87.5 ms (files 86.4, 88.4); open of 10 segments 8.78, 8.77 ms (files 8.65, 8.60); a row 1,735 and 1,835 ns (files 1,711, 1,748). Tests: 14 new (321 with `mmap`, 284 without). `just verify` green; `just miri` green; `rg set_len src/store.rs`: `heap.bin` and the pending lock file only.
 
 ## Deviations
 
@@ -164,3 +165,18 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
   blocks never reach 64 MiB), so `build` takes a row count and the figure is taken on 2,000,000 rows; a mode `tiny`
   (4 MiB) shows the limit on the small store. (d) The list of API changes of 0.5.0 in `DESIGN.md` (as 16.11) is
   written once, with unit 06, at the end.
+- 2026-12-03, 06: (a) one commit for 06a to 06d: the manifest, the reader and the commit do not compile apart.
+  (b) `PackFile` is in `segment.rs` (it uses the pool's slots, which stay private there), and a packed reader holds
+  an `Arc<PackFile>` in place of the flag `owns_slot`: the pack file is then closed when its last reader goes, not
+  when the store goes while frames still read. (c) No `PackWriter` type: two functions of the file system
+  (`open_pack_writer`, `append_part`), since `io_impl!` makes methods, not types. (d) Tests: the specification's
+  `results_do_not_depend_on_the_layout` and `a_reader_follows_a_packed_writer` are
+  `search_matches_the_ground_truth_in_every_state_in_a_packed_folder` (the existing scenario of writer, following
+  reader, seal and reopen, run packed with compressed, plain and on-demand indexes and in memory mode);
+  `an_old_version_refuses_a_packed_folder` is the version assertions inside `format_2_is_written_unchanged`; the
+  three fault tests are one, `a_failed_packed_commit_leaves_stale_bytes_that_the_next_overwrites`, which fails every
+  write and rename of a commit and of a seal in turn (the heap, both pack files, the table, the manifest), plus
+  `stale_bytes_of_a_pack_file_are_not_part_of_the_store`. **Not tested: a failing `sync_all`** (the test file system
+  injects failures into writes and renames only). `a_block_outside_its_part_is_corrupt` runs on a reader made by hand
+  (no zstd), so Miri runs it. (e) Opening a packed folder with the published 0.4.0 was not done by hand; the test
+  asserts the version field that 0.4.0 compares.

@@ -135,7 +135,7 @@ The 1,000 rows above take about 25 KB on disk.
 
 | Term | Meaning |
 |---|---|
-| **Store** | A folder: `manifest`, `heap.bin`, segment files `f<id>-<n>.seg`, index files `.idx`, `words.idx`, `lock`. |
+| **Store** | A folder: `manifest`, `heap.bin`, segment files `f<id>-<n>.seg`, index files `.idx`, `words.idx`, `lock`. With `layout: StoreLayout::Packed`: `manifest`, `heap.bin`, `segments.bin`, `indexes.bin`, `lock`, however many commits. |
 | **Frame** | A named dataframe in a store (a table with a fixed schema). Many frames share the store's heap. |
 | **Segment** | The rows of one frame written by one commit, stored column by column in compressed blocks. |
 | **Heap** | Append-only list of the distinct multi-character words. A word's position is its ordinal. |
@@ -332,6 +332,7 @@ let options = StoreOptions {
 | `dedup_entries` | 4,000,000 | Whole-string dedup map of the buffer, reset on commit. |
 | `cache_bytes` | 32 MiB | Decoded blocks each segment reader keeps. |
 | `cache` | as 0.4.0 | `CacheOptions`: which blocks are kept (`column_blocks`, `row_heap_blocks`), a limit for the whole store (`store_bytes`), and index files loaded at open or on demand (`indexes`). `CacheOptions::small()` is indexes on demand and 64 MiB for the store. Results never depend on it; `Store::cached_bytes()` tells what is held. |
+| `layout` | `Files` | `StoreLayout::Packed` keeps all segments in `segments.bin` and all indexes and the word table in `indexes.bin`: five files in the folder in place of two per dataframe and commit. Chosen when the folder is created; an open reads it from the folder (`Store::layout()`). The same data, sizes, speed and results. |
 | `indexing` | true | Write index files on commit. |
 | `compress_indexes` | true | zstd-compress index files; off means memory-mapped. |
 | `tokenizer` | see docs | Thresholds of inline-run detection. |
@@ -448,6 +449,13 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
 - The format is versioned; a folder written with another format or splitter version fails with
   `Error::UnsupportedVersion`. 0.2 reads 0.1 folders and upgrades them at the first writable open; 0.1 cannot read
   a folder written by 0.2. 0.4.0 writes the same formats as 0.2: folders of 0.2.x open as they are. There is no 0.3.0.
+- A packed folder (`StoreLayout::Packed`, 0.5.0) has manifest format 3: it needs 0.5.0 or later, and 0.4.0 and older
+  refuse it with `Error::UnsupportedVersion`. A folder of separate files is written as before and stays readable by
+  0.2 to 0.4. There is no conversion between the two layouts: to change, write the rows into a new folder. A commit
+  that fails in a packed folder can leave bytes at the end of `segments.bin` and `indexes.bin`; they are not part of
+  the store, the next commit writes over them, and the files are never truncated (`disk_bytes` counts them). The
+  files of pending rows are apart from the five: give a `pending_dir`, or use `PendingMode::Memory`, to keep them
+  out of the folder while it is written (a sealed folder has none).
 - Pending rows (`PendingMode::Mapped`) survive a crash of the writer process, not a power loss or kernel crash. A read-only
   store follows a writer only in that mode; with `PendingMode::Memory` it sees what was committed when it was opened.
 - Opening a store with another `pending` mode or `pending_dir` than it was written with commits its pending rows (one

@@ -27,3 +27,9 @@ something quieter than the 8-reader contention figure (decision 163).
 
 Linux x86_64 ran `just verify`, `just miri` and `just loom` green on 2026-12-03 (the time of each Miri group and loom
 binary is in `DESIGN.md` 16.14); macOS on Apple silicon ran them during the 0.4.0 work. Windows is type-checked only (`cargo xwin check`, decision 123).
+
+- **Windows and the packed layout (0.5.0, `DESIGN.md` decision 182): not verified.** A packed folder is appended to and
+  written above its committed length while another process may have a range of `indexes.bin` mapped (a plain index,
+  `compress_indexes: false`, or the word table of a sealed folder). Whether Windows allows that write is not checked.
+  The test to run there by hand: `cargo test search_matches_the_ground_truth_in_every_state_in_a_packed_folder` (its
+  second scenario has plain indexes and a reader that follows the writer).

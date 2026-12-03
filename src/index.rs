@@ -196,7 +196,16 @@ pub(crate) struct SegmentIndex {
 impl SegmentIndex {
     /// Opens an index file and validates its structure (not its checksum).
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let bytes = FileBytes::open(path)?;
+        Self::from_file(FileBytes::open(path)?)
+    }
+
+    /// Opens the index that is the `len` bytes at `offset` of the file at `path` (a part of `indexes.bin`).
+    pub(crate) fn open_range(path: &Path, offset: u64, len: u64) -> Result<Self> {
+        Self::from_file(FileBytes::open_range(path, offset, len)?)
+    }
+
+    /// An index from the bytes of its file, compressed or plain.
+    fn from_file(bytes: FileBytes) -> Result<Self> {
         if bytes.starts_with(MAGIC_COMPRESSED) {
             let raw_len = bytes
                 .get(8..12)
@@ -319,7 +328,15 @@ impl WordTable {
     }
 
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let bytes = FileBytes::open(path)?;
+        Self::from_file(FileBytes::open(path)?)
+    }
+
+    /// Opens the table that is the `len` bytes at `offset` of the file at `path` (a part of `indexes.bin`).
+    pub(crate) fn open_range(path: &Path, offset: u64, len: u64) -> Result<Self> {
+        Self::from_file(FileBytes::open_range(path, offset, len)?)
+    }
+
+    fn from_file(bytes: FileBytes) -> Result<Self> {
         let count = bytes.get(8..12).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize);
         match count {
             Some(count) if bytes.starts_with(WORD_MAGIC) && bytes.len() == 12 + 4 * count + 8 => Ok(Self { bytes, count }),

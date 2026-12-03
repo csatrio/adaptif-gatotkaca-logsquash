@@ -56,7 +56,9 @@ Changing this crate itself? Also read `CLAUDE.md` in the repository: it holds th
    (for example `<root>/2026-11-21-b`) and retry the row there.
 8. **Do not mix `Value` types with the schema.** `push_row` takes one `Value` per column in column order and fails with
    `Error::TypeMismatch`, `ColumnCount`, `ValueOutOfRange` otherwise. It is atomic: a failed row stores nothing.
-9. **Do not delete or edit files in the folder by hand.** Commit points are atomic renames of `manifest`. Do not open
+9. **Do not delete or edit files in the folder by hand.** Commit points are atomic renames of `manifest`. In a
+   packed folder do not truncate or rewrite `segments.bin` and `indexes.bin` either, also not to "clean up" after a
+   failed commit: readers may have parts of them mapped, and the next commit reuses the space. Do not open
    the `lock` file either: on Unix, closing any handle of it releases the writer lock of the whole process.
 10. **Local file systems only** (or tmpfs) for the folder and the `pending_dir`: not NFS or other network file systems.
     A `FileSystem` of your own (recipe below) does not change this: the writer lock and the memory-mapped files are
@@ -309,6 +311,7 @@ folder size.
 | Smallest files | `row_heap_block_bytes: 4 << 20` (24.0% vs 25.5% of raw; random row read 1.9 ms vs 0.85 ms) |
 | Fastest random row reads | `row_heap_block_bytes: 64 << 10` (28.3% of raw, 0.36 ms) |
 | Fast ingest | `indexing: false`, `zstd_level: 3..9` (larger files), build indexes afterwards |
+| Few files in the folder | `layout: StoreLayout::Packed` at `create`: `manifest`, `lock`, `heap.bin`, `segments.bin`, `indexes.bin` however many commits (same data, speed and results; needs 0.5.0 or later to open; no conversion from or to the other layout; pending files are apart, see `pending_dir`) |
 | Less memory per reader | `cache: CacheOptions::small()` (index files loaded when a query needs them, 64 MiB of blocks and indexes for the whole store; a reader of 200 segments took 71 MiB in place of 517 MiB); or lower `cache_bytes` (32 MiB per segment by default) |
 | A reader that opens fast | `cache: CacheOptions { indexes: IndexCache::OnDemand, ..CacheOptions::default() }` (the open reads no index file; a damaged one fails the query that needs it, not the open) |
 | Index files read with mmap | `compress_indexes: false` (bigger index files, no decompress on open) |

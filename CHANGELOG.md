@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Results do not depend on the setting.
 - `Store::cached_bytes` and `AsyncStore::cached_bytes`: the bytes of blocks and of indexes loaded on demand that a
   store holds.
+- `StoreOptions::layout`, a `StoreLayout`: `Packed` keeps every segment in `segments.bin` and every index and the word
+  table in `indexes.bin`, so a folder holds five files (`manifest`, `lock`, `heap.bin` and those two) however many
+  commits there were, in place of two files per dataframe and commit (`DESIGN.md` decisions 181 and 182). The layout
+  is chosen at `Store::create` and read from the folder by every open (`Store::layout`, `AsyncStore::layout`). The
+  data, the sizes, the speed and the results are the same: a part of a pack file is byte for byte the file the other
+  layout writes. A packed folder has manifest format 3: 0.4.0 and older refuse it with `Error::UnsupportedVersion`.
+  The default layout is unchanged and still written as format 2. There is no converter between the layouts.
 
 ### Fixed
 
@@ -28,8 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking for code that writes out every field of `StoreOptions`:** it needs the new field `cache` (or
-  `..StoreOptions::default()`).
+- **Breaking for code that writes out every field of `StoreOptions`:** it needs the new fields `cache` and `layout`
+  (or `..StoreOptions::default()`).
+- A block that the index of its segment puts outside the segment is refused with `Error::Corrupt` before it is read.
 - Reads write fewer shared counters, which matters with several reading threads (`DESIGN.md` decisions 169 to 171,
   measured on Linux x86_64, AMD Ryzen 5 7520U): a page of 50 sorted results and a time-range count take 0.63 and
   0.64 of their time; 4 threads paging through a sealed store get 1.50 times as many pages; 4 threads reading single

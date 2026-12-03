@@ -262,7 +262,8 @@ impl<F: FsBase> Drop for Handle<F> {
     }
 }
 
-/// The place of one segment reader in its [`FilePool`].
+/// The place of one open file in its [`FilePool`]: the file of one segment reader, or the pack file that the readers
+/// of a packed store share ([`PackFile`]).
 struct ReaderSlot<F: FsBase> {
     /// The open file of the reader; empty after the pool closed it. Stored by any thread that opens the file
     /// (`FilePool::insert`) or closes it (`FilePool::close`), with no exclusion: each is one atomic swap, and whatever
@@ -507,6 +508,47 @@ impl StoreCache {
     }
 }
 
+/// `segments.bin` of a packed store, as its segment readers share it: one place in the file pool, one open file
+/// however many segments there are. The file grows while it is open (a commit appends to it), so what is compared
+/// when the pool closed it and it is opened again is its identity and that it still holds what the reader needs.
+pub(crate) struct PackFile<F: FsBase> {
+    path: PathBuf,
+    /// Device and inode of the file when the store was opened (`(0, 0)` where the platform has none).
+    id: (u64, u64),
+    slot: Arc<ReaderSlot<F>>,
+    pool: Arc<FilePool<F>>,
+}
+
+impl<F: FsBase> PackFile<F> {
+    /// The pack file at `path`, which had the identity `id` when its store was opened. It is opened by the first read.
+    pub(crate) fn new(path: PathBuf, id: (u64, u64), pool: &Arc<FilePool<F>>) -> Arc<Self> {
+        Arc::new(Self { path, id, slot: pool.register(), pool: Arc::clone(pool) })
+    }
+}
+
+impl<F: FsBase> Drop for PackFile<F> {
+    fn drop(&mut self) {
+        self.pool.close(&self.slot);
+    }
+}
+
+io_impl! {
+impl<F> PackFile<F>, async pub(crate) trait PackFileAsync {
+    /// The open pack file, opened again if the pool closed it. `least` is the length the caller needs it to have.
+    fn handle(&self, fs: &F, least: u64) -> Result<Arc<Handle<F>>> {
+        if let Some(handle) = self.pool.get(&self.slot) {
+            return Ok(handle);
+        }
+        let file = aw!(fs.open(&self.path, OpenMode::Read))?;
+        let stat = aw!(file.stat())?;
+        if stat.id != self.id || stat.len < least {
+            return Err(Error::Io(std::io::Error::other("segment file was replaced while the store was open")));
+        }
+        Ok(self.pool.insert(&self.slot, file))
+    }
+}
+}
+
 /// Reads rows of one segment file lazily, block by block. The file is opened through the store's [`FilePool`]; when the
 /// pool has closed it, the next block read opens it again.
 ///
@@ -523,6 +565,12 @@ pub(crate) struct SegmentReader<F: FsBase> {
     file_id: FileStat,
     slot: Arc<ReaderSlot<F>>,
     pool: Arc<FilePool<F>>,
+    /// The pack file the segment is a part of, in a packed store: the file is then the pack's, with its place in the
+    /// pool, and `path`, `file_id` and `slot` are not used.
+    pack: Option<Arc<PackFile<F>>>,
+    /// Where the segment starts in its file (0 in a file of its own) and how long it is. No read goes outside.
+    base: u64,
+    len: u64,
     index: Index,
     /// What the reader keeps for reuse.
     cells: Arc<Cells>,
@@ -537,7 +585,10 @@ impl<F: FsBase> Drop for SegmentReader<F> {
     fn drop(&mut self) {
         // the sum of the cache loses what this reader kept
         self.cache.empty(&self.cells);
-        self.pool.close(&self.slot);
+        // a pack file is closed by its `PackFile`, when the last reader of the store is gone
+        if self.pack.is_none() {
+            self.pool.close(&self.slot);
+        }
     }
 }
 
@@ -559,6 +610,35 @@ fn decode_column(raw: &[u8], rows: usize) -> Result<ColumnData> {
 }
 
 impl<F: FsBase> SegmentReader<F> {
+    /// A reader of the segment with `index` that is `span` (offset, length) of its file, with a cache of its own.
+    /// `place` is the file's place in its pool; `pack` the pack file, if the file is one.
+    fn new(
+        fs: &F,
+        path: PathBuf,
+        file_id: FileStat,
+        place: (Arc<ReaderSlot<F>>, Arc<FilePool<F>>),
+        pack: Option<Arc<PackFile<F>>>,
+        span: (u64, u64),
+        index: Index,
+    ) -> Self {
+        let cache = StoreCache::per_segment(DEFAULT_CACHE_BYTES);
+        Self {
+            fs: fs.clone(),
+            path,
+            file_id,
+            slot: place.0,
+            pool: place.1,
+            pack,
+            base: span.0,
+            len: span.1,
+            cells: cache.register(index.column_blocks.len(), index.heap_blocks.len()),
+            cache,
+            index,
+            #[cfg(test)]
+            evaluations: AtomicU64::new(0),
+        }
+    }
+
     /// Makes the reader keep its blocks under `cache` (the cache of its store) and not under one of its own. For a
     /// reader that has kept nothing yet.
     pub(crate) fn with_cache(mut self, cache: &Arc<StoreCache>) -> Self {
@@ -652,20 +732,39 @@ impl<F> SegmentReader<F>, async pub(crate) trait SegmentReaderAsync {
     pub(crate) fn open(fs: &F, path: &Path, columns: usize, pool: &Arc<FilePool<F>>) -> Result<Self> {
         let file = aw!(fs.open(path, OpenMode::Read))?;
         let file_id = aw!(file.stat())?;
-        let len = file_id.len;
+        let index = aw!(Self::read_index(&file, 0, file_id.len, columns))?;
+        let slot = pool.register();
+        pool.insert(&slot, file);
+        Ok(Self::new(fs, path.to_path_buf(), file_id, (slot, Arc::clone(pool)), None, (0, file_id.len), index))
+    }
+
+    /// Opens the segment that is the `len` bytes at `offset` of the pack file `pack`, with the checks of
+    /// [`SegmentReader::open`]. It has no file of its own: its reads go through the pack's.
+    pub(crate) fn open_at(fs: &F, pack: &Arc<PackFile<F>>, offset: u64, len: u64, columns: usize) -> Result<Self> {
+        let end = offset.checked_add(len).ok_or_else(|| Error::Corrupt("segment file is too short"))?;
+        let handle = aw!(pack.handle(fs, end))?;
+        let index = aw!(Self::read_index(&handle.file, offset, len, columns))?;
+        let file_id = FileStat { len: 0, id: pack.id };
+        let place = (Arc::clone(&pack.slot), Arc::clone(&pack.pool));
+        Ok(Self::new(fs, pack.path.clone(), file_id, place, Some(Arc::clone(pack)), (offset, len), index))
+    }
+
+    /// Reads and checks the header, the footer and the index of the segment that is the `len` bytes at `base` of
+    /// `file`.
+    fn read_index(file: &F::File, base: u64, len: u64, columns: usize) -> Result<Index> {
         if len < MAGIC.len() as u64 + FOOTER_LEN {
             return Err(Error::Corrupt("segment file is too short"));
         }
-        if aw!(file.read_exact_at(0, vec![0u8; MAGIC.len()]))? != MAGIC {
+        if aw!(file.read_exact_at(base, vec![0u8; MAGIC.len()]))? != MAGIC {
             return Err(Error::Corrupt("segment magic"));
         }
-        let footer = aw!(file.read_exact_at(len - FOOTER_LEN, vec![0u8; FOOTER_LEN as usize]))?;
+        let footer = aw!(file.read_exact_at(base + (len - FOOTER_LEN), vec![0u8; FOOTER_LEN as usize]))?;
         let mut r = Reader::new(&footer);
         let (offset, comp_len, raw_len, checksum) = (r.u64()?, r.u32()?, r.u32()?, r.u64()?);
         if r.take(8)? != FOOTER_MAGIC || offset.checked_add(u64::from(comp_len)) != Some(len - FOOTER_LEN) {
             return Err(Error::Corrupt("segment footer"));
         }
-        let comp = aw!(file.read_exact_at(offset, vec![0u8; comp_len as usize]))?;
+        let comp = aw!(file.read_exact_at(base + offset, vec![0u8; comp_len as usize]))?;
         if xxh3(&comp, 0) != checksum {
             return Err(Error::Corrupt("segment index checksum"));
         }
@@ -673,26 +772,16 @@ impl<F> SegmentReader<F>, async pub(crate) trait SegmentReaderAsync {
         if index.columns as usize != columns {
             return Err(Error::Corrupt("segment column count"));
         }
-        let slot = pool.register();
-        pool.insert(&slot, file);
-        let cache = StoreCache::per_segment(DEFAULT_CACHE_BYTES);
-        Ok(Self {
-            fs: fs.clone(),
-            path: path.to_path_buf(),
-            file_id,
-            slot,
-            pool: Arc::clone(pool),
-            cells: cache.register(index.column_blocks.len(), index.heap_blocks.len()),
-            cache,
-            index,
-            #[cfg(test)]
-            evaluations: AtomicU64::new(0),
-        })
+        Ok(index)
     }
 
     /// The open file of the segment, opened again if the pool closed it. A file that is gone fails with the error of
     /// opening it; a different file at the same path (another length or, on Unix, another inode) is an error too.
+    /// A pack file may have grown: it is the same file if it has its identity and still holds this segment.
     fn handle(&self) -> Result<Arc<Handle<F>>> {
+        if let Some(pack) = &self.pack {
+            return aw!(pack.handle(&self.fs, self.base + self.len));
+        }
         if let Some(handle) = self.pool.get(&self.slot) {
             return Ok(handle);
         }
@@ -715,9 +804,14 @@ impl<F> SegmentReader<F>, async pub(crate) trait SegmentReaderAsync {
     }
 
     fn read_block(&self, block: &BlockRef) -> Result<Vec<u8>> {
+        // A block lies before the footer of its segment. In a pack file the bytes after a segment are another
+        // segment's: a damaged index must not make this reader read its neighbour.
+        if block.offset.checked_add(u64::from(block.comp_len)).is_none_or(|end| end > self.len.saturating_sub(FOOTER_LEN)) {
+            return Err(Error::Corrupt("block is outside its segment"));
+        }
         // the handle keeps the file open for this read, whatever the pool does meanwhile
         let handle = aw!(self.handle())?;
-        let comp = aw!(handle.file.read_exact_at(block.offset, vec![0u8; block.comp_len as usize]))?;
+        let comp = aw!(handle.file.read_exact_at(self.base + block.offset, vec![0u8; block.comp_len as usize]))?;
         Self::unpack(block, &comp)
     }
 
@@ -1621,18 +1715,7 @@ mod tests {
         };
         let slot = pool.register();
         pool.insert(&slot, file);
-        let cache = StoreCache::per_segment(DEFAULT_CACHE_BYTES);
-        SegmentReader {
-            fs: fs.clone(),
-            path,
-            file_id,
-            slot,
-            pool: Arc::clone(pool),
-            cells: cache.register(blocks, blocks),
-            cache,
-            index,
-            evaluations: AtomicU64::new(0),
-        }
+        SegmentReader::new(fs, path, file_id, (slot, Arc::clone(pool)), None, (0, 64), index)
     }
 
     /// The cell of every row of column block `at` of a bare reader.
@@ -1847,6 +1930,52 @@ mod tests {
         assert!(counted <= 4 * 4 * BARE_BLOCK * 2, "the counts did not wrap below zero: {counted}");
         drop(readers);
         assert_eq!(cache.bytes(), 0);
+    }
+
+    /// A segment of a pack file reads only inside its part: a block that its index puts past its end (where the next
+    /// segment lies) is refused before anything is read.
+    #[test]
+    fn a_block_outside_its_part_is_corrupt() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(4));
+        let path = PathBuf::from("segments.bin");
+        fs.put(&path, vec![9; 300]);
+        let id = FileHandle::stat(&fs.open(&path, OpenMode::Read).unwrap()).unwrap().id;
+        let pack = PackFile::new(path.clone(), id, &pool);
+        // two segments of 100 bytes, at 8 and at 108
+        let (base, len) = (8, 100);
+        let inside = len - FOOTER_LEN;
+        let reader = |offset: u64, comp_len: u32| {
+            let block = BlockRef { offset, comp_len, raw_len: 0, checksum: 0 };
+            let index = Index {
+                rows: BARE_ROWS as u64,
+                block_rows: BARE_ROWS as u32,
+                columns: 1,
+                column_blocks: vec![ColumnBlock { block, min: 0, max: u64::MAX, non_null: BARE_ROWS as u32 }],
+                heap_blocks: vec![(0, block)],
+            };
+            let place = (Arc::clone(&pack.slot), Arc::clone(&pack.pool));
+            SegmentReader::new(&fs, path.clone(), FileStat { len: 0, id }, place, Some(Arc::clone(&pack)), (base, len), index)
+        };
+        let outside = |result: Result<Vec<u8>>| matches!(result, Err(Error::Corrupt("block is outside its segment")));
+        let block = |reader: &SegmentReader<MemFs>| reader.index.column_blocks[0].block;
+        for (offset, comp_len) in [(inside, 1), (inside - 3, 4), (len, 10), (150, 10), (u64::MAX, 2), (0, u32::MAX)] {
+            let reader = reader(offset, comp_len);
+            assert!(outside(reader.read_block(&block(&reader))), "{offset}+{comp_len}");
+            assert!(reader.verify().is_err() && SegmentRows::cell(&reader, 0, 0).is_err());
+        }
+        // a block that ends where the footer starts is read, at the offset of the segment in the file; its bytes are
+        // not a block (no checksum matches), which is another error
+        let reader = reader(inside - 4, 4);
+        assert!(matches!(reader.read_block(&block(&reader)), Err(Error::Corrupt("block checksum"))));
+        assert_eq!(pool.open_files(), 1, "the readers of a pack share its one open file");
+        drop(reader);
+        assert_eq!(pool.open_files(), 1, "a reader does not close the file of its pack");
+        drop(pack);
+        assert_eq!(pool.open_files(), 0);
+        // the pack file was replaced by a shorter one while the pool had it closed: refused when it is opened again
+        let pack = PackFile::new(path.clone(), id, &pool);
+        fs.put(&path, vec![9; 50]);
+        assert!(matches!(pack.handle(&fs, 108), Err(Error::Io(_))));
     }
 
     #[test]

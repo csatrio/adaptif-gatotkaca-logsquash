@@ -30,8 +30,8 @@ use crate::pending::{
 use crate::query::{self, BufferSource, Page, PageResult, Prepared, Query, RowSource};
 use crate::schema::{Column, ColumnFlags, Schema};
 use crate::segment::{
-    DEFAULT_MAX_OPEN_SEGMENTS, FilePool, Prefetch, SegmentInput, SegmentReader, SegmentReaderAsync, SegmentReaderPinned, SegmentRows,
-    StoreCache, WriteOptions, encode_segment,
+    DEFAULT_MAX_OPEN_SEGMENTS, FilePool, PackFile, Prefetch, SegmentInput, SegmentReader, SegmentReaderAsync, SegmentReaderPinned,
+    SegmentRows, StoreCache, WriteOptions, encode_segment,
 };
 use crate::snapshot::{Snapshot, SnapshotOption};
 use crate::sync::Unpoison;
@@ -51,8 +51,15 @@ pub use async_store::{AsyncFrame, AsyncFrameRows, AsyncRowIds, AsyncStore};
 
 const MANIFEST_MAGIC: &[u8; 8] = b"LSQMANI1";
 const HEAP_MAGIC: &[u8; 8] = b"LSQHEAP1";
-/// Version of the file formats written by this code (2: the manifest names the epoch of the pending buffer).
-const FORMAT_VERSION: u32 = 2;
+/// The newest manifest format this code reads (2: the manifest names the epoch of the pending buffer; 3: it names
+/// the layout of the folder, and in a packed folder where every segment and index is). A folder in the layout of
+/// separate files is written as format 2, so that older versions still open it.
+const FORMAT_VERSION: u32 = 3;
+/// The first bytes of a pack file.
+const PACK_MAGIC: &[u8; 8] = b"LSQPACK1";
+/// The segments of a packed folder, and its indexes and word table.
+const SEGMENTS_FILE: &str = "segments.bin";
+const INDEXES_FILE: &str = "indexes.bin";
 /// Version of the splitting rules (default and JSON-escape splitters); a folder is only opened if it matches.
 const SPLITTER_VERSION: u8 = 1;
 const HEAP_RECORD_HEADER: usize = 4 + 4 + 4 + 8;
@@ -113,6 +120,21 @@ impl CacheOptions {
     pub fn small() -> Self {
         Self { indexes: IndexCache::OnDemand, store_bytes: Some(64 << 20), ..Self::default() }
     }
+}
+
+/// How a store folder keeps its committed data ([`StoreOptions::layout`]). It is chosen when the folder is created
+/// and written in its manifest: an existing folder keeps its layout, and the opens ignore the option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StoreLayout {
+    /// One segment file and one index file per dataframe and commit, and `words.idx` (0.1 to 0.4). The default.
+    #[default]
+    Files,
+    /// All segments in `segments.bin`, all indexes and the word table in `indexes.bin`: with `manifest`, `lock` and
+    /// `heap.bin`, five files however many commits there were (the files of pending rows are apart: see
+    /// `pending_dir`). The data and the results are the same. Such a folder needs 0.5.0 or later to be opened, there
+    /// is no conversion between the layouts, and a commit that fails can leave bytes at the end of the two files that
+    /// the next commit writes over.
+    Packed,
 }
 
 /// When [`Store::commit_if_due`] commits, besides `StoreOptions::segment_rows` rows in one dataframe (DESIGN.md 14.9).
@@ -176,6 +198,9 @@ pub struct StoreOptions {
     /// What the store keeps in memory besides that limit per segment: which kinds of block, how much in the whole
     /// store, and when indexes are loaded (default: as 0.4.0).
     pub cache: CacheOptions,
+    /// The layout of a folder made by [`Store::create`] (default [`StoreLayout::Files`]). Ignored when a folder is
+    /// opened: [`Store::layout`] tells what it has.
+    pub layout: StoreLayout,
     /// Write search index files when committing (default true). Without them, searches scan the rows; the indexes can
     /// be built later with [`Store::build_indexes`].
     pub indexing: bool,
@@ -209,6 +234,7 @@ impl Default for StoreOptions {
             heap_block_bytes: 1 << 20,
             cache_bytes: crate::segment::DEFAULT_CACHE_BYTES,
             cache: CacheOptions::default(),
+            layout: StoreLayout::Files,
             indexing: true,
             compress_indexes: true,
             pending: PendingMode::Mapped,
@@ -270,10 +296,52 @@ fn new_store_id(dir: &Path) -> u128 {
 // ---------------------------------------------------------------------------------------------------------------------
 // Manifest
 
+/// A part of a pack file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Part {
+    offset: u64,
+    len: u64,
+}
+
+impl Part {
+    /// No part: a segment without an index, a folder without a word table.
+    const NONE: Part = Part { offset: 0, len: 0 };
+
+    /// Whether the part is not empty and lies in the first `bytes` bytes of a pack file, after its magic.
+    fn within(self, bytes: u64) -> bool {
+        self.offset >= PACK_MAGIC.len() as u64 && self.len > 0 && self.offset.checked_add(self.len).is_some_and(|end| end <= bytes)
+    }
+}
+
+/// Where a segment of a packed folder is in `segments.bin` and its index in `indexes.bin` ([`Part::NONE`]: it has no
+/// index).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackPlace {
+    segment: Part,
+    index: Part,
+}
+
+/// The committed lengths of the two pack files, and where the word table of a sealed folder is in `indexes.bin`
+/// ([`Part::NONE`]: there is none). Bytes of a pack file at or above its committed length are not part of the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackMeta {
+    segments_bytes: u64,
+    indexes_bytes: u64,
+    table: Part,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct SegmentMeta {
+    /// The name of the segment's file; in a packed folder a label only (no file has that name).
     file: String,
     rows: u64,
+    /// `Some` exactly in a packed folder.
+    place: Option<PackPlace>,
+}
+
+/// The name of segment `number` of dataframe `frame`.
+fn segment_name(frame: usize, number: u32) -> String {
+    format!("f{frame}-{number:06}.seg")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -299,6 +367,8 @@ struct Manifest {
     mapped: bool,
     /// Directory of the mapped pending buffer: empty for the store folder.
     pending_dir: String,
+    /// `Some` exactly in a packed folder ([`StoreLayout::Packed`]), which is written as format 3.
+    pack: Option<PackMeta>,
 }
 
 fn write_schema(w: &mut Writer, schema: &Schema) {
@@ -336,6 +406,14 @@ impl Manifest {
         w.u32(version);
         w.u8(SPLITTER_VERSION);
         w.u8(u8::from(self.sealed));
+        let packed = version >= 3 && self.pack.is_some();
+        if version >= 3 {
+            w.u8(u8::from(packed));
+        }
+        let part = |w: &mut Writer, part: Part| {
+            w.u64(part.offset);
+            w.u64(part.len);
+        };
         w.u64(self.heap_bytes);
         w.u32(self.heap_words);
         w.varint(self.frames.len() as u64);
@@ -347,6 +425,12 @@ impl Manifest {
             for segment in &frame.segments {
                 w.str(&segment.file);
                 w.u64(segment.rows);
+                if packed {
+                    // a segment of a packed folder always has its place (`open_segment` opens no other)
+                    let place = segment.place.unwrap_or(PackPlace { segment: Part::NONE, index: Part::NONE });
+                    part(&mut w, place.segment);
+                    part(&mut w, place.index);
+                }
             }
         }
         if version >= 2 {
@@ -356,13 +440,19 @@ impl Manifest {
             w.u8(u8::from(self.mapped));
             w.str(&self.pending_dir);
         }
+        if let (true, Some(pack)) = (packed, &self.pack) {
+            w.u64(pack.segments_bytes);
+            w.u64(pack.indexes_bytes);
+            part(&mut w, pack.table);
+        }
         let checksum = xxh3(&w.buf, 0);
         w.u64(checksum);
         w.buf
     }
 
+    /// The bytes of the manifest file: format 3 for a packed folder, format 2 otherwise (what 0.2 to 0.4 read).
     fn encode(&self) -> Vec<u8> {
-        self.encode_with_version(FORMAT_VERSION)
+        self.encode_with_version(if self.pack.is_some() { 3 } else { 2 })
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
@@ -380,6 +470,12 @@ impl Manifest {
             return Err(Error::UnsupportedVersion);
         }
         let sealed = r.u8()? != 0;
+        let packed = match if version >= 3 { r.u8()? } else { 0 } {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::Corrupt("manifest layout")),
+        };
+        let part = |r: &mut Reader<'_>| -> Result<Part> { Ok(Part { offset: r.u64()?, len: r.u64()? }) };
         let (heap_bytes, heap_words) = (r.u64()?, r.u32()?);
         let mut frames = Vec::new();
         for _ in 0..r.varint()? {
@@ -388,7 +484,9 @@ impl Manifest {
             let next_segment = r.u32()?;
             let mut segments = Vec::new();
             for _ in 0..r.varint()? {
-                segments.push(SegmentMeta { file: r.str()?, rows: r.u64()? });
+                let (file, rows) = (r.str()?, r.u64()?);
+                let place = if packed { Some(PackPlace { segment: part(&mut r)?, index: part(&mut r)? }) } else { None };
+                segments.push(SegmentMeta { file, rows, place });
             }
             frames.push(FrameMeta { name, schema, segments, next_segment });
         }
@@ -399,10 +497,24 @@ impl Manifest {
         } else {
             (0, 0, false, String::new())
         };
+        let pack = if packed { Some(PackMeta { segments_bytes: r.u64()?, indexes_bytes: r.u64()?, table: part(&mut r)? }) } else { None };
         if !r.is_empty() {
             return Err(Error::Corrupt("manifest has trailing bytes"));
         }
-        Ok(Self { sealed, heap_bytes, heap_words, frames, epoch, store_id, mapped, pending_dir })
+        if let Some(pack) = &pack {
+            // Every part lies below the committed length of its file, so that no read of this store reaches bytes a
+            // failed commit left behind, or the end of the file. Overlap is not looked for: a part is only read, and
+            // carries its own checksums.
+            let magic = PACK_MAGIC.len() as u64;
+            let optional = |part: Part, bytes: u64| part == Part::NONE || part.within(bytes);
+            let places = frames.iter().flat_map(|frame| &frame.segments).filter_map(|segment| segment.place);
+            let segments_fit =
+                { places }.all(|place| place.segment.within(pack.segments_bytes) && optional(place.index, pack.indexes_bytes));
+            if pack.segments_bytes < magic || pack.indexes_bytes < magic || !segments_fit || !optional(pack.table, pack.indexes_bytes) {
+                return Err(Error::Corrupt("manifest pack range"));
+            }
+        }
+        Ok(Self { sealed, heap_bytes, heap_words, frames, epoch, store_id, mapped, pending_dir, pack })
     }
 }
 
@@ -691,6 +803,26 @@ struct Segment<F: FsBase> {
     start: u64,
     reader: SegmentReader<F>,
     index: IndexSlot,
+    /// Where the segment and its index are, in a packed folder.
+    place: Option<PackPlace>,
+}
+
+/// Where the index of a segment is read from.
+enum IndexSource {
+    /// A file of its own.
+    File(PathBuf),
+    /// A part of `indexes.bin` (the path) of a packed folder.
+    Pack(PathBuf, Part),
+}
+
+impl IndexSource {
+    /// Reads (or maps) the index, through `std` (see [`crate::fs`]).
+    fn open(&self) -> Result<SegmentIndex> {
+        match self {
+            IndexSource::File(path) => SegmentIndex::open(path),
+            IndexSource::Pack(path, part) => SegmentIndex::open_range(path, part.offset, part.len),
+        }
+    }
 }
 
 /// Where the index of a segment is.
@@ -699,12 +831,17 @@ enum IndexSlot {
     None,
     /// Loaded when the segment was opened, and kept ([`IndexCache::AtOpen`]).
     Held(Arc<SegmentIndex>),
-    /// Loaded from this file when a query needs it ([`IndexCache::OnDemand`]); the reader of the segment keeps a
-    /// loaded one with its blocks.
-    OnDemand(PathBuf),
+    /// Loaded from there when a query needs it ([`IndexCache::OnDemand`]); the reader of the segment keeps a loaded
+    /// one with its blocks.
+    OnDemand(IndexSource),
 }
 
 impl<F: FsBase> Segment<F> {
+    /// What the manifest says of the segment.
+    fn meta(&self) -> SegmentMeta {
+        SegmentMeta { file: self.file.clone(), rows: self.rows, place: self.place }
+    }
+
     /// The index of the segment, loaded now if it is loaded on demand and not at hand. `None`: it has no index file.
     ///
     /// It reads through `std`, as the open of an index always did (see [`crate::fs`]), so on an asynchronous store it
@@ -714,11 +851,11 @@ impl<F: FsBase> Segment<F> {
         match &self.index {
             IndexSlot::None => Ok(None),
             IndexSlot::Held(index) => Ok(Some(Arc::clone(index))),
-            IndexSlot::OnDemand(path) => {
+            IndexSlot::OnDemand(source) => {
                 if let Some(index) = self.reader.kept_index() {
                     return Ok(Some(index));
                 }
-                let index = Arc::new(SegmentIndex::open(path)?);
+                let index = Arc::new(source.open()?);
                 self.reader.keep_index(&index);
                 Ok(Some(index))
             }
@@ -1282,6 +1419,8 @@ struct Committed {
     pending_dir: String,
     /// Bytes of the words in the word store at the last commit (to measure the pending words).
     word_bytes: u64,
+    /// The committed lengths of the pack files, in a packed folder.
+    pack: Option<PackMeta>,
 }
 
 impl Committed {
@@ -1295,6 +1434,7 @@ impl Committed {
             mapped: manifest.mapped,
             pending_dir: manifest.pending_dir.clone(),
             word_bytes,
+            pack: manifest.pack,
         }
     }
 }
@@ -1484,6 +1624,8 @@ struct Shared<F: FsBase> {
     segment_files: Arc<FilePool<F>>,
     /// What the segment readers of all dataframes keep in memory, and its limits (`StoreOptions::cache`).
     cache: Arc<StoreCache>,
+    /// `segments.bin` of a packed folder, which its segment readers share. Never changes: a folder keeps its layout.
+    pack: Option<Arc<PackFile<F>>>,
     /// The epochs of the mapped pending buffer. Commit gate, or reload gate.
     epochs: Snapshot<Epochs>,
     /// Serializes the reloads of a read-only store.
@@ -1510,6 +1652,14 @@ impl<F: FsBase> Drop for Shared<F> {
         let _writer = self.writer.lock().ignore_poison();
         self.writable.store(false, Ordering::Release);
     }
+}
+
+/// What the segments of a store are opened with: the pool of its open files, its cache, and its pack file if the
+/// folder is packed.
+struct SegmentHome<'a, F: FsBase> {
+    pool: &'a Arc<FilePool<F>>,
+    cache: &'a Arc<StoreCache>,
+    pack: Option<&'a Arc<PackFile<F>>>,
 }
 
 /// A folder with a shared word heap and dictionary and the dataframes that use them.
@@ -1659,7 +1809,8 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
         Ok(Claim::Ours(PendingLock { dir: pdir.to_path_buf(), store_id, lock }))
     }
 
-    /// Opens the segment `meta` of the folder `dir`, and its index file if there is one.
+    /// Opens the segment `meta` of the folder `dir`, and its index if there is one: files of their own, or parts of
+    /// the pack files when the folder is packed.
     fn open_segment(
         &self,
         dir: &Path,
@@ -1667,20 +1818,89 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
         columns: usize,
         start: u64,
         options: &StoreOptions,
-        kept: (&Arc<FilePool<Self>>, &Arc<StoreCache>),
+        home: SegmentHome<'_, Self>,
     ) -> Result<Segment<Self>> {
-        let (pool, cache) = kept;
-        let reader = aw!(SegmentReader::<Self>::open(self, &dir.join(&meta.file), columns, pool))?.with_cache(cache);
+        let reader = match (&meta.place, home.pack) {
+            (Some(place), Some(pack)) => aw!(SegmentReader::<Self>::open_at(self, pack, place.segment.offset, place.segment.len, columns))?,
+            (None, None) => aw!(SegmentReader::<Self>::open(self, &dir.join(&meta.file), columns, home.pool))?,
+            // `Manifest::decode` gives every segment of a packed folder a place, and no other segment one
+            _ => return Err(Error::Corrupt("manifest pack range")),
+        };
+        let reader = reader.with_cache(home.cache);
         if reader.rows() != meta.rows {
             return Err(Error::Corrupt("segment row count differs from the manifest"));
         }
-        let index_path = dir.join(meta.file.replace(".seg", ".idx"));
-        let index = match options.cache.indexes {
-            _ if !aw!(self.exists(&index_path))? => IndexSlot::None,
-            IndexCache::AtOpen => IndexSlot::Held(Arc::new(SegmentIndex::open(&index_path)?)),
-            IndexCache::OnDemand => IndexSlot::OnDemand(index_path),
+        let source = match &meta.place {
+            Some(place) if place.index == Part::NONE => None,
+            Some(place) => Some(IndexSource::Pack(dir.join(INDEXES_FILE), place.index)),
+            None => {
+                let path = dir.join(meta.file.replace(".seg", ".idx"));
+                if aw!(self.exists(&path))? { Some(IndexSource::File(path)) } else { None }
+            }
         };
-        Ok(Segment { file: meta.file.clone(), rows: meta.rows, start, reader, index })
+        let index = match (source, options.cache.indexes) {
+            (None, _) => IndexSlot::None,
+            (Some(source), IndexCache::AtOpen) => IndexSlot::Held(Arc::new(source.open()?)),
+            (Some(source), IndexCache::OnDemand) => IndexSlot::OnDemand(source),
+        };
+        Ok(Segment { file: meta.file.clone(), rows: meta.rows, start, reader, index, place: meta.place })
+    }
+
+    /// Checks the two pack files of a packed folder against the lengths `pack` of its manifest (each is there, has
+    /// its magic and is at least as long as committed), and gives `segments.bin` a place in `pool`.
+    fn open_pack(&self, dir: &Path, pack: &PackMeta, pool: &Arc<FilePool<Self>>) -> Result<Arc<PackFile<Self>>> {
+        let mut id = (0, 0);
+        for (name, committed) in [(INDEXES_FILE, pack.indexes_bytes), (SEGMENTS_FILE, pack.segments_bytes)] {
+            let file = aw!(self.open(&dir.join(name), OpenMode::Read))?;
+            let stat = aw!(file.stat())?;
+            // the length first: a file that lost its end has lost committed parts
+            if stat.len < committed {
+                return Err(Error::Corrupt("pack file is shorter than the manifest says"));
+            }
+            if aw!(file.read_exact_at(0, vec![0u8; PACK_MAGIC.len()]))? != PACK_MAGIC {
+                return Err(Error::Corrupt("pack file magic"));
+            }
+            id = stat.id;
+        }
+        Ok(PackFile::new(dir.join(SEGMENTS_FILE), id, pool))
+    }
+
+    /// Opens the pack file at `path` to write parts from its committed length `at` on. A missing file is an error
+    /// (`OpenMode::Write` would create one that starts with `at` zero bytes), a file shorter than `at` is damaged.
+    /// Nothing is cut off: what a failed commit left above `at` is written over (DESIGN.md decision 182).
+    fn open_pack_writer(&self, path: &Path, at: u64) -> Result<Self::File> {
+        if !aw!(self.exists(path))? {
+            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "a pack file is missing")));
+        }
+        let file = aw!(self.open(path, OpenMode::Write))?;
+        if aw!(file.stat())?.len < at {
+            return Err(Error::Corrupt("pack file is shorter than the manifest says"));
+        }
+        Ok(file)
+    }
+
+    /// Writes `bytes` at `*end` of the pack file `file` and moves `*end` past them; returns where they are.
+    fn append_part(&self, file: &Self::File, end: &mut u64, bytes: Vec<u8>) -> Result<Part> {
+        let part = Part { offset: *end, len: bytes.len() as u64 };
+        aw!(file.write_all_at(part.offset, bytes))?;
+        *end += part.len;
+        Ok(part)
+    }
+
+    /// The word table of the folder `dir` as `manifest` describes it: of a sealed folder, a file of its own or a part
+    /// of `indexes.bin`. `None`: not sealed, or it was never written (`Store::build_indexes` writes it).
+    fn open_word_table(&self, dir: &Path, manifest: &Manifest) -> Result<Option<WordTable>> {
+        if !manifest.sealed {
+            return Ok(None);
+        }
+        match &manifest.pack {
+            Some(pack) if pack.table == Part::NONE => Ok(None),
+            Some(pack) => Ok(Some(WordTable::open_range(&dir.join(INDEXES_FILE), pack.table.offset, pack.table.len)?)),
+            None => {
+                let path = dir.join("words.idx");
+                if aw!(self.exists(&path))? { Ok(Some(WordTable::open(&path)?)) } else { Ok(None) }
+            }
+        }
     }
 }
 }
@@ -1765,6 +1985,11 @@ impl<F: FsBase> Store<F> {
         self.shared.cache.bytes()
     }
 
+    /// The layout of this folder: what it was created with.
+    pub fn layout(&self) -> StoreLayout {
+        if self.shared.pack.is_some() { StoreLayout::Packed } else { StoreLayout::Files }
+    }
+
     /// Whether rows can still be added.
     pub fn is_writable(&self) -> bool {
         self.shared.writable.load(Ordering::Acquire)
@@ -1801,6 +2026,19 @@ impl<F> Store<F>, async trait StoreAsync {
         aw!(heap.write_all_at(0, HEAP_MAGIC.to_vec()))?;
         aw!(heap.sync_all())?;
         drop(heap);
+        // the pack files of a packed folder, durable before the manifest that names their 8 bytes
+        let pack = match options.layout {
+            StoreLayout::Files => None,
+            StoreLayout::Packed => {
+                for name in [SEGMENTS_FILE, INDEXES_FILE] {
+                    let file = aw!(fs.open(&dir.join(name), OpenMode::Create))?;
+                    aw!(file.write_all_at(0, PACK_MAGIC.to_vec()))?;
+                    aw!(file.sync_all())?;
+                }
+                let magic = PACK_MAGIC.len() as u64;
+                Some(PackMeta { segments_bytes: magic, indexes_bytes: magic, table: Part::NONE })
+            }
+        };
         let store_id = new_store_id(&dir);
         let mapped = options.mapped();
         let pending_text = if mapped { options.pending_dir_text()? } else { String::new() };
@@ -1828,10 +2066,16 @@ impl<F> Store<F>, async trait StoreAsync {
             store_id,
             mapped,
             pending_dir: pending_text,
+            pack,
         };
         aw!(fs.write_manifest(&dir, &manifest))?;
         let words = Words::new(options.dictionary_bytes);
         let cache = options.store_cache();
+        let segment_files = FilePool::new(DEFAULT_MAX_OPEN_SEGMENTS);
+        let pack_file = match &pack {
+            Some(pack) => Some(aw!(fs.open_pack(&dir, pack, &segment_files))?),
+            None => None,
+        };
         Ok(Self {
             shared: Arc::new(Shared {
                 fs,
@@ -1847,7 +2091,8 @@ impl<F> Store<F>, async trait StoreAsync {
                 frames: Snapshot::new(Vec::new()),
                 word_table: OnceLock::new(),
                 cache,
-                segment_files: FilePool::new(DEFAULT_MAX_OPEN_SEGMENTS),
+                pack: pack_file,
+                segment_files,
                 epochs: Snapshot::new(Epochs { committing: None, live: epoch }),
                 reload: Gate::new(),
                 recovery: RecoveryReport::default(),
@@ -1901,11 +2146,10 @@ impl<F> Store<F>, async trait StoreAsync {
             return Err(Error::ReadOnly);
         }
         if writable {
-            let known: Vec<String> = manifest
-                .frames
-                .iter()
-                .flat_map(|f| f.segments.iter().flat_map(|s| [s.file.clone(), s.file.replace(".seg", ".idx")]))
-                .collect();
+            // a packed folder has no file of a segment or an index: the names in its manifest are labels
+            let named = manifest.frames.iter().filter(|_| manifest.pack.is_none());
+            let known: Vec<String> =
+                named.flat_map(|f| f.segments.iter().flat_map(|s| [s.file.clone(), s.file.replace(".seg", ".idx")])).collect();
             for entry in aw!(fs.read_dir(dir))? {
                 let name = entry.to_string_lossy().into_owned();
                 let stray = (name.ends_with(".seg") || (name.ends_with(".idx") && name != "words.idx")) && !known.contains(&name);
@@ -1961,6 +2205,12 @@ impl<F> Store<F>, async trait StoreAsync {
         let follows = Arc::new(AtomicBool::new(!writable && manifest.mapped && !manifest.sealed));
         let segment_files = FilePool::new(DEFAULT_MAX_OPEN_SEGMENTS);
         let cache = options.store_cache();
+        // The pack files are checked and never cut back to their committed lengths, as `heap.bin` is above: a reader
+        // may have a part of them mapped (DESIGN.md decision 182).
+        let pack = match &manifest.pack {
+            Some(pack) => Some(aw!(fs.open_pack(dir, pack, &segment_files))?),
+            None => None,
+        };
 
         // The frames get the token when the writers of all their buffers are in it.
         let mut states = Vec::new();
@@ -1968,7 +2218,8 @@ impl<F> Store<F>, async trait StoreAsync {
             let mut segments = Vec::new();
             let mut start = 0;
             for segment in &meta.segments {
-                segments.push(Arc::new(aw!(fs.open_segment(dir, segment, meta.schema.len(), start, options, (&segment_files, &cache)))?));
+                let home = SegmentHome { pool: &segment_files, cache: &cache, pack: pack.as_ref() };
+                segments.push(Arc::new(aw!(fs.open_segment(dir, segment, meta.schema.len(), start, options, home))?));
                 start += segment.rows;
             }
             let (pending, frame_writer) = Pending::open(epochs.live.as_ref(), id, &meta.schema, &words, options)?;
@@ -2005,10 +2256,9 @@ impl<F> Store<F>, async trait StoreAsync {
                 })
             })
             .collect();
-        let table_path = dir.join("words.idx");
         let word_table = OnceLock::new();
-        if manifest.sealed && aw!(fs.exists(&table_path))? {
-            let _ = word_table.set(WordTable::open(&table_path)?);
+        if let Some(table) = aw!(fs.open_word_table(dir, &manifest))? {
+            let _ = word_table.set(table);
         }
         // a commit that a crash interrupted after its freeze: finished below
         let backlog = match (writable, opened.split, &epochs.live) {
@@ -2038,6 +2288,7 @@ impl<F> Store<F>, async trait StoreAsync {
             word_table,
             segment_files,
             cache,
+            pack,
             epochs: Snapshot::new(epochs.clone()),
             reload: Gate::new(),
             recovery,
@@ -2226,13 +2477,47 @@ impl<F> Store<F>, async trait StoreAsync {
     pub fn build_indexes_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<IndexReport> {
         let dir = path.as_ref();
         let _lock = acquire_writer_lock(dir)?;
-        let manifest = aw!(fs.read_manifest(dir))?;
+        let mut manifest = aw!(fs.read_manifest(dir))?;
         let words = Words::new(usize::MAX);
         aw!(fs.load_heap(&dir.join("heap.bin"), manifest.heap_bytes, manifest.heap_words, &words))?;
         let mut report = IndexReport { segments_indexed: 0, word_table_written: false };
         let segment_files = FilePool::new(1);
+        let flags = |c: &Column| c.flags.index_words || c.flags.case_insensitive || c.flags.index_equality;
+        if let Some(pack) = manifest.pack {
+            // A packed folder: the new indexes and the table are parts appended to `indexes.bin`, and the manifest
+            // that names them is the commit point (this holds the writer lock). Nothing to add writes nothing.
+            let pack_file = aw!(fs.open_pack(dir, &pack, &segment_files))?;
+            let indexes = aw!(fs.open_pack_writer(&dir.join(INDEXES_FILE), pack.indexes_bytes))?;
+            let mut next = pack;
+            for frame in &mut manifest.frames {
+                if !frame.schema.columns().iter().any(flags) {
+                    continue;
+                }
+                for segment in &mut frame.segments {
+                    let Some(place) = &mut segment.place else { return Err(Error::Corrupt("manifest pack range")) };
+                    if place.index != Part::NONE {
+                        continue;
+                    }
+                    let (offset, len) = (place.segment.offset, place.segment.len);
+                    let reader = aw!(SegmentReader::<F>::open_at(&fs, &pack_file, offset, len, frame.schema.len()))?;
+                    let bytes = aw!(reader.with_blocks(Prefetch::All, |rows| encode_index(&options, &frame.schema, rows, &words)))?;
+                    place.index = aw!(fs.append_part(&indexes, &mut next.indexes_bytes, bytes))?;
+                    report.segments_indexed += 1;
+                }
+            }
+            if manifest.sealed && next.table == Part::NONE {
+                next.table = aw!(fs.append_part(&indexes, &mut next.indexes_bytes, WordTable::encode(&words)))?;
+                report.word_table_written = true;
+            }
+            if next != pack {
+                aw!(indexes.sync_all())?;
+                drop(indexes);
+                manifest.pack = Some(next);
+                aw!(fs.write_manifest(dir, &manifest))?;
+            }
+            return Ok(report);
+        }
         for frame in &manifest.frames {
-            let flags = |c: &Column| c.flags.index_words || c.flags.case_insensitive || c.flags.index_equality;
             if !frame.schema.columns().iter().any(flags) {
                 continue;
             }
@@ -2306,13 +2591,15 @@ impl<F> Store<F>, async trait StoreAsync {
         Ok(())
     }
 
-    /// Size in bytes of the files of the store (manifest, heap and segments). The pending buffer is not counted.
+    /// Size in bytes of the files of the store (manifest, heap, segments and indexes). The pending buffer is not
+    /// counted. The pack files of a packed folder count whole, with what a failed commit left at their end.
     pub fn disk_bytes(&self) -> Result<u64> {
         let s = &self.shared;
         let mut total = 0;
         for entry in aw!(s.fs.read_dir(&s.dir))? {
             let name = entry.to_string_lossy();
-            if name == "manifest" || name == "heap.bin" || name.ends_with(".seg") || name.ends_with(".idx") {
+            let packed = s.pack.is_some() && (name == SEGMENTS_FILE || name == INDEXES_FILE);
+            if name == "manifest" || name == "heap.bin" || name.ends_with(".seg") || name.ends_with(".idx") || packed {
                 // a file removed since the listing (a manifest being replaced, an index being rebuilt) takes no space
                 total += aw!(s.fs.stat(&s.dir.join(&entry)))?.map_or(0, |stat| stat.len);
             }
@@ -2340,7 +2627,7 @@ impl<F: FsBase> Shared<F> {
                     FrameMeta {
                         name: frame.name.clone(),
                         schema: frame.schema.clone(),
-                        segments: state.segments.iter().map(|s| SegmentMeta { file: s.file.clone(), rows: s.rows }).collect(),
+                        segments: state.segments.iter().map(|s| s.meta()).collect(),
                         next_segment: state.next_segment,
                     }
                 })
@@ -2349,7 +2636,13 @@ impl<F: FsBase> Shared<F> {
             store_id: committed.store_id,
             mapped: committed.mapped,
             pending_dir: committed.pending_dir.clone(),
+            pack: committed.pack,
         }
+    }
+
+    /// What a segment of this store is opened with.
+    fn home(&self) -> SegmentHome<'_, F> {
+        SegmentHome { pool: &self.segment_files, cache: &self.cache, pack: self.pack.as_ref() }
     }
 
     /// With the commit gate held: an error if a commit, a seal or a `create_frame` panicked before (it may have switched
@@ -2635,15 +2928,18 @@ impl<F> Shared<F>, async trait SharedAsync {
         // the states do not change until the switch-over below: only the holder of the commit gate stores them
         let states: Vec<Arc<FrameState<F>>> = frames.iter().map(|frame| frame.state.load()).collect();
         let mut new_segments: Vec<Option<Segment<F>>> = frames.iter().map(|_| None).collect();
-        let written = aw!(self.write_commit(frozen, heap_len, committed.sealed, &frames, &states, &mut new_segments));
+        let written = aw!(self.write_commit(frozen, heap_len, &committed, &frames, &states, &mut new_segments));
         let (manifest, table) = match written {
             Ok(written) => written,
             Err(e) => {
-                // the segments that were written before the step that failed
+                // The segments that were written before the step that failed. In a packed folder there is no file to
+                // remove: what was written lies above the committed lengths, and the next commit writes over it.
                 for segment in new_segments.into_iter().flatten() {
                     let file = segment.file.clone();
                     drop(segment);
-                    aw!(self.remove_segment_files(&file));
+                    if committed.pack.is_none() {
+                        aw!(self.remove_segment_files(&file));
+                    }
                 }
                 return Err(e);
             }
@@ -2694,41 +2990,28 @@ impl<F> Shared<F>, async trait SharedAsync {
         Ok(())
     }
 
-    /// The files of a commit after the heap: one segment (and its index) per dataframe with committing rows, put into
+    /// What a commit writes after the heap: one segment (and its index) per dataframe with committing rows, put into
     /// `new_segments` as they are made, the word table of a seal, and last the manifest, which is the commit point.
-    /// When it fails, the caller removes the files of `new_segments`. `states` are the states of `frames`.
+    /// When it fails, the caller removes the files of `new_segments`. `states` are the states of `frames`, `committed`
+    /// what the manifest says now.
     fn write_commit(
         &self,
         frozen: &Frozen,
         heap_len: u64,
-        sealed: bool,
+        committed: &Committed,
         frames: &[Arc<Frame<F>>],
         states: &[Arc<FrameState<F>>],
         new_segments: &mut [Option<Segment<F>>],
     ) -> Result<(Manifest, Option<WordTable>)> {
-        for (i, (frame, state)) in frames.iter().zip(states).enumerate() {
-            let Some(committing) = &state.committing else { continue };
-            let rows = committing.rows()?;
-            if rows == 0 {
-                continue;
+        let (pack, table) = match &committed.pack {
+            Some(pack) => {
+                let (pack, table) = aw!(self.write_parts(frozen, pack, frames, states, new_segments))?;
+                (Some(pack), table)
             }
-            let meta = SegmentMeta { file: format!("f{}-{:06}.seg", frame.id, state.next_segment), rows };
-            let made = aw!(self.write_segment(frame, committing, &meta, state.committed_rows));
-            if made.is_err() {
-                aw!(self.remove_segment_files(&meta.file));
-            }
-            new_segments[i] = Some(made?);
-        }
-        let table = if frozen.seal {
-            let path = self.dir.join("words.idx");
-            aw!(self.fs.write_file_atomically(&path, WordTable::encode(&self.words)))?;
-            Some(WordTable::open(&path)?)
-        } else {
-            None
+            None => (None, aw!(self.write_files(frozen, frames, states, new_segments))?),
         };
-
         let manifest = Manifest {
-            sealed: frozen.seal || sealed,
+            sealed: frozen.seal || committed.sealed,
             heap_bytes: heap_len,
             heap_words: frozen.words,
             frames: frames
@@ -2736,9 +3019,8 @@ impl<F> Shared<F>, async trait SharedAsync {
                 .zip(states)
                 .zip(new_segments.iter())
                 .map(|((frame, state), new)| {
-                    let mut segments: Vec<SegmentMeta> =
-                        state.segments.iter().map(|s| SegmentMeta { file: s.file.clone(), rows: s.rows }).collect();
-                    segments.extend(new.as_ref().map(|s| SegmentMeta { file: s.file.clone(), rows: s.rows }));
+                    let mut segments: Vec<SegmentMeta> = state.segments.iter().map(|s| s.meta()).collect();
+                    segments.extend(new.as_ref().map(Segment::meta));
                     FrameMeta {
                         name: frame.name.clone(),
                         schema: frame.schema.clone(),
@@ -2751,9 +3033,90 @@ impl<F> Shared<F>, async trait SharedAsync {
             store_id: frozen.store_id,
             mapped: frozen.mapped,
             pending_dir: frozen.pending_text.clone(),
+            pack,
         };
         aw!(self.fs.write_manifest(&self.dir, &manifest))?;
         Ok((manifest, table))
+    }
+
+    /// The segments, indexes and word table of a commit in a folder of separate files ([`StoreLayout::Files`]).
+    fn write_files(
+        &self,
+        frozen: &Frozen,
+        frames: &[Arc<Frame<F>>],
+        states: &[Arc<FrameState<F>>],
+        new_segments: &mut [Option<Segment<F>>],
+    ) -> Result<Option<WordTable>> {
+        for (i, (frame, state)) in frames.iter().zip(states).enumerate() {
+            let Some(committing) = &state.committing else { continue };
+            let rows = committing.rows()?;
+            if rows == 0 {
+                continue;
+            }
+            let meta = SegmentMeta { file: segment_name(frame.id, state.next_segment), rows, place: None };
+            let made = aw!(self.write_segment(frame, committing, &meta, state.committed_rows));
+            if made.is_err() {
+                aw!(self.remove_segment_files(&meta.file));
+            }
+            new_segments[i] = Some(made?);
+        }
+        if !frozen.seal {
+            return Ok(None);
+        }
+        let path = self.dir.join("words.idx");
+        aw!(self.fs.write_file_atomically(&path, WordTable::encode(&self.words)))?;
+        Ok(Some(WordTable::open(&path)?))
+    }
+
+    /// The segments, indexes and word table of a commit in a packed folder: parts written to the two pack files from
+    /// their committed lengths `pack` on, synced, and read back before the manifest names them. Returns the lengths
+    /// the manifest is to name. A committed part is never written again: `pack` is what the holder of the commit gate
+    /// has, and the writing only moves up from it. When this fails, what it wrote stays above the committed lengths,
+    /// where nothing reads it and the next commit writes over it.
+    fn write_parts(
+        &self,
+        frozen: &Frozen,
+        pack: &PackMeta,
+        frames: &[Arc<Frame<F>>],
+        states: &[Arc<FrameState<F>>],
+        new_segments: &mut [Option<Segment<F>>],
+    ) -> Result<(PackMeta, Option<WordTable>)> {
+        let indexes_path = self.dir.join(INDEXES_FILE);
+        let segments = aw!(self.fs.open_pack_writer(&self.dir.join(SEGMENTS_FILE), pack.segments_bytes))?;
+        let indexes = aw!(self.fs.open_pack_writer(&indexes_path, pack.indexes_bytes))?;
+        let mut next = *pack;
+        let mut written: Vec<(usize, SegmentMeta)> = Vec::new();
+        for (i, (frame, state)) in frames.iter().zip(states).enumerate() {
+            let Some(committing) = &state.committing else { continue };
+            let rows = committing.rows()?;
+            if rows == 0 {
+                continue;
+            }
+            // one segment and its index in memory at a time, as with files
+            let (segment, index) = committing.encode_segment(&frame.schema, &self.words, &self.options)?;
+            let segment = aw!(self.fs.append_part(&segments, &mut next.segments_bytes, segment))?;
+            let index = match index {
+                Some(index) => aw!(self.fs.append_part(&indexes, &mut next.indexes_bytes, index))?,
+                None => Part::NONE,
+            };
+            written.push((i, SegmentMeta { file: segment_name(frame.id, state.next_segment), rows, place: Some(PackPlace { segment, index }) }));
+        }
+        if frozen.seal {
+            next.table = aw!(self.fs.append_part(&indexes, &mut next.indexes_bytes, WordTable::encode(&self.words)))?;
+        }
+        // durable before the manifest names them
+        aw!(segments.sync_all())?;
+        aw!(indexes.sync_all())?;
+        drop((segments, indexes));
+        for (i, meta) in &written {
+            let (columns, start) = (frames[*i].schema.len(), states[*i].committed_rows);
+            new_segments[*i] = Some(aw!(self.fs.open_segment(&self.dir, meta, columns, start, &self.options, self.home()))?);
+        }
+        let table = match frozen.seal {
+            true => Some(WordTable::open_range(&indexes_path, next.table.offset, next.table.len)?),
+            false => None,
+        };
+        Ok((next, table))
     }
 
     /// Encodes the rows of `committing` as the segment `meta` of `frame`, writes its files and opens it; `start` is the
@@ -2761,7 +3124,7 @@ impl<F> Shared<F>, async trait SharedAsync {
     fn write_segment(&self, frame: &Frame<F>, committing: &Pending, meta: &SegmentMeta, start: u64) -> Result<Segment<F>> {
         let (segment, index) = committing.encode_segment(&frame.schema, &self.words, &self.options)?;
         aw!(self.write_segment_files(&meta.file, segment, index))?;
-        aw!(self.fs.open_segment(&self.dir, meta, frame.schema.len(), start, &self.options, (&self.segment_files, &self.cache)))
+        aw!(self.fs.open_segment(&self.dir, meta, frame.schema.len(), start, &self.options, self.home()))
     }
 
     /// Writes the bytes of the segment `file` and of its index (`.seg` -> `.idx`) into the folder.
@@ -2891,6 +3254,10 @@ impl<F> Shared<F>, async trait SharedAsync {
             /// Another epoch (or none).
             Fresh(Option<Arc<Epoch>>),
         }
+        // a folder keeps its layout: a manifest of the other one is not of this store
+        if manifest.pack.is_some() != self.pack.is_some() {
+            return Err(Error::Corrupt("the manifest changed the layout of the folder"));
+        }
         let epochs = self.epochs.load();
         let named = |e: &Arc<Epoch>| e.number() == manifest.epoch && e.superseded_by() == 0;
         let plan = if epochs.base().is_some_and(named) {
@@ -2938,7 +3305,7 @@ impl<F> Shared<F>, async trait SharedAsync {
                 let mut start = committed_rows;
                 for segment in &meta.segments[segments.len()..] {
                     let columns = meta.schema.len();
-                    let opened = aw!(self.fs.open_segment(&self.dir, segment, columns, start, &self.options, (&self.segment_files, &self.cache)))?;
+                    let opened = aw!(self.fs.open_segment(&self.dir, segment, columns, start, &self.options, self.home()))?;
                     all.push(Arc::new(opened));
                     start += segment.rows;
                 }
@@ -2987,10 +3354,9 @@ impl<F> Shared<F>, async trait SharedAsync {
             }
             _ => None,
         };
-        let table_path = self.dir.join("words.idx");
-        let table = match manifest.sealed && self.word_table.get().is_none() && aw!(self.fs.exists(&table_path))? {
-            true => Some(WordTable::open(&table_path)?),
-            false => None,
+        let table = match self.word_table.get() {
+            None => aw!(self.fs.open_word_table(&self.dir, manifest))?,
+            Some(_) => None,
         };
 
         // The words committed since they were loaded, and the switch of the epochs, under the writer of the words (see
@@ -3905,13 +4271,29 @@ mod tests {
             check_search(&run!(store.frame("indexed")).unwrap(), "indexed, reopened, 3 segments");
             check_search(&run!(store.frame("plain")).unwrap(), "plain, reopened");
             run!(store.verify()).unwrap();
-            assert!(dir.path().join("f0-000000.idx").exists() && dir.path().join("words.idx").exists());
+            match store.layout() {
+                StoreLayout::Files => assert!(dir.path().join("f0-000000.idx").exists() && dir.path().join("words.idx").exists()),
+                StoreLayout::Packed => assert_eq!(folder_files(dir.path()), PACKED_FILES),
+            }
         }};
     }
 
     both_stores! {
         fn search_matches_the_ground_truth_in_every_state() {
             ground_truth_in_every_state!(options());
+        }
+    }
+
+    both_stores! {
+        /// `results_do_not_depend_on_the_layout`: the scenario above in a packed folder, where the reader that follows
+        /// the writer finds every new segment and index in a file it has open already, and the sealed store its word
+        /// table in `indexes.bin`. With plain indexes the reader has parts of that file mapped while the writer appends.
+        fn search_matches_the_ground_truth_in_every_state_in_a_packed_folder() {
+            ground_truth_in_every_state!(StoreOptions { layout: StoreLayout::Packed, ..options() });
+            ground_truth_in_every_state!(StoreOptions { layout: StoreLayout::Packed, compress_indexes: false, ..options() });
+            let on_demand = CacheOptions { indexes: IndexCache::OnDemand, ..CacheOptions::default() };
+            ground_truth_in_every_state!(StoreOptions { layout: StoreLayout::Packed, cache: on_demand, ..options() });
+            ground_truth_in_every_state!(StoreOptions { layout: StoreLayout::Packed, pending: PendingMode::Memory, ..options() });
         }
     }
 
@@ -4900,6 +5282,449 @@ mod tests {
         let store = Store::open_read_only(dir.path(), on_demand).unwrap();
         std::fs::remove_file(dir.path().join("f0-000002.idx")).unwrap();
         assert!(matches!(store.frame("indexed").unwrap().count(&errors), Err(Error::Io(_))));
+    }
+
+    // --- 0.5.0: the packed layout (DESIGN.md decisions 181 and 182) ------------------------------------------------
+
+    /// The files of a packed folder, sorted.
+    const PACKED_FILES: [&str; 5] = ["heap.bin", "indexes.bin", "lock", "manifest", "segments.bin"];
+
+    fn packed() -> StoreOptions {
+        StoreOptions { layout: StoreLayout::Packed, ..options() }
+    }
+
+    /// The names of the files of a folder that are not files of pending rows, sorted.
+    fn folder_files(dir: &Path) -> Vec<String> {
+        let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned());
+        let mut names: Vec<String> = names.filter(|name| !name.starts_with("p-")).collect();
+        names.sort();
+        names
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The manifest of a folder of separate files is what 0.4.0 wrote, byte for byte: older versions still open what
+    /// this one writes there. The bytes are those of the code before the packed layout.
+    #[test]
+    fn format_2_is_written_unchanged() {
+        let columns =
+            vec![Column::new("ts", ColumnType::TimestampMs), Column::new("line", ColumnType::String).index_words().case_insensitive()];
+        let segment = |file: &str, rows| SegmentMeta { file: file.into(), rows, place: None };
+        let mut manifest = Manifest {
+            sealed: true,
+            heap_bytes: 1234,
+            heap_words: 56,
+            frames: vec![FrameMeta {
+                name: "logs".into(),
+                schema: Schema::new(columns).unwrap(),
+                segments: vec![segment("f0-000000.seg", 100), segment("f0-000001.seg", 7)],
+                next_segment: 2,
+            }],
+            epoch: 9,
+            store_id: 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+            mapped: true,
+            pending_dir: "/dev/shm/x".into(),
+            pack: None,
+        };
+        const BEFORE: &str = "4c53514d414e4931020000000101d2040000000000003800000001046c6f6773020274730e0000046c696e65140a0002000000020d66302d3030303030302e73656764000000000000000d66302d3030303030312e736567070000000000000009000000000000000807060504030201100f0e0d0c0b0a09010a2f6465762f73686d2f782e34847018ff9444";
+        assert_eq!(hex(&manifest.encode()), BEFORE);
+        assert_eq!(Manifest::decode(&manifest.encode()).unwrap(), manifest);
+        // the version field is what an older version tests (`version > FORMAT_VERSION`): 2 here, 3 for a packed folder,
+        // which 0.4.0 and older therefore refuse with `UnsupportedVersion`
+        assert_eq!(manifest.encode()[8..12], 2u32.to_le_bytes());
+        let place = |at| PackPlace { segment: Part { offset: at, len: 40 }, index: Part::NONE };
+        manifest.frames[0].segments[0].place = Some(place(8));
+        manifest.frames[0].segments[1].place = Some(PackPlace { index: Part { offset: 8, len: 12 }, ..place(48) });
+        manifest.pack = Some(PackMeta { segments_bytes: 88, indexes_bytes: 30, table: Part { offset: 20, len: 10 } });
+        assert_eq!(manifest.encode()[8..12], 3u32.to_le_bytes());
+        assert_eq!(Manifest::decode(&manifest.encode()).unwrap(), manifest);
+    }
+
+    #[test]
+    fn a_packed_folder_has_five_files() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let mapped = StoreOptions { pending_dir: Some(elsewhere.path().to_path_buf()), ..packed() };
+        for options in [StoreOptions { pending: PendingMode::Memory, ..packed() }, mapped] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::create(dir.path(), options.clone()).unwrap();
+            assert_eq!(store.layout(), StoreLayout::Packed);
+            assert_eq!(folder_files(dir.path()), PACKED_FILES, "after the create");
+            let (a, b) =
+                (store.create_frame("indexed", search_schema(true)).unwrap(), store.create_frame("plain", search_schema(false)).unwrap());
+            for i in 0..120 {
+                push_search_row(&a, i);
+                push_search_row(&b, i);
+                if i % 20 == 19 {
+                    store.commit().unwrap();
+                }
+            }
+            store.seal().unwrap();
+            let files: Vec<String> =
+                std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            assert_eq!(files.len(), 5, "{files:?}");
+            assert_eq!(folder_files(dir.path()), PACKED_FILES);
+            let on_disk: u64 = ["manifest", "heap.bin", "segments.bin", "indexes.bin"]
+                .iter()
+                .map(|f| std::fs::metadata(dir.path().join(f)).unwrap().len())
+                .sum();
+            assert_eq!(store.disk_bytes().unwrap(), on_disk);
+            drop((a, b, store));
+            // the layout is the folder's: an open with the other one in its options reads what is there
+            let reopened = Store::open_read_only(dir.path(), StoreOptions { layout: StoreLayout::Files, ..options }).unwrap();
+            assert_eq!(reopened.layout(), StoreLayout::Packed);
+            check_search(&reopened.frame("indexed").unwrap(), "reopened");
+            check_search(&reopened.frame("plain").unwrap(), "reopened, plain");
+            assert_eq!(reopened.words_with_prefix("us", 2), ["user0", "user1"]);
+            reopened.verify().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Store::create(dir.path(), options()).unwrap().layout(), StoreLayout::Files);
+    }
+
+    /// The same rows in both layouts: every part of the pack files is the file of that segment or index in the other
+    /// folder, and the table part is its `words.idx`.
+    #[test]
+    fn both_layouts_hold_the_same_bytes() {
+        let write = |options: StoreOptions| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::create(dir.path(), StoreOptions { pending: PendingMode::Memory, ..options }).unwrap();
+            let (a, b) =
+                (store.create_frame("indexed", search_schema(true)).unwrap(), store.create_frame("plain", search_schema(false)).unwrap());
+            for i in 0..90 {
+                push_search_row(&a, i);
+                if i < 50 {
+                    push_search_row(&b, i);
+                }
+                if i % 30 == 29 {
+                    store.commit().unwrap();
+                }
+            }
+            store.seal().unwrap();
+            dir
+        };
+        for compress_indexes in [true, false] {
+            let (files, pack) =
+                (write(StoreOptions { compress_indexes, ..options() }), write(StoreOptions { compress_indexes, ..packed() }));
+            let read = |dir: &tempfile::TempDir, name: &str| std::fs::read(dir.path().join(name)).unwrap();
+            let (segments, indexes) = (read(&pack, "segments.bin"), read(&pack, "indexes.bin"));
+            let part = |bytes: &[u8], part: Part| bytes[part.offset as usize..(part.offset + part.len) as usize].to_vec();
+            let (there, here) = (read_manifest(files.path()).unwrap(), read_manifest(pack.path()).unwrap());
+            let mut parts = 0;
+            for (frame_there, frame_here) in there.frames.iter().zip(&here.frames) {
+                assert_eq!(frame_there.segments.len(), frame_here.segments.len());
+                for (segment_there, segment_here) in frame_there.segments.iter().zip(&frame_here.segments) {
+                    assert_eq!((&segment_there.file, segment_there.rows), (&segment_here.file, segment_here.rows));
+                    let place = segment_here.place.unwrap();
+                    assert_eq!(part(&segments, place.segment), read(&files, &segment_here.file), "{}", segment_here.file);
+                    let index = files.path().join(segment_here.file.replace(".seg", ".idx"));
+                    match index.exists() {
+                        true => assert_eq!(part(&indexes, place.index), std::fs::read(index).unwrap(), "index of {}", segment_here.file),
+                        false => assert_eq!(place.index, Part::NONE),
+                    }
+                    parts += 1;
+                }
+            }
+            assert_eq!(parts, 5, "three segments of one dataframe and two of the other");
+            let pack_meta = here.pack.unwrap();
+            assert_eq!(part(&indexes, pack_meta.table), read(&files, "words.idx"));
+            assert_eq!(
+                (pack_meta.segments_bytes, pack_meta.indexes_bytes),
+                (segments.len() as u64, indexes.len() as u64),
+                "nothing else in the files"
+            );
+            assert_eq!(read(&files, "heap.bin"), read(&pack, "heap.bin"));
+        }
+    }
+
+    both_stores! {
+        /// A write or rename that fails at any step of a commit or a seal in a packed folder returns the error, loses
+        /// no row and leaves the work to the next commit, which writes over what the failed one left in the pack
+        /// files: after it they hold the parts of the commits that happened and nothing else.
+        fn a_failed_packed_commit_leaves_stale_bytes_that_the_next_overwrites() {
+            let commit_steps = ["write heap.bin", "write segments.bin", "write indexes.bin", "write manifest.tmp", "rename manifest"];
+            let seal_steps = [&commit_steps[..3], &["write indexes.bin"], &commit_steps[3..]].concat();
+            for (seal, pending) in
+                [(false, PendingMode::Mapped), (false, PendingMode::Memory), (true, PendingMode::Mapped), (true, PendingMode::Memory)]
+            {
+                let options = StoreOptions { pending, ..packed() };
+                let mut failures = Vec::new();
+                for n in 1.. {
+                    let label = format!("seal {seal}, {pending:?}, step {n}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let fs = Fs::default();
+                    let store = run!(S::create_in(fs.clone(), dir.path(), options.clone())).unwrap();
+                    let frame = run!(store.create_frame("indexed", search_schema(true))).unwrap();
+                    (0..40).for_each(|i| push_search_row(&frame, i));
+                    run!(store.commit()).unwrap();
+                    (40..80).for_each(|i| push_search_row(&frame, i));
+                    let expected = all_rows(&frame);
+                    let before = read_manifest(dir.path()).unwrap().pack.unwrap();
+                    let finish = || if seal { run!(store.seal()) } else { run!(store.commit()) };
+
+                    fs.fail_at(n);
+                    let result = finish();
+                    let Some(failure) = fs.take_failure() else {
+                        result.expect(&label); // past the last step: nothing failed
+                        break;
+                    };
+                    assert!(matches!(&result, Err(Error::Io(e)) if e.to_string() == INJECTED), "{label}: {result:?}");
+                    assert_eq!(all_rows(&frame), expected, "{label}: the rows stay readable");
+                    check_search(&frame, &label);
+                    assert!(store.is_writable(), "{label}");
+                    if failure != "rename manifest" {
+                        assert_eq!(read_manifest(dir.path()).unwrap().pack.unwrap(), before, "{label}: nothing is committed");
+                    }
+                    failures.push(failure);
+                    finish().expect(&label);
+                    assert_eq!(run!(frame.pending_rows()), 0, "{label}");
+                    check_search(&frame, &format!("{label}, finished"));
+                    drop((frame, store));
+
+                    // what is committed is two segments, two indexes and the table of a seal: the bytes of the commit
+                    // that failed are not among them, and no file is longer than what is committed
+                    let manifest = read_manifest(dir.path()).unwrap();
+                    let pack = manifest.pack.unwrap();
+                    let places: Vec<PackPlace> = manifest.frames[0].segments.iter().map(|s| s.place.unwrap()).collect();
+                    assert_eq!(places.len(), 2, "{label}");
+                    let segments: u64 = places.iter().map(|place| place.segment.len).sum();
+                    let indexes: u64 = places.iter().map(|place| place.index.len).sum::<u64>() + pack.table.len;
+                    assert_eq!((pack.segments_bytes, pack.indexes_bytes), (8 + segments, 8 + indexes), "{label}");
+                    assert_eq!(pack.table != Part::NONE, seal, "{label}");
+                    let length = |name: &str| std::fs::metadata(dir.path().join(name)).unwrap().len();
+                    assert_eq!((length("segments.bin"), length("indexes.bin")), (pack.segments_bytes, pack.indexes_bytes), "{label}");
+
+                    let reopened = run!(S::open_read_only_in(fs.clone(), dir.path(), options.clone())).expect(&label);
+                    let reread = run!(reopened.frame("indexed")).unwrap();
+                    assert_eq!(all_rows(&reread), expected, "{label}");
+                    check_search(&reread, &format!("{label}, reopened"));
+                    run!(reopened.verify()).expect(&label);
+                    assert_eq!(reopened.recovery(), RecoveryReport::default(), "{label}");
+                }
+                let steps = if seal { &seal_steps[..] } else { &commit_steps[..] };
+                assert_eq!(failures, steps, "seal {seal}, {pending:?}");
+            }
+        }
+    }
+
+    /// A commit that failed after a longer one leaves bytes above the committed lengths; they are never cut off, and
+    /// neither a reopen for writing nor a reader looks at them.
+    #[test]
+    fn stale_bytes_of_a_pack_file_are_not_part_of_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = TestFs::default();
+        let options = StoreOptions { pending: PendingMode::Memory, ..packed() };
+        let store = Store::create_in(fs.clone(), dir.path(), options.clone()).unwrap();
+        let frame = store.create_frame("indexed", search_schema(true)).unwrap();
+        (0..10).for_each(|i| push_search_row(&frame, i));
+        store.commit().unwrap();
+        (10..200).for_each(|i| push_search_row(&frame, i));
+        fs.fail_at(4); // the manifest: both pack files hold the whole commit above their committed lengths
+        assert!(store.commit().is_err());
+        assert_eq!(fs.take_failure().as_deref(), Some("write manifest.tmp"));
+        let committed = read_manifest(dir.path()).unwrap().pack.unwrap();
+        let length = |name: &str| std::fs::metadata(dir.path().join(name)).unwrap().len();
+        let stale = (length("segments.bin"), length("indexes.bin"));
+        assert!(stale.0 > committed.segments_bytes && stale.1 > committed.indexes_bytes, "{stale:?} {committed:?}");
+        drop((frame, store)); // the pending rows were in memory: they are gone, the stale bytes are not
+
+        let reader = Store::open_read_only(dir.path(), options.clone()).unwrap();
+        assert_eq!(reader.frame("indexed").unwrap().len(), 10);
+        reader.verify().unwrap();
+        let store = Store::open(dir.path(), options).unwrap();
+        assert_eq!((length("segments.bin"), length("indexes.bin")), stale, "a pack file is never truncated");
+        let frame = store.frame("indexed").unwrap();
+        (10..20).for_each(|i| push_search_row(&frame, i));
+        store.commit().unwrap(); // shorter than the stale bytes: it lies inside them
+        assert_eq!((length("segments.bin"), length("indexes.bin")), stale);
+        let now = read_manifest(dir.path()).unwrap().pack.unwrap();
+        assert!(now.segments_bytes > committed.segments_bytes && now.segments_bytes < stale.0);
+        check_search(&frame, "written over stale bytes");
+        check_search(&reader.frame("indexed").unwrap(), "the reader, which does not follow a memory writer, still reads its 10 rows");
+        let fresh = Store::open_read_only(dir.path(), packed()).unwrap();
+        check_search(&fresh.frame("indexed").unwrap(), "a new reader");
+        fresh.verify().unwrap();
+        assert_eq!(store.disk_bytes().unwrap(), length("manifest") + length("heap.bin") + stale.0 + stale.1, "the stale end counts");
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_killed_packed_writer_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Store::create(dir.path(), packed()).unwrap().create_frame("indexed", search_schema(true)).unwrap());
+        // the child opens the folder with the default options: the layout is the folder's
+        let status = spawn_child("abort", dir.path()).wait().unwrap();
+        assert!(!status.success(), "the child aborts");
+        let reader = Store::open_read_only(dir.path(), options()).unwrap();
+        let seen = reader.frame("indexed").unwrap();
+        assert_eq!((reader.layout(), seen.len(), seen.pending_rows()), (StoreLayout::Packed, 250, 50));
+        check_search(&seen, "reader after the crash");
+        let store = Store::open(dir.path(), options()).unwrap();
+        assert_eq!(store.recovery(), RecoveryReport { pending_rows: 50, pending_files_missing: false });
+        let frame = store.frame("indexed").unwrap();
+        check_search(&frame, "recovered writer");
+        (250..260).for_each(|i| push_search_row(&frame, i));
+        store.commit().unwrap();
+        check_search(&frame, "recovered and committed");
+        check_search(&seen, "the reader followed");
+        store.seal().unwrap();
+        check_search(&seen, "the reader followed the seal");
+        assert_eq!(reader.words_with_prefix("us", 2), ["user0", "user1"]);
+        drop((frame, store, seen, reader));
+        assert_eq!(folder_files(dir.path()), PACKED_FILES);
+    }
+
+    /// A packed manifest that names a range outside the committed length of its file, or an unknown layout, is refused
+    /// when it is decoded: nothing is opened or read by it. The checksum is right in every case.
+    #[test]
+    fn a_damaged_packed_manifest_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), StoreOptions { pending: PendingMode::Memory, ..packed() }).unwrap();
+        let frame = store.create_frame("indexed", search_schema(true)).unwrap();
+        (0..30).for_each(|i| push_search_row(&frame, i));
+        store.seal().unwrap();
+        drop((frame, store));
+        let good = read_manifest(dir.path()).unwrap();
+        let (place, pack) = (good.frames[0].segments[0].place.unwrap(), good.pack.unwrap());
+        let refused = |label: &str, change: &dyn Fn(&mut PackPlace, &mut PackMeta)| {
+            let mut manifest = good.clone();
+            let (mut place, mut pack) = (place, pack);
+            change(&mut place, &mut pack);
+            manifest.frames[0].segments[0].place = Some(place);
+            manifest.pack = Some(pack);
+            let decoded = Manifest::decode(&manifest.encode());
+            assert!(matches!(decoded, Err(Error::Corrupt("manifest pack range"))), "{label}: {decoded:?}");
+            std::fs::write(dir.path().join("manifest"), manifest.encode()).unwrap();
+            assert!(matches!(Store::open_read_only(dir.path(), options()), Err(Error::Corrupt("manifest pack range"))), "{label}");
+        };
+        refused("a segment past the committed length", &|place, _| place.segment.len += 1);
+        refused("a segment inside the magic", &|place, _| place.segment.offset = 7);
+        refused("a segment of no bytes", &|place, _| place.segment.len = 0);
+        refused("a segment whose end overflows", &|place, _| place.segment = Part { offset: u64::MAX - 3, len: 8 });
+        refused("an index past the committed length", &|place, pack| place.index.len = pack.indexes_bytes);
+        refused("an index of no bytes at an offset", &|place, _| place.index = Part { offset: 9, len: 0 });
+        refused("an index whose end overflows", &|place, _| place.index = Part { offset: 8, len: u64::MAX });
+        refused("a table past the committed length", &|_, pack| pack.table.offset += 1);
+        refused("a table inside the magic", &|_, pack| pack.table = Part { offset: 0, len: 9 });
+        refused("committed lengths that cut the parts off", &|_, pack| pack.segments_bytes -= 1);
+        refused("a committed length below the magic", &|place, pack| {
+            (place.index, pack.table, pack.indexes_bytes) = (Part::NONE, Part::NONE, 7)
+        });
+
+        // the layout byte: offset 14, after the magic, the version, the splitter and the sealed flag
+        let mut bytes = good.encode();
+        bytes[14] = 2;
+        let body = bytes.len() - 8;
+        let checksum = xxh3(&bytes[..body], 0);
+        bytes[body..].copy_from_slice(&checksum.to_le_bytes());
+        assert!(matches!(Manifest::decode(&bytes), Err(Error::Corrupt("manifest layout"))));
+        // format 3 with the layout of separate files: read as such a folder (this code never writes it)
+        let files = Manifest { pack: None, frames: Vec::new(), ..good.clone() };
+        assert_eq!(Manifest::decode(&files.encode_with_version(3)).unwrap(), files);
+        // and the good one still opens
+        std::fs::write(dir.path().join("manifest"), good.encode()).unwrap();
+        Store::open_read_only(dir.path(), options()).unwrap().verify().unwrap();
+    }
+
+    #[test]
+    fn a_short_or_foreign_pack_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = StoreOptions { pending: PendingMode::Memory, ..packed() };
+        let store = Store::create(dir.path(), options.clone()).unwrap();
+        let frame = store.create_frame("indexed", search_schema(true)).unwrap();
+        (0..30).for_each(|i| push_search_row(&frame, i));
+        store.commit().unwrap();
+        (30..40).for_each(|i| push_search_row(&frame, i));
+        for name in ["segments.bin", "indexes.bin"] {
+            let path = dir.path().join(name);
+            let good = std::fs::read(&path).unwrap();
+            let opens = || Store::open_read_only(dir.path(), options.clone()).map(drop);
+            // shorter than the manifest says: at the open, and at the next commit of the store that is open
+            std::fs::write(&path, &good[..good.len() - 1]).unwrap();
+            assert!(matches!(opens(), Err(Error::Corrupt("pack file is shorter than the manifest says"))), "{name}");
+            assert!(matches!(store.commit(), Err(Error::Corrupt("pack file is shorter than the manifest says"))), "{name}");
+            // not a pack file
+            let mut foreign = good.clone();
+            foreign[0] ^= 1;
+            std::fs::write(&path, &foreign).unwrap();
+            assert!(matches!(opens(), Err(Error::Corrupt("pack file magic"))), "{name}");
+            // gone: the commit does not make a new one, which would start with zeros
+            std::fs::remove_file(&path).unwrap();
+            assert!(matches!(opens(), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound), "{name}");
+            assert!(matches!(store.commit(), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound), "{name}");
+            assert!(!path.exists(), "{name}");
+            std::fs::write(&path, &good).unwrap();
+            opens().unwrap();
+        }
+        // This store still has the `segments.bin` that was removed open, and writes into the one that took its place:
+        // what it wrote does not read back, so the commit fails before the manifest and nothing is committed.
+        assert!(store.commit().is_err());
+        assert_eq!(frame.len(), 40, "its rows stay readable");
+        drop((frame, store));
+        // a store opened on the files that are there now commits as ever
+        let store = Store::open(dir.path(), options).unwrap();
+        let frame = store.frame("indexed").unwrap();
+        assert_eq!(frame.len(), 30);
+        (30..40).for_each(|i| push_search_row(&frame, i));
+        store.commit().unwrap();
+        check_search(&frame, "after the pack files came back");
+        store.verify().unwrap();
+        // a folder of separate files does not look at a file with the name of a pack file
+        let plain = tempfile::tempdir().unwrap();
+        let store = Store::create(plain.path(), StoreOptions { pending: PendingMode::Memory, ..self::options() }).unwrap();
+        std::fs::write(plain.path().join("segments.bin"), b"not a pack").unwrap();
+        let frame = store.create_frame("indexed", search_schema(true)).unwrap();
+        (0..30).for_each(|i| push_search_row(&frame, i));
+        store.seal().unwrap();
+        check_search(&Store::open_read_only(plain.path(), self::options()).unwrap().frame("indexed").unwrap(), "separate files");
+    }
+
+    both_stores! {
+        fn build_indexes_appends_to_a_packed_folder() {
+            let dir = tempfile::tempdir().unwrap();
+            let unindexed = StoreOptions { indexing: false, ..packed() };
+            {
+                let store = run!(S::create(dir.path(), unindexed.clone())).unwrap();
+                let frame = run!(store.create_frame("indexed", search_schema(true))).unwrap();
+                let plain = run!(store.create_frame("plain", search_schema(false))).unwrap();
+                for i in 0..100 {
+                    push_search_row(&frame, i);
+                    push_search_row(&plain, i);
+                    if i == 69 {
+                        run!(store.commit()).unwrap();
+                    }
+                }
+                run!(store.seal()).unwrap();
+                check_search(&frame, "no index yet"); // scans, still correct
+            }
+            let sealed = read_manifest(dir.path()).unwrap();
+            assert!(sealed.frames.iter().flat_map(|f| &f.segments).all(|s| s.place.unwrap().index == Part::NONE));
+            // a folder that was sealed by a version that wrote no table part: the table is built too
+            let mut bare = sealed.clone();
+            bare.pack.as_mut().unwrap().table = Part::NONE;
+            std::fs::write(dir.path().join("manifest"), bare.encode()).unwrap();
+
+            let report = run!(S::build_indexes(dir.path(), options())).unwrap();
+            assert_eq!(report, IndexReport { segments_indexed: 2, word_table_written: true });
+            assert_eq!(folder_files(dir.path()), PACKED_FILES);
+            let built = read_manifest(dir.path()).unwrap();
+            let indexed = |manifest: &Manifest, frame: usize| manifest.frames[frame].segments.iter().filter(|s| s.place.unwrap().index != Part::NONE).count();
+            assert_eq!((indexed(&built, 0), indexed(&built, 1)), (2, 0), "only the dataframe with flagged columns");
+            assert!(built.pack.unwrap().indexes_bytes > sealed.pack.unwrap().indexes_bytes && built.pack.unwrap().table != Part::NONE);
+            let bytes = std::fs::read(dir.path().join("manifest")).unwrap();
+            let again = run!(S::build_indexes(dir.path(), options())).unwrap();
+            assert_eq!(again, IndexReport { segments_indexed: 0, word_table_written: false });
+            assert_eq!(std::fs::read(dir.path().join("manifest")).unwrap(), bytes, "nothing to add writes nothing");
+
+            let store = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let frame = run!(store.frame("indexed")).unwrap();
+            check_search(&frame, "indexes built later");
+            check_search(&run!(store.frame("plain")).unwrap(), "plain");
+            assert!(shared(&store).frames.load()[0].state.load().segments.iter().all(|s| !matches!(s.index, IndexSlot::None)));
+            run!(store.verify()).unwrap();
+            assert_eq!(run!(store.words_with_prefix("us", 2)), ["user0", "user1"]);
+        }
     }
 
     #[test]
