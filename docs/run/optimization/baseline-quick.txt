@@ -1,0 +1,94 @@
+    Finished `bench` profile [optimized + debuginfo] target(s) in 0.08s
+     Running benches/store.rs (target/release/build/adaptif-gatotkaca-logsquash/54f18a7d5b923a10/out/store-54f18a7d5b923a10)
+Gnuplot not found, using plotters backend
+Benchmarking tokenizer/encode 1000 JSON strings
+Benchmarking tokenizer/encode 1000 JSON strings: Analyzing
+tokenizer/encode 1000 JSON strings
+                        time:   [1.4159 ms 1.4185 ms 1.4192 ms]
+                        thrpt:  [80.231 MiB/s 80.269 MiB/s 80.420 MiB/s]
+
+Benchmarking dataframe/push_row x1000 (in memory)
+Benchmarking dataframe/push_row x1000 (in memory): Analyzing
+dataframe/push_row x1000 (in memory)
+                        time:   [3.1830 ms 3.1882 ms 3.2094 ms]
+                        thrpt:  [311.59 Kelem/s 313.65 Kelem/s 314.17 Kelem/s]
+Benchmarking dataframe/push_row x1000 into a store (mapped pending buffer)
+Benchmarking dataframe/push_row x1000 into a store (mapped pending buffer): Analyzing
+dataframe/push_row x1000 into a store (mapped pending buffer)
+                        time:   [4.0959 ms 4.1356 ms 4.2944 ms]
+                        thrpt:  [232.86 Kelem/s 241.80 Kelem/s 244.15 Kelem/s]
+Benchmarking dataframe/push_row x1000 into a store (memory pending buffer)
+Benchmarking dataframe/push_row x1000 into a store (memory pending buffer): Analyzing
+dataframe/push_row x1000 into a store (memory pending buffer)
+                        time:   [3.3269 ms 3.3281 ms 3.3283 ms]
+                        thrpt:  [300.45 Kelem/s 300.48 Kelem/s 300.58 Kelem/s]
+
+Benchmarking store/commit 20k rows with indexes (zstd 3)
+Benchmarking store/commit 20k rows with indexes (zstd 3): Analyzing
+store/commit 20k rows with indexes (zstd 3)
+                        time:   [101.97 ms 102.10 ms 102.13 ms]
+Benchmarking store/build_indexes (4 segments)
+Benchmarking store/build_indexes (4 segments): Analyzing
+store/build_indexes (4 segments)
+                        time:   [90.823 ms 90.899 ms 91.204 ms]
+
+Benchmarking read/open_read_only (100k rows)
+Benchmarking read/open_read_only (100k rows): Analyzing
+read/open_read_only (100k rows)
+                        time:   [4.9228 ms 4.9365 ms 4.9399 ms]
+Benchmarking read/hydrate one random row
+Benchmarking read/hydrate one random row: Analyzing
+read/hydrate one random row
+                        time:   [2.4105 µs 2.4294 µs 2.5047 µs]
+Benchmarking read/hydrate 100 consecutive rows
+Benchmarking read/hydrate 100 consecutive rows: Analyzing
+read/hydrate 100 consecutive rows
+                        time:   [188.52 µs 188.62 µs 188.65 µs]
+                        thrpt:  [530.09 Kelem/s 530.16 Kelem/s 530.44 Kelem/s]
+
+Benchmarking search/word 'rejected' in msg
+Benchmarking search/word 'rejected' in msg: Analyzing
+search/word 'rejected' in msg
+                        time:   [96.645 µs 96.656 µs 96.704 µs]
+Benchmarking search/word, case-insensitive
+Benchmarking search/word, case-insensitive: Analyzing
+search/word, case-insensitive
+                        time:   [96.318 µs 96.558 µs 96.618 µs]
+Benchmarking search/phrase 'in 5'
+Benchmarking search/phrase 'in 5': Analyzing
+search/phrase 'in 5'    time:   [56.585 ms 56.737 ms 56.775 ms]
+Benchmarking search/equals level = ERROR
+Benchmarking search/equals level = ERROR: Analyzing
+search/equals level = ERROR
+                        time:   [192.14 µs 192.87 µs 193.05 µs]
+Benchmarking search/word + equals + range
+Benchmarking search/word + equals + range: Analyzing
+search/word + equals + range
+                        time:   [510.45 µs 511.82 µs 512.16 µs]
+Benchmarking search/time range (text bounds)
+Benchmarking search/time range (text bounds): Analyzing
+search/time range (text bounds)
+                        time:   [15.157 µs 15.160 µs 15.161 µs]
+Benchmarking search/word in JSON 'line'
+Benchmarking search/word in JSON 'line': Analyzing
+search/word in JSON 'line'
+                        time:   [771.20 µs 774.69 µs 775.57 µs]
+Benchmarking search/single char scan ':'
+Benchmarking search/single char scan ':': Analyzing
+search/single char scan ':'
+                        time:   [53.739 ms 53.990 ms 54.052 ms]
+Benchmarking search/page of 50, sorted by id
+Benchmarking search/page of 50, sorted by id: Analyzing
+search/page of 50, sorted by id
+                        time:   [830.30 µs 831.13 µs 831.34 µs]
+Benchmarking search/prefix suggestions 'rej'
+Benchmarking search/prefix suggestions 'rej': Analyzing
+search/prefix suggestions 'rej'
+                        time:   [161.34 ns 163.42 ns 163.94 ns]
+
+Benchmarking ingest/4 senders x 25,000 rows, then close
+Benchmarking ingest/4 senders x 25,000 rows, then close: Analyzing
+ingest/4 senders x 25,000 rows, then close
+                        time:   [391.78 ms 404.91 ms 408.19 ms]
+                        thrpt:  [244.98 Kelem/s 246.97 Kelem/s 255.25 Kelem/s]
+
