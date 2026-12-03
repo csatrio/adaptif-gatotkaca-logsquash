@@ -388,7 +388,8 @@ Opening a store read-only takes 80–90 ms on the whole corpus. A single-charact
 index usefully and takes about 0.7 s.
 
 Micro-benchmarks (`cargo bench --bench store`, synthetic rows, warm cache, Apple Silicon; relative numbers; measured
-on 0.1 and unchanged in this table since):
+on 0.1 and unchanged in this table since; the same suite on 0.2.2 and 0.4.0 on Linux is in [DESIGN.md](DESIGN.md),
+section 16.13):
 
 | Operation | Time |
 |---|---|
@@ -408,11 +409,18 @@ What was measured for 0.4.0 (each once, on Apple Silicon; details in [DESIGN.md]
 - A cold read through `AsyncStore` takes 0.96 to 1.13 times as long as through `Store` with the default 1 MiB
   row-heap blocks, and up to 1.28 times with 64 KiB blocks (`cargo run --release --example async_vs_sync`).
 - One quick, noisy criterion run during development showed `push_row` 5 to 21% faster and two searches (phrase,
-  equality) 2 to 16% slower than 0.2.2. Take it as a direction only.
+  equality) 2 to 16% slower than 0.2.2. The full run below does not confirm the slower searches.
 
-Not measured yet: the full benchmark suite against 0.2.2, the peak memory of a commit (0.4.0 holds a segment and its
-index in memory before it writes them), and how reads scale with the number of reader threads beside a writer
-(`examples/contention.rs` and `examples/commit_memory.rs` are the harnesses for the last two).
+Measured on Linux x86_64 (AMD Ryzen 5 7520U, 2026-12-03), 0.4.0 against 0.2.2, the two versions interleaved (two
+rounds of the criterion suite, three runs of the others; every figure is in [DESIGN.md](DESIGN.md), section 16.13):
+
+- The criterion suite: 16 of 19 benchmarks faster in both rounds. Slower: `open_read_only` by 6%, `push_row` into a
+  store with the memory pending buffer by 2 to 4%, and the search that combines a word, an equality and a range by 2
+  to 3%. The other searches are 1 to 49% faster (equality 25 to 26%), hydration 17 to 18%.
+- The peak memory of a commit of 100,000 rows is the same: a peak resident set of 192,348 KiB against 194,856 KiB
+  (medians of three).
+- Reads beside a writer that pushes 20,000 rows per second (`examples/contention.rs`, one row per read): 1.37 times
+  as many with 1 reader, 3.95 times as many with 8, where 0.2.2 reads fewer with 8 readers than with 4.
 
 Tuning experiments that did not help (zstd level 22, a trained zstd dictionary, other block and segment sizes, other
 entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with

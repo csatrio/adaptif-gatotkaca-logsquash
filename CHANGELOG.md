@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Dependency: `adaptif-gatotkaca-utils` updated from 0.17.0 to 0.17.1.
+- Documentation: `README.md` ("Benchmarks") and `DESIGN.md` section 16.13 give the speed of 0.4.0 against 0.2.2 on
+  Linux x86_64: the full criterion suite, the peak memory of a commit and reads beside a writer (3.95 times as many
+  with 8 readers). Four internal speed changes were tried and measured, and none showed a gain that held, so none
+  is in the code (`DESIGN.md` decisions 163 to 167).
 
 ## [0.4.0] - 2026-11-30
 
