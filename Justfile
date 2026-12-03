@@ -90,8 +90,10 @@ check-rust:
     cargo clippy -q --no-default-features --all-targets --message-format=short -- -D warnings
 
 test-rust:
-    cargo test -q
-    cargo test -q --no-default-features
+    cargo test -q --no-run
+    scripts/timebox.sh 300 "cargo test" -- cargo test -q
+    cargo test -q --no-default-features --no-run
+    scripts/timebox.sh 300 "cargo test (no default features)" -- cargo test -q --no-default-features
 
 fmt-shell:
     shfmt -w -i 4 -ci scripts
