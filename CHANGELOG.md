@@ -10,10 +10,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Dependency: `adaptif-gatotkaca-utils` updated from 0.17.0 to 0.17.1.
-- Reads of a store opened for writing (`row`, `len`, `count`, searches) no longer touch the store's shared reference
-  count: only a read-only store looks for news of a writer. `examples/contention` (8 readers of `Frame::row` beside
-  a writer at 20,000 rows/s, Linux x86_64): median of 5 runs 1,775,641 reads/s against 1,642,759 before (+8%; the
-  runs spread from 1.04 to 1.90 million).
 
 ## [0.4.0] - 2026-11-30
 
