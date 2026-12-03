@@ -48,7 +48,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 
 ### Unit 02: read path (`02-read-path.md`), order R2, R1, R3, R4
 - [x] 02-R2 `View` holds the frame state once
-- [ ] 02-R1 the `follows` flag
+- [x] 02-R1 the `follows` flag
 - [ ] 02-R3 the block memo (`BlockMemo`, `Memoized`, `with_column`, `with_heap_at`); `just miri`
 - [ ] 02-R4 `FrameRows` takes one view per step and yields a failed view
 - [ ] 02 docs: decisions 169 to 172, `DESIGN.md` 16.2 and 16.7, `CHANGELOG.md`, `docs/TODO.md`
@@ -101,6 +101,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
   include the building of the store, so they only confirm: `phrase` spends its time in `tokenizer::symbols`,
   `varint::get` and malloc.
 - 2026-12-03 02-R2: KEPT. `readers 5 4 row sealed` 1.0402, separated (medians 1,295,733 and 1,347,778); `read/hydrate one random row` 0.9541 and 0.9508; `hydrate 100 consecutive rows` 0.9531 and 1.0145. `just verify` green.
+- 2026-12-03 02-R1: KEPT. `readers 5 4 row sealed` 1.0555 separated (medians 1,488,841 and 1,571,486); `row writable` 1.0429 separated; `read/hydrate one random row` 0.9937, 0.9973 (one thread: no gain, as expected). `just verify` green.
 
 ## Deviations
 

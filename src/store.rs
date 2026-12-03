@@ -752,6 +752,8 @@ pub struct Frame<F: FsBase = StdFs> {
     state: Snapshot<FrameState<F>>,
     /// The store, for the auto refresh of read-only stores (DESIGN.md 14.7).
     shared: OnceLock<Weak<Shared<F>>>,
+    /// `Shared::follows` of the store: whether a read has to look for news of a writer first.
+    follows: Arc<AtomicBool>,
 }
 
 impl<F: FsBase> Frame<F> {
@@ -835,6 +837,14 @@ io_impl! {
 impl<F> Frame<F>, async trait FrameAsync {
     /// A snapshot for one read or query. A read-only store first picks up new commits and pending rows of the writer.
     fn view(&self) -> Result<View<F>> {
+        // A store that follows nobody has nothing to pick up, so the store is not upgraded and none of its cells is
+        // loaded: a writable store returns at once from both calls below, and so does a read-only one that is sealed
+        // or whose writer keeps its rows in memory (no epoch, no new word). Acquire: `reload_from` stores `false`
+        // (release) after the states, the words and the epochs of the reload that found the store sealed, so the
+        // snapshot taken here is of that final state.
+        if !self.follows.load(Ordering::Acquire) {
+            return self.snapshot();
+        }
         let shared = self.shared.get().and_then(Weak::upgrade);
         if let Some(shared) = &shared {
             aw!(shared.refresh())?;
@@ -1329,6 +1339,12 @@ struct Shared<F: FsBase> {
     lock: SnapshotOption<FileLock>,
     /// The locks of this store's pending files in a shared `pending_dir` (DESIGN.md 14.18). Commit gate.
     pending_locks: Snapshot<Vec<Arc<PendingLock>>>,
+    /// Whether a read has to look for news of a writer first: true only in a read-only store whose manifest says the
+    /// pending rows are mapped and the store is not sealed. A hint for `Frame::view`; `follows_writer` stays the
+    /// authority for everything that holds a gate. It is false from the start or goes from true to false once, and
+    /// never back: a store whose manifest is sealed or not mapped is never reloaded. Stored by the holder of the
+    /// reload gate (`reload_from`), after everything else that reload stores.
+    follows: Arc<AtomicBool>,
 }
 
 impl<F: FsBase> Drop for Shared<F> {
@@ -1653,6 +1669,7 @@ impl<F> Store<F>, async trait StoreAsync {
                 me: OnceLock::new(),
                 lock: SnapshotOption::new(Some(lock)),
                 pending_locks: Snapshot::new(pending_locks),
+                follows: Arc::new(AtomicBool::new(false)),
             }),
         }
         .with_me())
@@ -1756,6 +1773,7 @@ impl<F> Store<F>, async trait StoreAsync {
             manifest.store_id = 0;
         }
         let flag = Arc::new(AtomicBool::new(writable));
+        let follows = Arc::new(AtomicBool::new(!writable && manifest.mapped && !manifest.sealed));
         let segment_files = FilePool::new(DEFAULT_MAX_OPEN_SEGMENTS);
 
         // The frames get the token when the writers of all their buffers are in it.
@@ -1797,6 +1815,7 @@ impl<F> Store<F>, async trait StoreAsync {
                     writer: writer.clone(),
                     state: Snapshot::new(state),
                     shared: OnceLock::new(),
+                    follows: follows.clone(),
                 })
             })
             .collect();
@@ -1838,6 +1857,7 @@ impl<F> Store<F>, async trait StoreAsync {
             me: OnceLock::new(),
             lock: SnapshotOption::new(lock.take()),
             pending_locks: Snapshot::new(pending_locks),
+            follows,
         });
         let _ = shared.me.set(Arc::downgrade(&shared));
         for frame in shared.frames.load().iter() {
@@ -1902,6 +1922,7 @@ impl<F> Store<F>, async trait StoreAsync {
             writer: s.writer.clone(),
             state: Snapshot::new(FrameState::new(Vec::new(), 0, 0, pending)),
             shared: OnceLock::new(),
+            follows: s.follows.clone(),
         });
         let _ = frame.shared.set(Arc::downgrade(s));
         let mut all: Vec<Arc<Frame<F>>> = frames.to_vec();
@@ -2832,6 +2853,7 @@ impl<F> Shared<F>, async trait SharedAsync {
                 writer: self.writer.clone(),
                 state: Snapshot::new(state),
                 shared: OnceLock::new(),
+                follows: self.follows.clone(),
             });
             if let Some(me) = self.me.get() {
                 let _ = frame.shared.set(me.clone());
@@ -2846,6 +2868,8 @@ impl<F> Shared<F>, async trait SharedAsync {
             let _ = self.word_table.set(table);
         }
         self.committed.store(Committed::from_manifest(manifest, word_bytes));
+        // last: a read that sees `false` skips the store, so it must find everything above stored (see `Frame::view`)
+        self.follows.store(self.read_only && manifest.mapped && !manifest.sealed, Ordering::Release);
         Ok(true)
     }
 }
@@ -4417,6 +4441,53 @@ mod tests {
             assert!(matches!(run!(reader.create_frame("x", schema())).map(drop), Err(Error::ReadOnly)));
             assert!(matches!(seen.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)));
         }
+    }
+
+    #[test]
+    fn a_writable_store_never_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        assert!(!store.shared.follows.load(Ordering::Acquire) && !frame.follows.load(Ordering::Acquire));
+        push(&frame, 0);
+        drop((frame, store));
+        let store = Store::open(dir.path(), options()).unwrap();
+        assert!(!store.frame("logs").unwrap().follows.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_sealed_reader_takes_a_view_without_its_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..5).for_each(|id| _ = push(&frame, id));
+        store.seal().unwrap();
+        drop((frame, store));
+        let reader = Store::open_read_only(dir.path(), options()).unwrap();
+        let frame = reader.frame("logs").unwrap();
+        assert!(!frame.follows.load(Ordering::Acquire));
+        drop(reader);
+        assert_eq!(frame.len(), 5);
+        assert_eq!(frame.row(4).unwrap()[0], OwnedValue::U64(4));
+    }
+
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn a_follower_stops_following_when_the_writer_seals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let writer = store.create_frame("logs", schema()).unwrap();
+        let reader = Store::open_read_only(dir.path(), options()).unwrap();
+        let frame = reader.frame("logs").unwrap();
+        assert!(frame.follows.load(Ordering::Acquire), "a reader of a mapped, unsealed store follows");
+        (0..7).for_each(|id| _ = push(&writer, id));
+        assert_eq!(frame.len(), 7);
+        store.seal().unwrap();
+        assert_eq!(frame.len(), 7);
+        assert!(!frame.follows.load(Ordering::Acquire) && !reader.shared.follows.load(Ordering::Acquire));
+        // the words of the last rows came with the reload that found the store sealed
+        assert_eq!(frame.row(6).unwrap(), writer.row(6).unwrap());
+        assert_eq!(frame.len(), 7);
     }
 
     both_stores! {
