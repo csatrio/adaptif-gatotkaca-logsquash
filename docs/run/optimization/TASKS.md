@@ -70,7 +70,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 04 gate `zstd-calls`, decisions 176 and 177, docs
 
 ### Unit 07: small fixes (`07-small.md`)
-- [ ] 07-F1 `lookup_word` through the chains
+- [x] 07-F1 `lookup_word` through the chains
 - [ ] 07-F2 a reload reads only the new words
 - [ ] 07 docs: decisions 183 and 184
 
@@ -119,6 +119,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 04-Z1: KEPT (fixed alignment). `store/commit 20k rows with indexes (zstd 3)` 0.6707, 0.6717 (136.2 -> 91.4 ms); `(zstd 19)` 0.9845, 0.9910 (1.21 -> 1.19 s: the compression itself); `build_indexes (4 segments)` 1.0176, 1.0061. Test `codec::tests::a_kept_compressor_writes_the_same_bytes`.
 - 2026-12-03 04-Z2: NOT KEPT (never committed; fixed alignment): `read/hydrate one random row (cache_bytes 0)` 0.9987, 1.0093; `open_read_only (10 segments)` 0.9974, 0.9893; `open_read_only (100k rows)` 0.9835, 1.0291; `build_indexes` 0.9896, 0.9848. A decompression context costs nothing that shows. Also: zstd gives no bytes and no error for an empty input, where the specification's input matrix said an error.
 - 2026-12-03 04 gate: `just zstd-calls` (compress only, since Z2 is not kept) in `just check`; decisions 176 and 177; DESIGN 16.8; CHANGELOG; CLAUDE.md commands.
+- 2026-12-03 07-F1: KEPT (fixed alignment). New benchmark `search/lookup_word (sealed)` 0.5103, 0.5082 (130 -> 66 ns). `WordTable::lookup` is test-only now.
 
 ## Deviations
 

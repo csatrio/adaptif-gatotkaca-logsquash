@@ -2133,10 +2133,9 @@ impl<F> Store<F>, async trait StoreAsync {
         if aw!(s.refresh()).and_then(|()| s.load_pending_words()).is_err() {
             return None;
         }
-        match s.word_table.get() {
-            Some(table) => table.lookup(&s.words, word),
-            None => s.words.lookup(word),
-        }
+        // through the chains of the word store, which holds every word of a sealed store too: one hash and a short
+        // chain, where the sorted word table needs a binary search that compares texts
+        s.words.lookup(word)
     }
 
     /// Up to `limit` words that start with `prefix`, in byte order (for suggestions). A sealed store answers from its
@@ -4581,6 +4580,26 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lookup_word_agrees_with_the_word_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..40).for_each(|id| _ = push(&frame, id));
+        store.seal().unwrap();
+        drop((frame, store));
+        let store = Store::open_read_only(dir.path(), options()).unwrap();
+        let (words, table) = (store.words(), store.shared.word_table.get().expect("a sealed store has its word table"));
+        assert!(words.word_count() > 10);
+        for ordinal in 0..words.word_count() {
+            let word = words.get(ordinal).unwrap();
+            assert_eq!((store.lookup_word(word), table.lookup(words, word)), (Some(ordinal), Some(ordinal)), "{word}");
+        }
+        for absent in ["", "zz", "reques", "requestx", "Request", "\u{e9}t\u{e9}"] {
+            assert_eq!((store.lookup_word(absent), table.lookup(words, absent)), (None, None), "{absent:?}");
         }
     }
 
