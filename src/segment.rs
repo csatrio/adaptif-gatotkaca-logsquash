@@ -785,6 +785,17 @@ pub(crate) trait SegmentRows {
         Ok(rows)
     }
 
+    /// Whether a block of `column` can hold a non-null cell in `lo..=hi`, by the smallest and largest cell of each
+    /// block: what [`SegmentRows::range`] skips blocks by. It reads no block.
+    fn may_match_range(&self, column: usize, lo: u64, hi: u64) -> bool {
+        let index = self.index();
+        let columns = index.columns as usize;
+        if column >= columns {
+            return true; // `range` reports the error
+        }
+        index.column_blocks.iter().skip(column).step_by(columns).any(|b| b.non_null > 0 && b.max >= lo && b.min <= hi)
+    }
+
     /// Reads one value.
     fn value(&self, schema: &Schema, words: &Words, row: u64, column: usize) -> Result<OwnedValue> {
         let ty = schema.columns().get(column).ok_or_else(|| Error::ColumnOutOfRange)?.ty;
@@ -861,6 +872,10 @@ impl<S: SegmentRows> RowSource for Memoized<'_, S> {
 
     fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
         SegmentRows::range(self, column, lo, hi)
+    }
+
+    fn may_match_range(&self, column: usize, lo: u64, hi: u64) -> bool {
+        SegmentRows::may_match_range(self, column, lo, hi)
     }
 }
 
@@ -1111,6 +1126,10 @@ impl<F: FileSystem> RowSource for SegmentReader<F> {
     fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
         SegmentRows::range(self, column, lo, hi)
     }
+
+    fn may_match_range(&self, column: usize, lo: u64, hi: u64) -> bool {
+        SegmentRows::may_match_range(self, column, lo, hi)
+    }
 }
 
 impl<F: FsBase> RowSource for Pinned<'_, F> {
@@ -1128,6 +1147,10 @@ impl<F: FsBase> RowSource for Pinned<'_, F> {
 
     fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
         SegmentRows::range(self, column, lo, hi)
+    }
+
+    fn may_match_range(&self, column: usize, lo: u64, hi: u64) -> bool {
+        SegmentRows::may_match_range(self, column, lo, hi)
     }
 
     fn skipped(&self) -> u64 {

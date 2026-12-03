@@ -58,7 +58,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 03-E3 scratch buffers (`symbols_into`)
 - [x] 03-E4 verdict memo
 - [x] 03-E5 fold memo
-- [ ] 03-E1 early returns, `may_match_range`
+- [x] 03-E1 early returns, `may_match_range`
 - [ ] 03-E2 range as a check
 - [ ] 03-E6 top of the order in `search_page`
 - [ ] 03-E7 `count_unit`
@@ -111,6 +111,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 03-E3: KEPT. `search/phrase` 0.4785, 0.4803 (35.7 -> 17.1 ms); `single char scan` 0.4955, 0.4996; `scan/word (no index)` 0.4715, 0.4730; `scan/equals level (no index)` 0.6372, 0.6393; `scan/word ci (no index)` 0.8629, 0.8591. (The commit also makes the 15 eager errors of mapped.rs and store.rs lazy.)
 - 2026-12-03 03-E4: KEPT. `scan/equals level = ERROR (no index)` 0.4051, 0.4112 (4.19 -> 1.70 ms). Not worse: `scan/word (no index)` 1.0020, 0.9941; `phrase` 0.9589, 0.9564; `single char scan` 0.9219, 0.9355. First try (trial of 4,096 lookups, the off test inside `get`) cost the distinct-string scans 3 to 5%; the trial is 1,024 and a memo that is off costs one branch. Tests: `scans_agree_with_a_filter_over_the_decoded_rows` (a plain test over 12 queries, not a proptest), `a_memo_keeps_repeated_cells_and_gives_up_on_distinct_ones`, `a_verdict_is_not_remembered_for_a_skipped_entry`.
 - 2026-12-03 03-E5: KEPT. `scan/word, case-insensitive (no index)` 0.2052, 0.2005 (90.3 -> 18.1 ms); `scan/word (no index)` 1.0061, 0.9998. Deviation: the fold memo is per filter (in `Verdicts`), not one per evaluation: two case-insensitive filters fold against different words.
+- 2026-12-03 03-E1: KEPT. Fixed alignment: `search/word + one hour (10 segments)` 0.6999 (28.3 -> 19.8 us); `word 'rejected' in msg` 0.9966; `word, case-insensitive` 0.9993. Normal build: one hour 0.8341, 0.8806; whole-day 0.92; word + equals + range 0.97, 0.95.
 
 ## Deviations
 
@@ -133,4 +134,9 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03, found by the profile: `core::ptr::drop_glue::<Error>` is 6 to 8% of a row read and 4% of a phrase scan.
   `x.ok_or(Error::Corrupt(..))?` builds the error for every word and drops it (the eager form the Rust simplifier
   page warns of). New task 03-E0: the lazy form on the decode paths.
-
+- 2026-12-03, from 03-E1 on: **criterion figures are taken from builds with fixed alignment**
+  (`RUSTFLAGS="... -C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=5"`, target
+  directory `target/aligned`; helper `/tmp/lsq/al.sh "<filter>"`: stash, save baseline, pop, compare twice). Reason:
+  `search/word 'rejected' in msg` measured 1.35 worse for E1 in the normal build (16.3 -> 22.0 us) and 0.9966 with
+  fixed alignment; the same benchmark had flipped between 16 and 22 us for code that did not change. The default
+  build's figure moves with where the linker puts the code, which a 3% rule cannot live with.

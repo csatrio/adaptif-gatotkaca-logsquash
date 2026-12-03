@@ -143,6 +143,11 @@ pub(crate) trait RowSource {
     fn skipped(&self) -> u64 {
         0
     }
+    /// Whether a non-null cell of `column` in `lo..=hi` can exist, by what the source knows without reading a block.
+    /// `true` when it cannot tell. `false` is a promise: `range(column, lo, hi)` would be empty.
+    fn may_match_range(&self, _column: usize, _lo: u64, _hi: u64) -> bool {
+        true
+    }
 }
 
 /// The rows buffered in a dataframe, as a query (and index) source, over a buffer lock the caller already holds.
@@ -542,6 +547,16 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
     let mut exact: Vec<Vec<u32>> = Vec::new();
     let mut scans: Vec<&Prepared> = Vec::new();
     let usable = |column: usize, kind: u8| index.filter(|i| i.has(column, kind));
+    // Before anything is read: a filter that nothing can match, and a range that the source knows it does not hold
+    // (a segment by the smallest and largest cell of its blocks). A query for one hour then costs nothing in the
+    // segments of the other hours.
+    for filter in filters {
+        match filter {
+            Prepared::Nothing => return Ok(Vec::new()),
+            Prepared::Range { column, lo, hi } if !src.may_match_range(*column, *lo, *hi) => return Ok(Vec::new()),
+            _ => {}
+        }
+    }
     for filter in filters {
         match filter {
             Prepared::Nothing => return Ok(Vec::new()),
@@ -577,6 +592,10 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
                 }
             }
             Prepared::Range { column, lo, hi } => exact.push(src.range(*column, *lo, *hi)?),
+        }
+        // a list with no row: no row matches, and the lists of the other filters need not be read
+        if exact.last().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
         }
     }
     exact.sort_by_key(Vec::len);
