@@ -84,17 +84,31 @@ fn options() -> StoreOptions {
     StoreOptions { zstd_level: 3, ..StoreOptions::default() }
 }
 
+/// A sealed store of `ROWS` rows written with `options`.
+fn sealed(options: StoreOptions) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path(), options).unwrap();
+    fill(&store, ROWS);
+    store.seal().unwrap();
+    dir
+}
+
 /// A committed store of `ROWS` rows, built once and shared by the read benchmarks.
 fn committed() -> &'static Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::create(dir.path(), options()).unwrap();
-        fill(&store, ROWS);
-        store.seal().unwrap();
-        dir
-    })
-    .path()
+    DIR.get_or_init(|| sealed(options())).path()
+}
+
+/// As [`committed`], written without index files: every search scans.
+fn unindexed() -> &'static Path {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    DIR.get_or_init(|| sealed(StoreOptions { indexing: false, ..options() })).path()
+}
+
+/// As [`committed`], in 10 segments of 10,000 rows.
+fn segmented() -> &'static Path {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    DIR.get_or_init(|| sealed(StoreOptions { segment_rows: 10_000, ..options() })).path()
 }
 
 fn tokenizing(c: &mut Criterion) {
@@ -163,26 +177,30 @@ fn inserting(c: &mut Criterion) {
 fn writing(c: &mut Criterion) {
     let mut group = c.benchmark_group("store");
     group.sample_size(10);
-    group.bench_function("commit 20k rows with indexes (zstd 3)", |b| {
-        b.iter_batched(
-            || {
-                let dir = tempfile::tempdir().unwrap();
-                let store = Store::create(dir.path(), options()).unwrap();
-                let frame = store.create_frame("logs", schema()).unwrap();
-                let mut rng = Rng(5);
-                for i in 0..20_000 {
-                    let (level, msg, data, id, ts) = row(i, &mut rng);
-                    frame.push_row(&[Value::I64(id), Value::Str(&ts), Value::Str(&level), Value::Str(&msg), Value::Str(&data)]).unwrap();
-                }
-                (dir, store)
-            },
-            |(dir, store)| {
-                store.commit().unwrap();
-                (dir, store)
-            },
-            BatchSize::PerIteration,
-        )
-    });
+    for (name, level) in [("commit 20k rows with indexes (zstd 3)", 3), ("commit 20k rows with indexes (zstd 19)", 19)] {
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let store = Store::create(dir.path(), StoreOptions { zstd_level: level, ..options() }).unwrap();
+                    let frame = store.create_frame("logs", schema()).unwrap();
+                    let mut rng = Rng(5);
+                    for i in 0..20_000 {
+                        let (level, msg, data, id, ts) = row(i, &mut rng);
+                        frame
+                            .push_row(&[Value::I64(id), Value::Str(&ts), Value::Str(&level), Value::Str(&msg), Value::Str(&data)])
+                            .unwrap();
+                    }
+                    (dir, store)
+                },
+                |(dir, store)| {
+                    store.commit().unwrap();
+                    (dir, store)
+                },
+                BatchSize::PerIteration,
+            )
+        });
+    }
     group.bench_function("build_indexes (4 segments)", |b| {
         b.iter_batched(
             || {
@@ -221,6 +239,16 @@ fn reading(c: &mut Criterion) {
             }
         })
     });
+    group.throughput(Throughput::Elements(10_000));
+    group.bench_function("iterate 10,000 rows", |b| b.iter(|| frame.rows().take(10_000).for_each(|row| _ = black_box(row.unwrap()))));
+    group.finish();
+
+    let mut group = c.benchmark_group("read");
+    let uncached = Store::open_read_only(dir, StoreOptions { cache_bytes: 0, ..options() }).unwrap();
+    let uncached_frame = uncached.frame("logs").unwrap();
+    group
+        .bench_function("hydrate one random row (cache_bytes 0)", |b| b.iter(|| black_box(uncached_frame.row(rng.next() % ROWS).unwrap())));
+    group.bench_function("open_read_only (10 segments)", |b| b.iter(|| black_box(Store::open_read_only(segmented(), options()).unwrap())));
     group.finish();
 
     let mut group = c.benchmark_group("search");
@@ -247,6 +275,28 @@ fn reading(c: &mut Criterion) {
     let errors = Query::new().equals(2, Value::Str("ERROR"));
     group.bench_function("page of 50, sorted by id", |b| b.iter(|| black_box(frame.search_page(&errors, &page).unwrap())));
     group.bench_function("prefix suggestions 'rej'", |b| b.iter(|| black_box(store.words_with_prefix("rej", 10))));
+    let day = |query: Query| query.range(1, Some(Value::Str("2026-11-18T00:00:00Z")), Some(Value::Str("2026-11-18T23:59:59Z")));
+    let whole_day = day(Query::new().word(3, "user7"));
+    group.bench_function("word 'user7' + whole-day range", |b| b.iter(|| black_box(frame.count(&whole_day).unwrap())));
+    let segments = Store::open_read_only(segmented(), options()).unwrap();
+    let segments_frame = segments.frame("logs").unwrap();
+    let hour =
+        Query::new().word(3, "rejected").range(1, Some(Value::Str("2026-11-18T05:00:00Z")), Some(Value::Str("2026-11-18T06:00:00Z")));
+    group.bench_function("word + one hour (10 segments)", |b| b.iter(|| black_box(segments_frame.count(&hour).unwrap())));
+    group.finish();
+
+    // the same store without index files: every filter is checked row by row
+    let scanned = Store::open_read_only(unindexed(), options()).unwrap();
+    let scanned_frame = scanned.frame("logs").unwrap();
+    let mut group = c.benchmark_group("scan");
+    let scans: Vec<(&str, Query)> = vec![
+        ("word 'rejected' (no index)", Query::new().word(3, "rejected")),
+        ("word, case-insensitive (no index)", Query::new().word_ci(3, "REJECTED")),
+        ("equals level = ERROR (no index)", Query::new().equals(2, Value::Str("ERROR"))),
+    ];
+    for (name, query) in &scans {
+        group.bench_function(*name, |b| b.iter(|| black_box(scanned_frame.count(query).unwrap())));
+    }
     group.finish();
 }
 
