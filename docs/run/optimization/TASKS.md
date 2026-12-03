@@ -60,7 +60,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 03-E5 fold memo
 - [x] 03-E1 early returns, `may_match_range`
 - [x] 03-E2 range as a check
-- [ ] 03-E6 top of the order in `search_page`
+- [x] 03-E6 top of the order in `search_page`
 - [ ] 03-E7 `count_unit`
 - [ ] 03 docs: decisions 173 to 175, `DESIGN.md` 6.5, `CHANGELOG.md`
 
@@ -113,6 +113,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 03-E5: KEPT. `scan/word, case-insensitive (no index)` 0.2052, 0.2005 (90.3 -> 18.1 ms); `scan/word (no index)` 1.0061, 0.9998. Deviation: the fold memo is per filter (in `Verdicts`), not one per evaluation: two case-insensitive filters fold against different words.
 - 2026-12-03 03-E1: KEPT. Fixed alignment: `search/word + one hour (10 segments)` 0.6999 (28.3 -> 19.8 us); `word 'rejected' in msg` 0.9966; `word, case-insensitive` 0.9993. Normal build: one hour 0.8341, 0.8806; whole-day 0.92; word + equals + range 0.97, 0.95.
 - 2026-12-03 03-E2: KEPT (fixed alignment). `search/word 'user7' + whole-day range` 0.0214, 0.0215 (197.9 -> 4.2 us); `word + equals + range` 0.9425, 0.9446; `time range` 1.01, 1.01; `word + one hour (10 segments)` 1.0774, 1.0233 (its word is in 1 row of 8, so the range stays a list).
+- 2026-12-03 03-E6: KEPT (fixed alignment). New benchmark `search/page of 50, sorted by a key in no order` 0.3006, 0.3188 (1.51 -> 0.45 ms); `page of 50, sorted by id` 0.9345, 0.9625. Deviation: before selecting, one pass tells whether the rows are already in the order or in its reverse (then they are truncated, or reversed and truncated); without it the page by id was 7 to 13% slower, since the full sort recognised that run.
 
 ## Deviations
 

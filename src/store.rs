@@ -973,12 +973,33 @@ impl<F> Frame<F>, async trait FrameAsync {
             }
             let keys = aw!(self.sort_keys(&view, &rows, order.column))?;
             let mut keyed: Vec<(Option<u64>, u64)> = keys.into_iter().zip(rows).collect();
-            keyed.sort_by(|a, b| match (a.0, b.0) {
+            // a total order with no ties: it ends with the row number, which is unique
+            let order = |a: &(Option<u64>, u64), b: &(Option<u64>, u64)| match (a.0, b.0) {
                 (Some(x), Some(y)) => (if order.descending { y.cmp(&x) } else { x.cmp(&y) }).then(a.1.cmp(&b.1)),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => a.1.cmp(&b.1),
-            });
+            };
+            // Only the rows up to the end of the page are put in order: the first `wanted` of the order are picked
+            // (in any order) and sorted. Without ties they are the rows a sort of everything would put first.
+            let wanted = page.offset.saturating_add(page.limit);
+            if wanted == 0 {
+                keyed.clear();
+            }
+            // Rows come in row order, and the key often grows with it (an id, a timestamp): then the rows are in order
+            // already, or in the reverse of it, which one pass tells and a selection would not use.
+            else if keyed.is_sorted_by(|a, b| order(a, b).is_le()) {
+                keyed.truncate(wanted);
+            } else if keyed.is_sorted_by(|a, b| order(a, b).is_ge()) {
+                keyed.reverse();
+                keyed.truncate(wanted);
+            } else if wanted < keyed.len() {
+                keyed.select_nth_unstable_by(wanted - 1, order);
+                keyed.truncate(wanted);
+                keyed.sort_unstable_by(order);
+            } else {
+                keyed.sort_unstable_by(order);
+            }
             rows = keyed.into_iter().map(|(_, row)| row).collect();
         }
         Ok(PageResult { total, rows: rows.into_iter().skip(page.offset).take(page.limit).collect() })
@@ -4513,6 +4534,46 @@ mod tests {
         // a new iteration over the repaired folder reads everything
         std::fs::write(&manifest, good).unwrap();
         assert_eq!(frame.rows().filter(|row| row.is_ok()).count(), 3);
+    }
+
+    #[test]
+    fn a_page_is_the_same_slice_of_the_full_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        let rows = 57u64;
+        // the last column (`F64`) is null in every fourth row and has ties: (id % 6) / 2
+        for id in 0..rows {
+            let score = if id % 4 == 0 { Value::Null } else { Value::F64((id % 6) as f64 * 0.5) };
+            frame.push_row(&[Value::U64(id), Value::Str("m"), Value::Str("{}"), Value::Blob(&[]), score]).unwrap();
+            if id == 30 {
+                store.commit().unwrap();
+            }
+        }
+        let n = rows as usize;
+        // column 4 is in no order; column 0 (the id) is in row order, which the page takes without a selection
+        for (column, descending) in [(4, false), (4, true), (0, false), (0, true)] {
+            let key = |id: u64| if column == 0 { Some(id) } else { (id % 4 != 0).then(|| ((id % 6) as f64 * 0.5).to_bits()) };
+            let mut all: Vec<u64> = (0..rows).collect();
+            all.sort_by(|&a, &b| match (key(a), key(b)) {
+                (Some(x), Some(y)) => (if descending { y.cmp(&x) } else { x.cmp(&y) }).then(a.cmp(&b)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.cmp(&b),
+            });
+            for offset in [0, 1, 7, n - 1, n, n + 5] {
+                for limit in [0, 1, 7, n, usize::MAX] {
+                    let page = Page { order_by: Some(OrderBy { column, descending }), offset, limit };
+                    let found = frame.search_page(&Query::new(), &page).unwrap();
+                    let expected: Vec<u64> = all.iter().copied().skip(offset).take(limit).collect();
+                    assert_eq!(
+                        (found.total, found.rows),
+                        (rows, expected),
+                        "column {column}, offset {offset}, limit {limit}, descending {descending}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
