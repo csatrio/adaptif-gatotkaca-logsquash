@@ -62,7 +62,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 03-E2 range as a check
 - [x] 03-E6 top of the order in `search_page`
 - [x] 03-E7 `count_unit`
-- [ ] 03 docs: decisions 173 to 175, `DESIGN.md` 6.5, `CHANGELOG.md`
+- [x] 03 docs: decisions 173 to 175, `DESIGN.md` 6.5, `CHANGELOG.md`
 
 ### Unit 04: zstd (`04-zstd.md`)
 - [ ] 04-Z1 one compressor per encoded file
@@ -115,6 +115,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 03-E2: KEPT (fixed alignment). `search/word 'user7' + whole-day range` 0.0214, 0.0215 (197.9 -> 4.2 us); `word + equals + range` 0.9425, 0.9446; `time range` 1.01, 1.01; `word + one hour (10 segments)` 1.0774, 1.0233 (its word is in 1 row of 8, so the range stays a list).
 - 2026-12-03 03-E6: KEPT (fixed alignment). New benchmark `search/page of 50, sorted by a key in no order` 0.3006, 0.3188 (1.51 -> 0.45 ms); `page of 50, sorted by id` 0.9345, 0.9625. Deviation: before selecting, one pass tells whether the rows are already in the order or in its reverse (then they are truncated, or reversed and truncated); without it the page by id was 7 to 13% slower, since the full sort recognised that run.
 - 2026-12-03 03-E7: KEPT (fixed alignment). `search/equals level = ERROR` 0.5905, 0.5782 (35.2 -> 20.3 us); `word 'rejected' in msg` 0.6268, 0.6290; `word in JSON 'line'` 0.6148, 0.6205. Shape: `evaluate_unit` gives the base and the rows of the unit; `search_unit` maps them, `count` takes the length.
+- 2026-12-03 03 docs: decisions 173 to 175 in DESIGN section 8, 6.5, the utils row of section 10, CHANGELOG. Decisions 185 (E0) and 186 (fixed alignment) are written with the final documents.
 
 ## Deviations
 

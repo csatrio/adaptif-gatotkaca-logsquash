@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measured on Linux x86_64, AMD Ryzen 5 7520U): a page of 50 sorted results and a time-range count take 0.63 and
   0.64 of their time; 4 threads paging through a sealed store get 1.50 times as many pages; 4 threads reading single
   rows get 1.04 to 1.06 times as many, twice over (two changes).
+- Decoding is faster everywhere: an error value was built and dropped for every decoded word. A single row is read in
+  0.63 of the time, and scans take two thirds (`DESIGN.md` decision 185).
+- Searches that scan are several times faster (`DESIGN.md` decisions 173 to 175): a phrase or single-character search
+  takes about a third of its time (57 to 17 ms for 100,000 rows); without index files an equality scan takes 0.41, a
+  word scan 0.47 and a case-insensitive word scan 0.20 of what remained after the decoding change.
+- A rare word combined with a wide time range no longer reads the whole time column (198 to 4 us); a query for one
+  hour skips the segments of the other hours before it reads an index (0.70).
+- A sorted page orders only the rows it returns (a page of 50 by an unordered key: 0.31), and `count` builds no row
+  numbers (indexed counts: 0.6).
 - Benchmarks and examples: `examples/readers.rs` (readers alone on a store), `examples/reader_memory.rs`, and new
   groups in `benches/store.rs` (`scan`, a store in 10 segments, the default zstd level).
 
