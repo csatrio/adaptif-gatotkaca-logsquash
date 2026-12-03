@@ -59,7 +59,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 03-E4 verdict memo
 - [x] 03-E5 fold memo
 - [x] 03-E1 early returns, `may_match_range`
-- [ ] 03-E2 range as a check
+- [x] 03-E2 range as a check
 - [ ] 03-E6 top of the order in `search_page`
 - [ ] 03-E7 `count_unit`
 - [ ] 03 docs: decisions 173 to 175, `DESIGN.md` 6.5, `CHANGELOG.md`
@@ -112,6 +112,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 03-E4: KEPT. `scan/equals level = ERROR (no index)` 0.4051, 0.4112 (4.19 -> 1.70 ms). Not worse: `scan/word (no index)` 1.0020, 0.9941; `phrase` 0.9589, 0.9564; `single char scan` 0.9219, 0.9355. First try (trial of 4,096 lookups, the off test inside `get`) cost the distinct-string scans 3 to 5%; the trial is 1,024 and a memo that is off costs one branch. Tests: `scans_agree_with_a_filter_over_the_decoded_rows` (a plain test over 12 queries, not a proptest), `a_memo_keeps_repeated_cells_and_gives_up_on_distinct_ones`, `a_verdict_is_not_remembered_for_a_skipped_entry`.
 - 2026-12-03 03-E5: KEPT. `scan/word, case-insensitive (no index)` 0.2052, 0.2005 (90.3 -> 18.1 ms); `scan/word (no index)` 1.0061, 0.9998. Deviation: the fold memo is per filter (in `Verdicts`), not one per evaluation: two case-insensitive filters fold against different words.
 - 2026-12-03 03-E1: KEPT. Fixed alignment: `search/word + one hour (10 segments)` 0.6999 (28.3 -> 19.8 us); `word 'rejected' in msg` 0.9966; `word, case-insensitive` 0.9993. Normal build: one hour 0.8341, 0.8806; whole-day 0.92; word + equals + range 0.97, 0.95.
+- 2026-12-03 03-E2: KEPT (fixed alignment). `search/word 'user7' + whole-day range` 0.0214, 0.0215 (197.9 -> 4.2 us); `word + equals + range` 0.9425, 0.9446; `time range` 1.01, 1.01; `word + one hour (10 segments)` 1.0774, 1.0233 (its word is in 1 row of 8, so the range stays a list).
 
 ## Deviations
 

@@ -371,6 +371,9 @@ fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
+/// A `Range` filter is checked row by row, not turned into a list, when the shortest list an index gave has at most
+/// `rows / RANGE_CHECK_DIVISOR` rows. Any value gives the same results.
+const RANGE_CHECK_DIVISOR: u64 = 16;
 /// Most verdicts a scan filter remembers for the cells of one source. Any value gives the same results.
 const VERDICT_ENTRIES: usize = 1 << 16;
 /// After this many lookups a scan filter gives its memo up unless at least one lookup in `VERDICT_MIN_HIT_DIVISOR`
@@ -546,6 +549,7 @@ fn decide(
 pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words: &Words, filters: &[Prepared]) -> Result<Vec<u32>> {
     let mut exact: Vec<Vec<u32>> = Vec::new();
     let mut scans: Vec<&Prepared> = Vec::new();
+    let mut ranges: Vec<(usize, u64, u64)> = Vec::new();
     let usable = |column: usize, kind: u8| index.filter(|i| i.has(column, kind));
     // Before anything is read: a filter that nothing can match, and a range that the source knows it does not hold
     // (a segment by the smallest and largest cell of its blocks). A query for one hour then costs nothing in the
@@ -591,11 +595,23 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
                     _ => scans.push(filter),
                 }
             }
-            Prepared::Range { column, lo, hi } => exact.push(src.range(*column, *lo, *hi)?),
+            Prepared::Range { column, lo, hi } => ranges.push((*column, *lo, *hi)),
         }
         // a list with no row: no row matches, and the lists of the other filters need not be read
         if exact.last().is_some_and(Vec::is_empty) {
             return Ok(Vec::new());
+        }
+    }
+    // A range is a list of its own (every block of the column that may hold it is decoded) unless an index already
+    // left few rows: then it is cheaper to look at the cell of each of them, and the result is the same rows.
+    let shortest = exact.iter().map(Vec::len).min();
+    let check_ranges = shortest.is_some_and(|rows| rows as u64 * RANGE_CHECK_DIVISOR <= src.row_count());
+    if !check_ranges {
+        for &(column, lo, hi) in &ranges {
+            exact.push(src.range(column, lo, hi)?);
+            if exact.last().is_some_and(Vec::is_empty) {
+                return Ok(Vec::new());
+            }
         }
     }
     exact.sort_by_key(Vec::len);
@@ -603,6 +619,18 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
         None => (0..src.row_count() as u32).collect(),
         Some((first, rest)) => rest.iter().fold(first.clone(), |acc, list| intersect(&acc, list)),
     };
+    if check_ranges {
+        for &(column, lo, hi) in &ranges {
+            let mut kept = Vec::with_capacity(candidates.len());
+            for row in candidates {
+                let (cell, null) = src.cell(u64::from(row), column)?;
+                if !null && cell >= lo && cell <= hi {
+                    kept.push(row);
+                }
+            }
+            candidates = kept;
+        }
+    }
     if !scans.is_empty() {
         let mut scratch = Scratch::default();
         let mut verdicts: Vec<Verdicts> = scans.iter().map(|_| Verdicts::default()).collect();
@@ -653,7 +681,11 @@ mod tests {
         for id in 0..rows {
             // levels repeat (one entry each, by dedup); messages are distinct except every 10th, which is fixed
             let level = ["INFO", "warn", "Error"][(id % 3) as usize];
-            let msg = if id % 10 == 0 { "disk is full: retry later".to_owned() } else { format!("request {id} took {} ms: ok", id % 97) };
+            let msg = match id {
+                _ if id % 10 == 0 => "disk is full: retry later".to_owned(),
+                _ if id % 100 == 3 => format!("request {id} had a timeout after {} ms", id % 97),
+                _ => format!("request {id} took {} ms: ok", id % 97),
+            };
             let level = if id % 50 == 7 { Value::Null } else { Value::Str(level) };
             frame.push_row(&[Value::U64(id), level, Value::Str(&msg)]).unwrap();
         }
@@ -783,6 +815,77 @@ mod tests {
                 Result::<()>::Ok(())
             })
             .unwrap();
+    }
+
+    /// A source that counts what is asked of it.
+    struct Counting<'a> {
+        rows: BufferSource<'a>,
+        cells: Cell<u64>,
+        ranges: Cell<u64>,
+        may_match: bool,
+    }
+
+    impl RowSource for Counting<'_> {
+        fn row_count(&self) -> u64 {
+            self.rows.row_count()
+        }
+
+        fn cell(&self, row: u64, column: usize) -> Result<(u64, bool)> {
+            self.cells.set(self.cells.get() + 1);
+            self.rows.cell(row, column)
+        }
+
+        fn with_entry(&self, cell: u64, f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+            self.rows.with_entry(cell, f)
+        }
+
+        fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
+            self.ranges.set(self.ranges.get() + 1);
+            self.rows.range(column, lo, hi)
+        }
+
+        fn may_match_range(&self, _: usize, _: u64, _: u64) -> bool {
+            self.may_match
+        }
+    }
+
+    #[test]
+    fn a_short_list_checks_the_range_row_by_row_and_a_range_nothing_holds_reads_nothing() {
+        let (frame, words) = frame(4000);
+        // an index of the rows, so that the word filters give lists
+        let schema = Schema::new(vec![
+            Column::new("id", ColumnType::U64),
+            Column::new("level", ColumnType::String).index_equality(),
+            Column::new("msg", ColumnType::String).index_words(),
+        ])
+        .unwrap();
+        let index = frame.with_inner(|inner| crate::index::build_index(&BufferSource::all(inner), &schema, &words)).unwrap();
+        let index = SegmentIndex::from_vec(index).unwrap();
+        let run = |query: &Query, may_match: bool| {
+            let prepared = prepare(query, &schema, &words).unwrap();
+            frame.with_inner(|inner| {
+                let source = Counting { rows: BufferSource::all(inner), cells: Cell::new(0), ranges: Cell::new(0), may_match };
+                let found = evaluate(&source, Some(&index), &words, &prepared).unwrap();
+                (found, source.cells.get(), source.ranges.get())
+            })
+        };
+        let range = |query: Query| query.range(0, Some(Value::U64(100)), Some(Value::U64(3000)));
+        // one row in a hundred holds the word
+        let rare = range(Query::new().word(2, "timeout"));
+        let expected: Vec<u32> = (100..=3000).filter(|id| id % 100 == 3).collect();
+        let (found, cells, ranges) = run(&rare, true);
+        assert_eq!((found, ranges), (expected.clone(), 0), "the range was checked on the rows the index left");
+        assert!(cells > 0);
+        // a filter that leaves most rows: the range is a list
+        let common = range(Query::new().word(2, "ms"));
+        let (found, _, ranges) = run(&common, true);
+        assert_eq!(ranges, 1);
+        assert_eq!(found, (100..=3000).filter(|id| id % 10 != 0).collect::<Vec<u32>>());
+        assert_eq!(cells, 40, "one cell for each of the 40 rows the index left");
+        // a range alone is a list, as before
+        assert_eq!(run(&range(Query::new()), true).2, 1);
+        // a range the source says it does not hold: nothing is asked of it
+        assert_eq!(run(&rare, false), (Vec::new(), 0, 0));
     }
 
     #[test]
