@@ -1,18 +1,19 @@
-//! The memory a reader takes: opens a sealed store of 100,000 rows in 10 segments read-only, counts the rows that hold
-//! a word and reads every 7th row. Run the read under a tool that reports the peak resident memory of a process. The
+//! The memory a reader takes: opens a sealed store in segments of 10,000 rows read-only, counts the rows that hold a
+//! word and reads every 7th row. Run the read under a tool that reports the peak resident memory of a process. The
 //! store is built by a run of its own, so that the figure is the reader's and not the writer's:
 //!
 //! ```text
-//! cargo run --release --example reader_memory -- build /tmp/reader-memory
+//! cargo run --release --example reader_memory -- build /tmp/reader-memory 2000000
 //! /usr/bin/time -v target/release/examples/reader_memory default /tmp/reader-memory      # `-l` on macOS
 //! /usr/bin/time -v target/release/examples/reader_memory small /tmp/reader-memory
 //! ```
 //!
-//! `default` reads with the default options; `small` with the cache settings for a reader that should stay small
-//! (it needs a version that has them: until then it ends with status 2). The rows are the synthetic logs of
-//! `benches/store.rs`, written with zstd level 3.
+//! `build` writes 100,000 rows unless it is given a number. `default` reads with the default options; `small` with
+//! `CacheOptions::small()` (indexes on demand, 64 MiB for the store), which differs from the default only on a store
+//! whose blocks pass 64 MiB (about 350,000 of these rows); `tiny` with a store limit of 4 MiB. The rows are the
+//! synthetic logs of `benches/store.rs`, written with zstd level 3.
 
-use adaptif_gatotkaca_logsquash::{Column, ColumnType, Query, Schema, Store, StoreOptions, Value};
+use adaptif_gatotkaca_logsquash::{CacheOptions, Column, ColumnType, Query, Schema, Store, StoreOptions, Value};
 use std::hint::black_box;
 use std::path::Path;
 
@@ -75,11 +76,11 @@ fn options() -> StoreOptions {
     StoreOptions { zstd_level: 3, segment_rows: 10_000, ..StoreOptions::default() }
 }
 
-fn build(dir: &Path) {
+fn build(dir: &Path, rows: u64) {
     let store = Store::create(dir, options()).unwrap();
     let frame = store.create_frame("logs", schema()).unwrap();
     let mut rng = Rng(7);
-    for i in 0..ROWS {
+    for i in 0..rows {
         let (level, msg, data, id, ts) = row(i, &mut rng);
         frame.push_row(&[Value::I64(id), Value::Str(&ts), Value::Str(&level), Value::Str(&msg), Value::Str(&data)]).unwrap();
         if i % 1000 == 999 {
@@ -90,16 +91,17 @@ fn build(dir: &Path) {
 }
 
 fn main() {
-    let usage = "reader_memory <build|default|small> <folder>";
+    let usage = "reader_memory <build|default|small|tiny> <folder> [rows to build]";
     let mut args = std::env::args().skip(1);
     let mode = args.next().expect(usage);
     let dir = std::path::PathBuf::from(args.next().expect(usage));
     let options = match mode.as_str() {
-        "build" => return build(&dir),
+        "build" => return build(&dir, args.next().map_or(ROWS, |rows| rows.parse().expect(usage))),
         "default" => options(),
-        "small" => {
-            eprintln!("mode 'small' needs unit 05");
-            std::process::exit(2);
+        "small" => StoreOptions { cache: CacheOptions::small(), ..options() },
+        "tiny" => {
+            let cache = CacheOptions { store_bytes: Some(4 << 20), ..CacheOptions::small() };
+            StoreOptions { cache, ..options() }
         }
         _ => panic!("{usage}"),
     };
@@ -107,9 +109,9 @@ fn main() {
     let frame = store.frame("logs").unwrap();
     let matches = frame.count(&Query::new().word(3, "rejected")).unwrap();
     let mut read = 0u64;
-    for row in (0..ROWS).step_by(7) {
+    for row in (0..frame.len()).step_by(7) {
         black_box(frame.row(row).unwrap());
         read += 1;
     }
-    println!("{matches} matches, {read} rows read");
+    println!("{matches} matches, {read} rows read, {} bytes kept", store.cached_bytes());
 }

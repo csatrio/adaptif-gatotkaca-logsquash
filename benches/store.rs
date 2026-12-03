@@ -3,8 +3,8 @@
 //! on real logs use the examples (`tune_corpus`, `search_corpus`).
 
 use adaptif_gatotkaca_logsquash::{
-    Column, ColumnType, DataFrame, DefaultSplitter, IngestOptions, OrderBy, OwnedValue, Page, PendingMode, Query, Schema, Store,
-    StoreOptions, Tokenizer, TokenizerOptions, Value, Words,
+    CacheOptions, Column, ColumnType, DataFrame, DefaultSplitter, IndexCache, IngestOptions, OrderBy, OwnedValue, Page, PendingMode, Query,
+    Schema, Store, StoreOptions, Tokenizer, TokenizerOptions, Value, Words,
 };
 use bytes::BytesMut;
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -268,6 +268,10 @@ fn reading(c: &mut Criterion) {
     group
         .bench_function("hydrate one random row (cache_bytes 0)", |b| b.iter(|| black_box(uncached_frame.row(rng.next() % ROWS).unwrap())));
     group.bench_function("open_read_only (10 segments)", |b| b.iter(|| black_box(Store::open_read_only(segmented(), options()).unwrap())));
+    let on_demand = StoreOptions { cache: CacheOptions { indexes: IndexCache::OnDemand, ..CacheOptions::default() }, ..options() };
+    group.bench_function("open_read_only (10 segments, indexes on demand)", |b| {
+        b.iter(|| black_box(Store::open_read_only(segmented(), on_demand.clone()).unwrap()))
+    });
     group.finish();
 
     let mut group = c.benchmark_group("search");

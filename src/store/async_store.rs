@@ -120,6 +120,11 @@ impl<F: AsyncFileSystem> AsyncStore<F> {
         self.store.recovery()
     }
 
+    /// Bytes of decoded blocks, and of indexes loaded on demand, that the store holds now. See [`Store::cached_bytes`].
+    pub fn cached_bytes(&self) -> usize {
+        self.store.cached_bytes()
+    }
+
     /// The most segment files the store keeps open at once (default 64). See [`Store::max_open_segments`].
     pub fn max_open_segments(&self) -> usize {
         self.store.max_open_segments()

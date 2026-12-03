@@ -309,7 +309,8 @@ folder size.
 | Smallest files | `row_heap_block_bytes: 4 << 20` (24.0% vs 25.5% of raw; random row read 1.9 ms vs 0.85 ms) |
 | Fastest random row reads | `row_heap_block_bytes: 64 << 10` (28.3% of raw, 0.36 ms) |
 | Fast ingest | `indexing: false`, `zstd_level: 3..9` (larger files), build indexes afterwards |
-| Less memory per reader | lower `cache_bytes` (32 MiB per segment by default) |
+| Less memory per reader | `cache: CacheOptions::small()` (index files loaded when a query needs them, 64 MiB of blocks and indexes for the whole store; a reader of 200 segments took 71 MiB in place of 517 MiB); or lower `cache_bytes` (32 MiB per segment by default) |
+| A reader that opens fast | `cache: CacheOptions { indexes: IndexCache::OnDemand, ..CacheOptions::default() }` (the open reads no index file; a damaged one fails the query that needs it, not the open) |
 | Index files read with mmap | `compress_indexes: false` (bigger index files, no decompress on open) |
 | Pending rows off the disk | `pending_dir: Some("/dev/shm/logs".into())` (no disk writeback; pending rows lost on reboot; a copy of a folder does not take its original's pending rows) |
 | 0.1 behaviour, fastest push | `pending: PendingMode::Memory` (pending rows lost on exit; readers see commits only) |

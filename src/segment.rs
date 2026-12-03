@@ -14,6 +14,7 @@ use crate::dataframe::{Inner, decode_value};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
 use crate::fs::{AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode};
+use crate::index::SegmentIndex;
 use crate::maybe::io_impl;
 use crate::query::RowSource;
 use crate::schema::Schema;
@@ -377,14 +378,140 @@ impl<F: FsBase> FilePool<F> {
     }
 }
 
+/// What one segment reader keeps for reuse: its block cells, its index when that is loaded on demand, and the bytes
+/// counted for them.
+///
+/// Any reading thread stores into a cell, with no exclusion: two threads may decode the same block, both results are
+/// equal and the last store wins.
+pub(crate) struct Cells {
+    /// Decoded column blocks, in the order of `Index::column_blocks` (`block * columns + column`).
+    columns: Box<[SnapshotOption<ColumnData>]>,
+    /// Decompressed row-heap blocks, in the order of `Index::heap_blocks`.
+    heap: Box<[SnapshotOption<Vec<u8>>]>,
+    /// The index of the segment when it is loaded on demand (see `SegmentReader::keep_index`).
+    index: SnapshotOption<SegmentIndex>,
+    /// Bytes counted for what is in the cells since they were last emptied.
+    bytes: AtomicUsize,
+    /// The tick of the store cache when something was last stored here: the smallest is emptied first.
+    filled: AtomicU64,
+}
+
+/// The cache settings of a store and the sum of what its segment readers keep (DESIGN.md 16.7).
+///
+/// There is no lock. A reader counts a block before it stores it; when the blocks of one segment would pass
+/// `segment_limit`, every cell of that segment is emptied (the policy of 0.2), and when the sum of all segments
+/// passes `store_limit`, whole segments are emptied, the one that was filled longest ago first. Whole segments,
+/// because the cells have no clock per block: one would put a write on every read of a kept block. `filled` is
+/// written only when a block is stored, which is a miss that has just paid for a decode. A segment that is read all
+/// the time and never refilled looks old, is emptied once, refills and is then the newest.
+///
+/// The limits are targets: threads that store and empty at the same moment can leave a block kept and not counted
+/// (one per thread and segment, until that segment is next emptied), and a block stored twice is counted twice.
+pub(crate) struct StoreCache {
+    /// Which kinds of block are kept.
+    column_blocks: bool,
+    row_heap_blocks: bool,
+    /// The limit of one segment: the bytes per segment, or the bytes of the store if that is less.
+    segment_limit: usize,
+    store_limit: Option<usize>,
+    /// The sum of `Cells::bytes` of the members; never below it (a reader adds here first, and an emptying takes from
+    /// here exactly what it took from the cells' count).
+    total: AtomicUsize,
+    tick: AtomicU64,
+    /// The cells of the segment readers, to find the one to empty. Replaced with `rcu` when a reader is added, which
+    /// also drops the entries of readers that are gone (as `FilePool::readers`).
+    members: Snapshot<Vec<Weak<Cells>>>,
+}
+
+impl StoreCache {
+    /// A cache that keeps the kinds of block asked for, at most `segment_bytes` per segment and `store_bytes` in all.
+    pub(crate) fn new(segment_bytes: usize, store_bytes: Option<usize>, column_blocks: bool, row_heap_blocks: bool) -> Arc<Self> {
+        Arc::new(Self {
+            column_blocks,
+            row_heap_blocks,
+            segment_limit: segment_bytes.min(store_bytes.unwrap_or(usize::MAX)),
+            store_limit: store_bytes,
+            total: AtomicUsize::new(0),
+            tick: AtomicU64::new(0),
+            members: Snapshot::new(Vec::new()),
+        })
+    }
+
+    /// A cache with a limit per segment only, which keeps every kind: what a reader has that is given no other.
+    pub(crate) fn per_segment(bytes: usize) -> Arc<Self> {
+        Self::new(bytes, None, true, true)
+    }
+
+    /// Bytes counted for what the members keep now.
+    pub(crate) fn bytes(&self) -> usize {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// Empty cells for a reader with this many column and row-heap blocks, known to the cache.
+    fn register(&self, columns: usize, heap: usize) -> Arc<Cells> {
+        let cells = Arc::new(Cells {
+            columns: (0..columns).map(|_| SnapshotOption::empty()).collect(),
+            heap: (0..heap).map(|_| SnapshotOption::empty()).collect(),
+            index: SnapshotOption::empty(),
+            bytes: AtomicUsize::new(0),
+            filled: AtomicU64::new(0),
+        });
+        self.members.rcu(|members| {
+            let mut next: Vec<Weak<Cells>> = members.iter().filter(|m| m.strong_count() > 0).cloned().collect();
+            next.push(Arc::downgrade(&cells));
+            Arc::new(next)
+        });
+        cells
+    }
+
+    /// Empties every cell of `cells` and takes its bytes out of the sum.
+    fn empty(&self, cells: &Cells) {
+        // only the cells that hold something: emptying a cell costs more than looking at it
+        cells.columns.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
+        cells.heap.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
+        drop(cells.index.take());
+        let freed = cells.bytes.swap(0, Ordering::Relaxed);
+        self.total.fetch_sub(freed, Ordering::Relaxed);
+    }
+
+    /// Counts `size` bytes for `cells`, emptying them first if they would pass the limit of a segment. The caller
+    /// then stores what it counted, and calls [`StoreCache::shrink`].
+    fn count(&self, cells: &Cells, size: usize) {
+        if cells.bytes.load(Ordering::Relaxed) + size > self.segment_limit {
+            self.empty(cells);
+        }
+        // the sum first: it must never be below the counts it is the sum of (an emptying in between would take from
+        // it what it has not got yet)
+        self.total.fetch_add(size, Ordering::Relaxed);
+        cells.bytes.fetch_add(size, Ordering::Relaxed);
+        cells.filled.store(self.tick.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
+    /// While the store holds more than its limit: empties the segment that was filled longest ago, never `keep`
+    /// (which the limit of a segment bounds).
+    fn shrink(&self, keep: &Arc<Cells>) {
+        let Some(limit) = self.store_limit else { return };
+        while self.total.load(Ordering::Relaxed) > limit {
+            let members = self.members.load();
+            let oldest = members
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|cells| !Arc::ptr_eq(cells, keep) && cells.bytes.load(Ordering::Relaxed) > 0)
+                .min_by_key(|cells| cells.filled.load(Ordering::Relaxed));
+            match oldest {
+                Some(cells) => self.empty(&cells),
+                // only `keep` holds anything, or the counts run ahead of the cells for a moment
+                None => break,
+            }
+        }
+    }
+}
+
 /// Reads rows of one segment file lazily, block by block. The file is opened through the store's [`FilePool`]; when the
 /// pool has closed it, the next block read opens it again.
 ///
-/// Decoded blocks are kept for reuse in one snapshot cell per block, without a lock. Any reading thread stores into a
-/// cell: two threads may decode the same block, both results are equal and the last store wins. `cached_bytes` is
-/// the sum of what was stored since the cells were last emptied; when it would pass `cache_limit`, every cell is
-/// emptied (the policy of the locked cache it replaces). Threads that insert and empty at the same moment can leave
-/// the sum off by the blocks they hold, so the limit is a target that is passed by at most a block per reading thread.
+/// Decoded blocks are kept for reuse in one snapshot cell per block, without a lock ([`Cells`]), under the limits and
+/// the choices of the [`StoreCache`] the reader was given (its own, with the default limit per segment, otherwise).
 ///
 /// The rows are read through [`SegmentRows`]. With a blocking file system the reader itself is the source of the rows
 /// and reads a block that is not cached; with an asynchronous one the rows are read from a [`Pinned`]
@@ -397,12 +524,10 @@ pub(crate) struct SegmentReader<F: FsBase> {
     slot: Arc<ReaderSlot<F>>,
     pool: Arc<FilePool<F>>,
     index: Index,
-    /// Decoded column blocks, in the order of `Index::column_blocks` (`block * columns + column`).
-    columns: Box<[SnapshotOption<ColumnData>]>,
-    /// Decompressed row-heap blocks, in the order of `Index::heap_blocks`.
-    heap: Box<[SnapshotOption<Vec<u8>>]>,
-    cached_bytes: AtomicUsize,
-    cache_limit: usize,
+    /// What the reader keeps for reuse.
+    cells: Arc<Cells>,
+    /// The limits and the sum that `cells` count against.
+    cache: Arc<StoreCache>,
     /// How often the rows were evaluated over pinned blocks (every round of every `with_blocks`).
     #[cfg(test)]
     pub(crate) evaluations: AtomicU64,
@@ -410,6 +535,8 @@ pub(crate) struct SegmentReader<F: FsBase> {
 
 impl<F: FsBase> Drop for SegmentReader<F> {
     fn drop(&mut self) {
+        // the sum of the cache loses what this reader kept
+        self.cache.empty(&self.cells);
         self.pool.close(&self.slot);
     }
 }
@@ -432,10 +559,19 @@ fn decode_column(raw: &[u8], rows: usize) -> Result<ColumnData> {
 }
 
 impl<F: FsBase> SegmentReader<F> {
-    /// Sets how many bytes of decoded blocks the reader may keep (default 32 MiB).
-    pub(crate) fn with_cache_limit(mut self, bytes: usize) -> Self {
-        self.cache_limit = bytes;
+    /// Makes the reader keep its blocks under `cache` (the cache of its store) and not under one of its own. For a
+    /// reader that has kept nothing yet.
+    pub(crate) fn with_cache(mut self, cache: &Arc<StoreCache>) -> Self {
+        self.cache.empty(&self.cells);
+        self.cells = cache.register(self.index.column_blocks.len(), self.index.heap_blocks.len());
+        self.cache = Arc::clone(cache);
         self
+    }
+
+    /// Sets how many bytes of decoded blocks the reader may keep (default 32 MiB), in a cache of its own.
+    #[cfg(test)]
+    pub(crate) fn with_own_cache(self, bytes: usize) -> Self {
+        self.with_cache(&StoreCache::per_segment(bytes))
     }
 
     /// Number of rows.
@@ -464,34 +600,49 @@ impl<F: FsBase> SegmentReader<F> {
         zstd::bulk::decompress(comp, block.raw_len as usize).map_err(|_| Error::Corrupt("block does not decompress"))
     }
 
-    /// Keeps a decoded block for reuse (see the type's documentation for the policy).
+    /// Keeps a decoded block for reuse, under the limits of the cache (see [`StoreCache`]).
     fn remember<T>(&self, slot: &SnapshotOption<T>, value: Arc<T>, size: usize) {
-        if self.cached_bytes.load(Ordering::Relaxed) + size > self.cache_limit {
-            // only the cells that hold something: emptying a cell costs more than looking at it
-            self.columns.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
-            self.heap.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
-            self.cached_bytes.store(0, Ordering::Relaxed);
-        }
-        self.cached_bytes.fetch_add(size, Ordering::Relaxed);
+        self.cache.count(&self.cells, size);
         slot.store_arc(value);
+        self.cache.shrink(&self.cells);
     }
 
-    /// Decodes the column block at `at` (`block * columns + column`) from its bytes and keeps it for reuse.
+    /// Decodes the column block at `at` (`block * columns + column`) from its bytes and keeps it for reuse, if the
+    /// cache keeps column blocks.
     fn keep_column(&self, at: usize, raw: &[u8]) -> Result<Arc<ColumnData>> {
         let block_rows = u64::from(self.index.block_rows);
         let block = (at / self.index.columns as usize) as u64;
         let rows = (self.index.rows - block * block_rows).min(block_rows) as usize;
         let data = Arc::new(decode_column(raw, rows)?);
-        let size = data.cells.len() * 8 + data.nulls.as_ref().map_or(0, Vec::len);
-        self.remember(&self.columns[at], Arc::clone(&data), size);
+        if self.cache.column_blocks {
+            let size = data.cells.len() * 8 + data.nulls.as_ref().map_or(0, Vec::len);
+            self.remember(&self.cells.columns[at], Arc::clone(&data), size);
+        }
         Ok(data)
     }
 
-    /// Keeps the bytes of the row-heap block `index` for reuse.
+    /// Keeps the bytes of the row-heap block `index` for reuse, if the cache keeps row-heap blocks.
     fn keep_heap(&self, index: usize, raw: Vec<u8>) -> Arc<Vec<u8>> {
         let data = Arc::new(raw);
-        self.remember(&self.heap[index], Arc::clone(&data), data.len());
+        if self.cache.row_heap_blocks {
+            self.remember(&self.cells.heap[index], Arc::clone(&data), data.len());
+        }
         data
+    }
+
+    /// The index of the segment that was loaded on demand and is still kept.
+    pub(crate) fn kept_index(&self) -> Option<Arc<SegmentIndex>> {
+        self.cells.index.load()
+    }
+
+    /// Keeps an index that was loaded on demand, counted with the blocks of the segment and dropped with them. One
+    /// that alone is larger than the limit of a segment is not kept: the caller has it, and the next query loads it
+    /// again.
+    pub(crate) fn keep_index(&self, index: &Arc<SegmentIndex>) {
+        let size = index.held_bytes();
+        if size <= self.cache.segment_limit {
+            self.remember(&self.cells.index, Arc::clone(index), size);
+        }
     }
 }
 
@@ -524,17 +675,16 @@ impl<F> SegmentReader<F>, async pub(crate) trait SegmentReaderAsync {
         }
         let slot = pool.register();
         pool.insert(&slot, file);
+        let cache = StoreCache::per_segment(DEFAULT_CACHE_BYTES);
         Ok(Self {
             fs: fs.clone(),
             path: path.to_path_buf(),
             file_id,
             slot,
             pool: Arc::clone(pool),
-            columns: index.column_blocks.iter().map(|_| SnapshotOption::empty()).collect(),
-            heap: index.heap_blocks.iter().map(|_| SnapshotOption::empty()).collect(),
+            cells: cache.register(index.column_blocks.len(), index.heap_blocks.len()),
+            cache,
             index,
-            cached_bytes: AtomicUsize::new(0),
-            cache_limit: DEFAULT_CACHE_BYTES,
             #[cfg(test)]
             evaluations: AtomicU64::new(0),
         })
@@ -887,14 +1037,14 @@ impl<F: FileSystem> SegmentRows for SegmentReader<F> {
     }
 
     fn column_data(&self, at: usize) -> Result<Arc<ColumnData>> {
-        match self.columns[at].load() {
+        match self.cells.columns[at].load() {
             Some(data) => Ok(data),
             None => self.load_column(at),
         }
     }
 
     fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>> {
-        match self.heap[index].load() {
+        match self.cells.heap[index].load() {
             Some(data) => Ok(data),
             None => self.load_heap(index),
         }
@@ -946,10 +1096,10 @@ impl<'a, F: FsBase> Pinned<'a, F> {
     fn new(reader: &'a SegmentReader<F>, prefetch: Prefetch) -> Self {
         Self {
             reader,
-            columns: vec![None; reader.columns.len()],
-            heap: vec![None; reader.heap.len()],
+            columns: vec![None; reader.cells.columns.len()],
+            heap: vec![None; reader.cells.heap.len()],
             missing_column: Cell::new(None),
-            missing_heap: reader.heap.iter().map(|_| Cell::new(false)).collect(),
+            missing_heap: reader.cells.heap.iter().map(|_| Cell::new(false)).collect(),
             misses: Cell::new(0),
             prefetch,
             memo: BlockMemo::for_read(prefetch, reader.index.columns as usize),
@@ -973,7 +1123,7 @@ impl<F: FsBase> SegmentRows for Pinned<'_, F> {
         if let Some(data) = &self.columns[at] {
             return Ok(Arc::clone(data));
         }
-        if let Some(data) = self.reader.columns[at].load() {
+        if let Some(data) = self.reader.cells.columns[at].load() {
             return Ok(data);
         }
         if self.missing_column.get().is_none() {
@@ -986,7 +1136,7 @@ impl<F: FsBase> SegmentRows for Pinned<'_, F> {
         if let Some(data) = &self.heap[index] {
             return Ok(Arc::clone(data));
         }
-        if let Some(data) = self.reader.heap[index].load() {
+        if let Some(data) = self.reader.cells.heap[index].load() {
             return Ok(data);
         }
         self.missing_heap[index].set(true);
@@ -1013,7 +1163,7 @@ impl<F: AsyncFileSystem> Pinned<'_, F> {
     /// Pins the column block at `at`, from the cache or the file.
     async fn pin_column(&mut self, at: usize) -> Result<()> {
         if self.columns[at].is_none() {
-            let data = match self.reader.columns[at].load() {
+            let data = match self.reader.cells.columns[at].load() {
                 Some(data) => data,
                 None => self.reader.load_column(at).await?,
             };
@@ -1025,7 +1175,7 @@ impl<F: AsyncFileSystem> Pinned<'_, F> {
     /// Pins the row-heap block `index`, from the cache or the file.
     async fn pin_heap(&mut self, index: usize) -> Result<()> {
         if self.heap[index].is_none() {
-            let data = match self.reader.heap[index].load() {
+            let data = match self.reader.cells.heap[index].load() {
                 Some(data) => data,
                 None => self.reader.load_heap(index).await?,
             };
@@ -1308,7 +1458,7 @@ mod tests {
         for round in 0..3 {
             for (i, reader) in readers.iter().enumerate() {
                 // a fresh reader of the same file has an empty cache, so every block read goes to the file
-                let fresh = SegmentReader::open(&StdFs, &dirs[i].path().join("a.seg"), 5, &pool).unwrap().with_cache_limit(0);
+                let fresh = SegmentReader::open(&StdFs, &dirs[i].path().join("a.seg"), 5, &pool).unwrap().with_own_cache(0);
                 for row in (round..300).step_by(37) {
                     assert_eq!(reader.row(frame.schema(), store, row).unwrap(), frame.row(row).unwrap());
                     assert_eq!(fresh.row(frame.schema(), store, row).unwrap(), frame.row(row).unwrap());
@@ -1332,8 +1482,8 @@ mod tests {
         let frame = filled(&shared, 300);
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let pool = FilePool::<StdFs>::new(1);
-        let first = SegmentReader::open(&StdFs, &write(&frame, a.path(), 32), 5, &pool).unwrap().with_cache_limit(0);
-        let second = SegmentReader::open(&StdFs, &write(&frame, b.path(), 32), 5, &pool).unwrap().with_cache_limit(0);
+        let first = SegmentReader::open(&StdFs, &write(&frame, a.path(), 32), 5, &pool).unwrap().with_own_cache(0);
+        let second = SegmentReader::open(&StdFs, &write(&frame, b.path(), 32), 5, &pool).unwrap().with_own_cache(0);
         let store = &shared;
         assert!(first.row(frame.schema(), store, 1).is_ok());
         assert!(second.row(frame.schema(), store, 1).is_ok()); // closes the file of `first`
@@ -1471,17 +1621,16 @@ mod tests {
         };
         let slot = pool.register();
         pool.insert(&slot, file);
+        let cache = StoreCache::per_segment(DEFAULT_CACHE_BYTES);
         SegmentReader {
             fs: fs.clone(),
             path,
             file_id,
             slot,
             pool: Arc::clone(pool),
-            columns: (0..blocks).map(|_| SnapshotOption::empty()).collect(),
-            heap: (0..blocks).map(|_| SnapshotOption::empty()).collect(),
+            cells: cache.register(blocks, blocks),
+            cache,
             index,
-            cached_bytes: AtomicUsize::new(0),
-            cache_limit: DEFAULT_CACHE_BYTES,
             evaluations: AtomicU64::new(0),
         }
     }
@@ -1560,7 +1709,7 @@ mod tests {
         let expected: Vec<(u64, bool)> = order.iter().map(|&row| (bare_cell((row / rows) as usize), false)).collect();
         assert_eq!(read.unwrap(), expected);
         // the memo holds a block for its read only: with the cache emptied, the next read finds nothing
-        reader.columns.iter().for_each(|cell| drop(cell.take()));
+        reader.cells.columns.iter().for_each(|cell| drop(cell.take()));
         let missing = reader.with_blocks(Prefetch::Block, |blocks| SegmentRows::cell(blocks, 0, 0));
         assert!(missing.is_err(), "a bare reader has no file to read the block from");
     }
@@ -1574,7 +1723,7 @@ mod tests {
         let path = write(&frame, dir.path(), 64);
         // with no cache at all, so that every block a read has comes from its memo or the file
         for (limit, prefetch) in [(DEFAULT_CACHE_BYTES, Prefetch::Block), (0, Prefetch::Column), (0, Prefetch::Block)] {
-            let reader = SegmentReader::open(&StdFs, &path, 5, &pool()).unwrap().with_cache_limit(limit);
+            let reader = SegmentReader::open(&StdFs, &path, 5, &pool()).unwrap().with_own_cache(limit);
             let orders: [Vec<u64>; 3] = [(0..600).collect(), (0..600).rev().collect(), (0..300).flat_map(|i| [i, 599 - i]).collect()];
             for order in &orders {
                 let rows = reader.with_blocks(prefetch, |blocks| {
@@ -1603,6 +1752,103 @@ mod tests {
         }
     }
 
+    /// The bytes counted for one column block of a bare reader.
+    const BARE_BLOCK: usize = 8 * BARE_ROWS;
+
+    fn kept_columns(reader: &SegmentReader<MemFs>) -> usize {
+        reader.cells.columns.iter().filter(|cell| cell.is_some()).count()
+    }
+
+    #[test]
+    fn a_kind_that_is_off_is_never_kept() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(4));
+        let no_columns = StoreCache::new(DEFAULT_CACHE_BYTES, None, false, true);
+        let reader = bare_reader(&fs, &pool, 1, 3).with_cache(&no_columns);
+        assert_block(&keep_block(&reader, 1), 1);
+        assert_eq!(reader.keep_heap(1, vec![7; 10]).len(), 10);
+        assert_eq!((kept_columns(&reader), reader.cells.heap[1].is_some(), no_columns.bytes()), (0, true, 10));
+
+        let no_heap = StoreCache::new(DEFAULT_CACHE_BYTES, None, true, false);
+        let reader = bare_reader(&fs, &pool, 2, 3).with_cache(&no_heap);
+        assert_block(&keep_block(&reader, 1), 1);
+        assert_eq!(reader.keep_heap(1, vec![7; 10]).len(), 10);
+        assert_eq!((kept_columns(&reader), reader.cells.heap[1].is_some(), no_heap.bytes()), (1, false, BARE_BLOCK));
+    }
+
+    #[test]
+    fn the_store_limit_empties_the_segment_filled_longest_ago() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(4));
+        // room for two segments of two blocks in the store, and more than that per segment
+        let cache = StoreCache::new(DEFAULT_CACHE_BYTES, Some(4 * BARE_BLOCK), true, true);
+        let readers: Vec<_> = (1..=3).map(|tag| bare_reader(&fs, &pool, tag, 2).with_cache(&cache)).collect();
+        for reader in &readers[..2] {
+            (0..2).for_each(|at| _ = keep_block(reader, at));
+        }
+        assert_eq!((kept_columns(&readers[0]), kept_columns(&readers[1]), cache.bytes()), (2, 2, 4 * BARE_BLOCK));
+        // the third segment: the first one, filled longest ago, goes whole
+        keep_block(&readers[2], 0);
+        assert_eq!((kept_columns(&readers[0]), kept_columns(&readers[1]), kept_columns(&readers[2])), (0, 2, 1));
+        assert_eq!(cache.bytes(), 3 * BARE_BLOCK);
+        // the first one is filled again: it is the newest now, and the second goes when room is needed
+        (0..2).for_each(|at| _ = keep_block(&readers[0], at));
+        assert_eq!((kept_columns(&readers[0]), kept_columns(&readers[1]), kept_columns(&readers[2])), (2, 0, 1));
+        assert_eq!(cache.bytes(), 3 * BARE_BLOCK);
+        // a reader that is dropped gives its bytes back
+        drop(readers);
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn one_segment_holds_no_more_than_the_store_limit() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(4));
+        let cache = StoreCache::new(DEFAULT_CACHE_BYTES, Some(2 * BARE_BLOCK), true, true);
+        let reader = bare_reader(&fs, &pool, 1, 5).with_cache(&cache);
+        for at in 0..5 {
+            keep_block(&reader, at);
+            assert!(cache.bytes() <= 2 * BARE_BLOCK && kept_columns(&reader) <= 2, "after block {at}");
+        }
+        // an index loaded on demand is counted with the blocks and goes with them; one larger than the limit is not kept
+        let index = |bytes: usize| {
+            let mut file = b"LSQIDX01".to_vec();
+            file.extend_from_slice(&0u32.to_le_bytes());
+            file.resize(file.len() + bytes, 0);
+            Arc::new(SegmentIndex::from_vec(file).unwrap())
+        };
+        let small = index(BARE_BLOCK);
+        reader.keep_index(&small);
+        assert!(reader.kept_index().is_some_and(|kept| Arc::ptr_eq(&kept, &small)) && cache.bytes() <= 2 * BARE_BLOCK + 12);
+        reader.keep_index(&index(3 * BARE_BLOCK));
+        assert!(reader.kept_index().is_some_and(|kept| Arc::ptr_eq(&kept, &small)), "too large to keep: the kept one stays");
+        (0..3).for_each(|at| _ = keep_block(&reader, at));
+        assert!(reader.kept_index().is_none(), "emptied with the blocks of its segment");
+    }
+
+    #[test]
+    fn the_sum_of_the_cache_is_the_sum_of_its_segments() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(4));
+        let cache = StoreCache::new(3 * BARE_BLOCK, Some(4 * BARE_BLOCK), true, true);
+        let readers: Vec<_> = (1..=2).map(|tag| bare_reader(&fs, &pool, tag, 4).with_cache(&cache)).collect();
+        let rounds = if cfg!(miri) { 20 } else { 5_000 };
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let readers = &readers;
+                scope.spawn(move || {
+                    for round in 0..rounds {
+                        assert_block(&keep_block(&readers[(thread + round) % 2], round % 4), round % 4);
+                    }
+                });
+            }
+            // and one that empties under them
+            let (cache, readers) = (&cache, &readers);
+            scope.spawn(move || (0..rounds).for_each(|round| cache.empty(&readers[round % 2].cells)));
+        });
+        let counted: usize = readers.iter().map(|reader| reader.cells.bytes.load(Ordering::Relaxed)).sum();
+        assert_eq!(cache.bytes(), counted, "every byte added to the sum was added to one segment, and taken out with it");
+        assert!(counted <= 4 * 4 * BARE_BLOCK * 2, "the counts did not wrap below zero: {counted}");
+        drop(readers);
+        assert_eq!(cache.bytes(), 0);
+    }
+
     #[test]
     fn two_threads_keep_the_same_block() {
         // both decode it; both results are equal and either may stay in the cell
@@ -1613,13 +1859,13 @@ mod tests {
                 for _ in 0..2 {
                     scope.spawn(|| {
                         assert_block(&keep_block(&reader, 1), 1);
-                        assert_block(&reader.columns[1].load().expect("nobody empties the cache here"), 1);
+                        assert_block(&reader.cells.columns[1].load().expect("nobody empties the cache here"), 1);
                     });
                 }
             });
-            assert_block(&reader.columns[1].load().unwrap(), 1);
-            assert!(reader.columns[0].load().is_none());
-            assert_eq!(reader.cached_bytes.load(Ordering::Relaxed), 2 * 8 * BARE_ROWS, "both were counted");
+            assert_block(&reader.cells.columns[1].load().unwrap(), 1);
+            assert!(reader.cells.columns[0].load().is_none());
+            assert_eq!(reader.cells.bytes.load(Ordering::Relaxed), 2 * 8 * BARE_ROWS, "both were counted");
         }
     }
 
@@ -1628,7 +1874,7 @@ mod tests {
         // a limit of two blocks and four blocks in turn: every third insert empties every cell, under the readers
         const BLOCKS: usize = 4;
         let (fs, pool) = (MemFs::default(), FilePool::new(4));
-        let reader = bare_reader(&fs, &pool, 1, BLOCKS).with_cache_limit(2 * 8 * BARE_ROWS);
+        let reader = bare_reader(&fs, &pool, 1, BLOCKS).with_own_cache(2 * 8 * BARE_ROWS);
         let rounds = sized(20_000, 30);
         std::thread::scope(|scope| {
             for thread in 0..2 {
@@ -1637,7 +1883,7 @@ mod tests {
                     for round in 0..rounds {
                         let at = (round + thread) % BLOCKS;
                         // what a read does: the cell, or the file and then the cell
-                        let data = reader.columns[at].load().unwrap_or_else(|| keep_block(reader, at));
+                        let data = reader.cells.columns[at].load().unwrap_or_else(|| keep_block(reader, at));
                         assert_block(&data, at);
                         let heap = reader.keep_heap(at, vec![at as u8; 16]);
                         assert_eq!(**heap, [at as u8; 16]);
@@ -1648,7 +1894,7 @@ mod tests {
                 for round in 0..rounds {
                     for at in 0..BLOCKS {
                         // a block that is there is the right one, and it stays whole after the cell is emptied
-                        let (column, heap) = (reader.columns[at].load(), reader.heap[at].load());
+                        let (column, heap) = (reader.cells.columns[at].load(), reader.cells.heap[at].load());
                         column.iter().for_each(|data| assert_block(data, at));
                         heap.iter().for_each(|heap| assert_eq!(***heap, [at as u8; 16], "round {round}"));
                     }
@@ -1770,7 +2016,7 @@ mod tests {
             .map(|n| {
                 let path = PathBuf::from(format!("{n}.seg"));
                 fs.put(&path, bytes.clone());
-                SegmentReader::open(&fs, &path, 5, &pool).unwrap().with_cache_limit(2_000)
+                SegmentReader::open(&fs, &path, 5, &pool).unwrap().with_own_cache(2_000)
             })
             .collect();
         let expected: Vec<_> = (0..300).map(|row| frame.row(row).unwrap()).collect();

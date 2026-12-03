@@ -76,10 +76,10 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 07-F3 `varint::get` is always inlined (found while unit 05 was built; decision 187)
 
 ### Unit 05: cache options (`05-cache.md`)
-- [ ] 05-C1 kinds
-- [ ] 05-C2 the store limit (`StoreCache`, `Cells`); `just miri`
-- [ ] 05-C3 indexes on demand
-- [ ] 05 docs: decisions 178 to 180, `README.md`, `AGENTS.md`, `CHANGELOG.md`, `DESIGN.md`; memory figures
+- [x] 05-C1 kinds
+- [x] 05-C2 the store limit (`StoreCache`, `Cells`); `just miri`
+- [x] 05-C3 indexes on demand
+- [x] 05 docs: decisions 178 to 180, `README.md`, `AGENTS.md`, `CHANGELOG.md`, `DESIGN.md`; memory figures
 
 ### Unit 06: packed layout (`06-packed.md`)
 - [ ] 06a manifest format 3, `StoreLayout`, create and open
@@ -124,6 +124,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 07-F2: DONE (no benchmark: its test counts bytes). `a_reader_that_missed_commits_reads_only_the_new_words`: the reload reads exactly `heap_bytes(now) - heap_bytes(at open)` from heap.bin; `heap_records_decode_from_a_committed_length`.
 - 2026-12-03 07 docs: decisions 183 and 184, DESIGN 14.7, CHANGELOG.
 - 2026-12-03 07-F3: KEPT (fixed alignment). Cause of a 2.6 times slower indexed search in the tree of unit 05: the compiler no longer inlined `varint::get` into `SegmentIndex::postings` (perf: 37% `postings`, 20% `varint::get`). `#[inline]` did not help (1.000, 0.998); `#[inline(always)]` did: with unit 05 `word 'rejected' in msg` 0.3955 (27.7 -> 10.9 us), `equals level = ERROR` 0.3823, `word in JSON 'line'` 0.3838. Without unit 05: `hydrate one random row` 0.8873, 0.9007; `hydrate 100 consecutive rows` 0.8792, 0.8909; `phrase 'in 5'` 0.7969, 0.8113; `word 'rejected'` 1.0025, 1.0001; not on its path: `tokenizer/encode` 1.04, 1.04, `push_row x1000 (in memory)` 1.02, 1.03. `just verify` green. Helper `/tmp/lsq/inl.sh` (the tree without and with `/tmp/lsq/varint.patch`).
+- 2026-12-03 05 (C1 to C3, one commit): DONE. Default not slower (fixed alignment, two rounds): `read/hydrate one random row` 0.9820, 0.9672; `(cache_bytes 0)` 1.0033, 0.9992; `open_read_only (10 segments)` 1.0047, 1.0004; `search/page of 50, sorted by id` 1.0066, 0.9757; `word 'rejected' in msg` 0.9990, 1.0078; `equals level = ERROR` 0.9927, 1.0071; `readers 5 4 row sealed` 1.0033 not separated. New `read/open_read_only (10 segments, indexes on demand)`: 0.769 ms against 8.93 ms at open. Memory (`reader_memory`, 2,000,000 rows, 200 segments, max resident, 3 runs, medians): default 529,572 KiB, small 73,060 KiB, tiny (4 MiB) 11,796 KiB; on 100,000 rows default 30,180 and small 30,248 (the store never reaches 64 MiB), tiny 10,208. `just verify` green (306 and 270 tests), `just miri` green (segment group about 80 s).
 
 ## Deviations
 
@@ -155,3 +156,11 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03, 07-F3: not in any specification. While C1 to C3 were measured, every indexed search was 2.6 times
   slower with the default options; the unit 05 code is not on that path. Fixed where the cause is (`varint.rs`),
   as a commit of its own before unit 05, whose work waited in `git stash` meanwhile.
+- 2026-12-03, 05: (a) C1, C2 and C3 are one commit, not three: the previous session built them in one tree, and they
+  are settings with one rule ("the default is not slower"), measured together. (b) `SegmentReader::open` did not
+  gain a parameter: a reader starts with a cache of its own and `with_cache` puts it under the store's, so the
+  many callers in tests stay as they are; `open_read_only` is not slower for it. (c) The specification asked that
+  `small` use less memory than the default on the store of `reader_memory`. On its 100,000 rows it does not (the
+  blocks never reach 64 MiB), so `build` takes a row count and the figure is taken on 2,000,000 rows; a mode `tiny`
+  (4 MiB) shows the limit on the small store. (d) The list of API changes of 0.5.0 in `DESIGN.md` (as 16.11) is
+  written once, with unit 06, at the end.

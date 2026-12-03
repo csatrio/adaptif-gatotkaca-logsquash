@@ -236,6 +236,16 @@ impl SegmentIndex {
         Ok(Self { bytes, terms })
     }
 
+    /// Bytes of memory the index holds itself: its length when it was read or decompressed into memory, 0 when the
+    /// file is mapped (the page cache holds it).
+    pub(crate) fn held_bytes(&self) -> usize {
+        match &self.bytes {
+            #[cfg(feature = "mmap")]
+            FileBytes::Mapped(_) => 0,
+            FileBytes::Owned(bytes) => bytes.len(),
+        }
+    }
+
     /// Checks the whole-file checksum (reads every page of the file).
     pub(crate) fn verify(&self) -> Result<()> {
         let (body, tail) = self.bytes.split_at(self.bytes.len() - 8);

@@ -331,6 +331,7 @@ let options = StoreOptions {
 | `dictionary_bytes` | 64 MiB | Dictionary limit; `Error::DictionaryFull` or `HeapFull` means: seal and start a new folder. |
 | `dedup_entries` | 4,000,000 | Whole-string dedup map of the buffer, reset on commit. |
 | `cache_bytes` | 32 MiB | Decoded blocks each segment reader keeps. |
+| `cache` | as 0.4.0 | `CacheOptions`: which blocks are kept (`column_blocks`, `row_heap_blocks`), a limit for the whole store (`store_bytes`), and index files loaded at open or on demand (`indexes`). `CacheOptions::small()` is indexes on demand and 64 MiB for the store. Results never depend on it; `Store::cached_bytes()` tells what is held. |
 | `indexing` | true | Write index files on commit. |
 | `compress_indexes` | true | zstd-compress index files; off means memory-mapped. |
 | `tokenizer` | see docs | Thresholds of inline-run detection. |

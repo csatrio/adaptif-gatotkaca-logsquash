@@ -31,7 +31,7 @@ use crate::query::{self, BufferSource, Page, PageResult, Prepared, Query, RowSou
 use crate::schema::{Column, ColumnFlags, Schema};
 use crate::segment::{
     DEFAULT_MAX_OPEN_SEGMENTS, FilePool, Prefetch, SegmentInput, SegmentReader, SegmentReaderAsync, SegmentReaderPinned, SegmentRows,
-    WriteOptions, encode_segment,
+    StoreCache, WriteOptions, encode_segment,
 };
 use crate::snapshot::{Snapshot, SnapshotOption};
 use crate::sync::Unpoison;
@@ -68,6 +68,51 @@ pub enum PendingMode {
     /// In the writer's memory (the 0.1 behaviour): pending rows are lost if the process ends before a commit, and only
     /// the writer process sees them.
     Memory,
+}
+
+/// What a store keeps in memory to answer the next read faster ([`StoreOptions::cache`]). The default keeps what 0.4.0
+/// kept. Whatever is chosen, the results of reads and queries are the same: only memory and speed differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheOptions {
+    /// Keep decoded column blocks (the cells of `block_rows` rows of one column: about 32 KiB each). Default true.
+    /// Without them every query decodes the blocks it filters or sorts by again.
+    pub column_blocks: bool,
+    /// Keep decompressed row-heap blocks (the text of rows: `row_heap_block_bytes`, 1 MiB, each). Default true. Without
+    /// them every [`Frame::row`] decompresses the blocks of its strings again.
+    pub row_heap_blocks: bool,
+    /// When the index file of a segment is loaded (default [`IndexCache::AtOpen`]).
+    pub indexes: IndexCache,
+    /// Most bytes of kept blocks, and of indexes loaded on demand, in the whole store, beside `cache_bytes` per
+    /// segment. `None` (the default): no limit for the store, so a store of many segments keeps up to `cache_bytes`
+    /// for each. When the limit is passed, the blocks of whole segments are dropped, the segment that was filled
+    /// longest ago first. It is a target, not a hard bound: see [`Store::cached_bytes`].
+    pub store_bytes: Option<usize>,
+}
+
+/// When a store loads the index file of a segment ([`CacheOptions::indexes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IndexCache {
+    /// When the segment is opened, and kept as long as the store (0.4.0). A damaged index file fails the open.
+    #[default]
+    AtOpen,
+    /// When a query first needs it, so that opening a store reads no index. A compressed index file (the default,
+    /// `compress_indexes`) counts against the limits and is dropped with the blocks of its segment; a query that needs
+    /// it again loads it again. A damaged or missing index file fails the query that needs it (it is not replaced by
+    /// a scan, which would hide the damage).
+    OnDemand,
+}
+
+impl Default for CacheOptions {
+    fn default() -> Self {
+        Self { column_blocks: true, row_heap_blocks: true, indexes: IndexCache::AtOpen, store_bytes: None }
+    }
+}
+
+impl CacheOptions {
+    /// For a reader that should stay small: indexes on demand, and 64 MiB of blocks and indexes for the whole store.
+    pub fn small() -> Self {
+        Self { indexes: IndexCache::OnDemand, store_bytes: Some(64 << 20), ..Self::default() }
+    }
 }
 
 /// When [`Store::commit_if_due`] commits, besides `StoreOptions::segment_rows` rows in one dataframe (DESIGN.md 14.9).
@@ -128,6 +173,9 @@ pub struct StoreOptions {
     pub heap_block_bytes: usize,
     /// Bytes of decoded blocks each segment reader keeps for reuse (default 32 MiB).
     pub cache_bytes: usize,
+    /// What the store keeps in memory besides that limit per segment: which kinds of block, how much in the whole
+    /// store, and when indexes are loaded (default: as 0.4.0).
+    pub cache: CacheOptions,
     /// Write search index files when committing (default true). Without them, searches scan the rows; the indexes can
     /// be built later with [`Store::build_indexes`].
     pub indexing: bool,
@@ -160,6 +208,7 @@ impl Default for StoreOptions {
             row_heap_block_bytes: 1 << 20,
             heap_block_bytes: 1 << 20,
             cache_bytes: crate::segment::DEFAULT_CACHE_BYTES,
+            cache: CacheOptions::default(),
             indexing: true,
             compress_indexes: true,
             pending: PendingMode::Mapped,
@@ -178,6 +227,12 @@ impl StoreOptions {
 
     fn chunk_sizes(&self) -> ChunkSizes {
         ChunkSizes { min: self.pending_chunk_min_bytes, max: self.pending_chunk_max_bytes }
+    }
+
+    /// The cache of a store with these options.
+    fn store_cache(&self) -> Arc<StoreCache> {
+        let cache = &self.cache;
+        StoreCache::new(self.cache_bytes, cache.store_bytes, cache.column_blocks, cache.row_heap_blocks)
     }
 
     fn dataframe_options(&self) -> DataFrameOptions {
@@ -635,7 +690,40 @@ struct Segment<F: FsBase> {
     rows: u64,
     start: u64,
     reader: SegmentReader<F>,
-    index: Option<SegmentIndex>,
+    index: IndexSlot,
+}
+
+/// Where the index of a segment is.
+enum IndexSlot {
+    /// The segment has no index file.
+    None,
+    /// Loaded when the segment was opened, and kept ([`IndexCache::AtOpen`]).
+    Held(Arc<SegmentIndex>),
+    /// Loaded from this file when a query needs it ([`IndexCache::OnDemand`]); the reader of the segment keeps a
+    /// loaded one with its blocks.
+    OnDemand(PathBuf),
+}
+
+impl<F: FsBase> Segment<F> {
+    /// The index of the segment, loaded now if it is loaded on demand and not at hand. `None`: it has no index file.
+    ///
+    /// It reads through `std`, as the open of an index always did (see [`crate::fs`]), so on an asynchronous store it
+    /// blocks the task for the read of one file. Two threads that need the same index at once both load it; the
+    /// results are equal and the last one stays.
+    fn index(&self) -> Result<Option<Arc<SegmentIndex>>> {
+        match &self.index {
+            IndexSlot::None => Ok(None),
+            IndexSlot::Held(index) => Ok(Some(Arc::clone(index))),
+            IndexSlot::OnDemand(path) => {
+                if let Some(index) = self.reader.kept_index() {
+                    return Ok(Some(index));
+                }
+                let index = Arc::new(SegmentIndex::open(path)?);
+                self.reader.keep_index(&index);
+                Ok(Some(index))
+            }
+        }
+    }
 }
 
 /// What a frame holds at one moment. It is never changed in place: `Frame::state` is replaced by a new value.
@@ -1049,7 +1137,9 @@ impl<F> Frame<F>, async trait FrameAsync {
     /// matching rows counted from it. A count needs only how many there are.
     fn evaluate_unit(&self, view: &View<F>, prepared: &[Prepared], unit: usize) -> Result<Option<(u64, Vec<u32>)>> {
         if let Some(segment) = view.segments().get(unit) {
-            let index = segment.index.as_ref();
+            // before the evaluation, which does no I/O
+            let index = segment.index()?;
+            let index = index.as_deref();
             let rows = aw!(segment.reader.with_blocks(Prefetch::Column, |blocks| query::evaluate(blocks, index, &self.words, prepared)))?;
             return Ok(Some((segment.start, rows)));
         }
@@ -1392,6 +1482,8 @@ struct Shared<F: FsBase> {
     word_table: OnceLock<WordTable>,
     /// The open segment files of all dataframes, at most [`Store::max_open_segments`] of them.
     segment_files: Arc<FilePool<F>>,
+    /// What the segment readers of all dataframes keep in memory, and its limits (`StoreOptions::cache`).
+    cache: Arc<StoreCache>,
     /// The epochs of the mapped pending buffer. Commit gate, or reload gate.
     epochs: Snapshot<Epochs>,
     /// Serializes the reloads of a read-only store.
@@ -1575,14 +1667,19 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
         columns: usize,
         start: u64,
         options: &StoreOptions,
-        pool: &Arc<FilePool<Self>>,
+        kept: (&Arc<FilePool<Self>>, &Arc<StoreCache>),
     ) -> Result<Segment<Self>> {
-        let reader = aw!(SegmentReader::<Self>::open(self, &dir.join(&meta.file), columns, pool))?.with_cache_limit(options.cache_bytes);
+        let (pool, cache) = kept;
+        let reader = aw!(SegmentReader::<Self>::open(self, &dir.join(&meta.file), columns, pool))?.with_cache(cache);
         if reader.rows() != meta.rows {
             return Err(Error::Corrupt("segment row count differs from the manifest"));
         }
         let index_path = dir.join(meta.file.replace(".seg", ".idx"));
-        let index = if aw!(self.exists(&index_path))? { Some(SegmentIndex::open(&index_path)?) } else { None };
+        let index = match options.cache.indexes {
+            _ if !aw!(self.exists(&index_path))? => IndexSlot::None,
+            IndexCache::AtOpen => IndexSlot::Held(Arc::new(SegmentIndex::open(&index_path)?)),
+            IndexCache::OnDemand => IndexSlot::OnDemand(index_path),
+        };
         Ok(Segment { file: meta.file.clone(), rows: meta.rows, start, reader, index })
     }
 }
@@ -1661,6 +1758,13 @@ impl<F: FsBase> Store<F> {
         self.shared.segment_files.open_files()
     }
 
+    /// Bytes of decoded blocks, and of indexes loaded on demand, that the store holds now for reuse. It can pass
+    /// `cache_bytes` and `CacheOptions::store_bytes` by what running reads hold and by one block per reading thread
+    /// and segment (a block stored at the moment its segment is emptied).
+    pub fn cached_bytes(&self) -> usize {
+        self.shared.cache.bytes()
+    }
+
     /// Whether rows can still be added.
     pub fn is_writable(&self) -> bool {
         self.shared.writable.load(Ordering::Acquire)
@@ -1727,6 +1831,7 @@ impl<F> Store<F>, async trait StoreAsync {
         };
         aw!(fs.write_manifest(&dir, &manifest))?;
         let words = Words::new(options.dictionary_bytes);
+        let cache = options.store_cache();
         Ok(Self {
             shared: Arc::new(Shared {
                 fs,
@@ -1741,6 +1846,7 @@ impl<F> Store<F>, async trait StoreAsync {
                 committed: Snapshot::new(Committed::from_manifest(&manifest, 0)),
                 frames: Snapshot::new(Vec::new()),
                 word_table: OnceLock::new(),
+                cache,
                 segment_files: FilePool::new(DEFAULT_MAX_OPEN_SEGMENTS),
                 epochs: Snapshot::new(Epochs { committing: None, live: epoch }),
                 reload: Gate::new(),
@@ -1854,6 +1960,7 @@ impl<F> Store<F>, async trait StoreAsync {
         let flag = Arc::new(AtomicBool::new(writable));
         let follows = Arc::new(AtomicBool::new(!writable && manifest.mapped && !manifest.sealed));
         let segment_files = FilePool::new(DEFAULT_MAX_OPEN_SEGMENTS);
+        let cache = options.store_cache();
 
         // The frames get the token when the writers of all their buffers are in it.
         let mut states = Vec::new();
@@ -1861,7 +1968,7 @@ impl<F> Store<F>, async trait StoreAsync {
             let mut segments = Vec::new();
             let mut start = 0;
             for segment in &meta.segments {
-                segments.push(Arc::new(aw!(fs.open_segment(dir, segment, meta.schema.len(), start, options, &segment_files))?));
+                segments.push(Arc::new(aw!(fs.open_segment(dir, segment, meta.schema.len(), start, options, (&segment_files, &cache)))?));
                 start += segment.rows;
             }
             let (pending, frame_writer) = Pending::open(epochs.live.as_ref(), id, &meta.schema, &words, options)?;
@@ -1930,6 +2037,7 @@ impl<F> Store<F>, async trait StoreAsync {
             frames: Snapshot::new(frames),
             word_table,
             segment_files,
+            cache,
             epochs: Snapshot::new(epochs.clone()),
             reload: Gate::new(),
             recovery,
@@ -2187,7 +2295,7 @@ impl<F> Store<F>, async trait StoreAsync {
             let segments = frame.state.load().segments.clone();
             for segment in segments.iter() {
                 aw!(segment.reader.verify())?;
-                if let Some(index) = &segment.index {
+                if let Some(index) = segment.index()? {
                     index.verify()?;
                 }
             }
@@ -2653,7 +2761,7 @@ impl<F> Shared<F>, async trait SharedAsync {
     fn write_segment(&self, frame: &Frame<F>, committing: &Pending, meta: &SegmentMeta, start: u64) -> Result<Segment<F>> {
         let (segment, index) = committing.encode_segment(&frame.schema, &self.words, &self.options)?;
         aw!(self.write_segment_files(&meta.file, segment, index))?;
-        aw!(self.fs.open_segment(&self.dir, meta, frame.schema.len(), start, &self.options, &self.segment_files))
+        aw!(self.fs.open_segment(&self.dir, meta, frame.schema.len(), start, &self.options, (&self.segment_files, &self.cache)))
     }
 
     /// Writes the bytes of the segment `file` and of its index (`.seg` -> `.idx`) into the folder.
@@ -2830,7 +2938,7 @@ impl<F> Shared<F>, async trait SharedAsync {
                 let mut start = committed_rows;
                 for segment in &meta.segments[segments.len()..] {
                     let columns = meta.schema.len();
-                    let opened = aw!(self.fs.open_segment(&self.dir, segment, columns, start, &self.options, &self.segment_files))?;
+                    let opened = aw!(self.fs.open_segment(&self.dir, segment, columns, start, &self.options, (&self.segment_files, &self.cache)))?;
                     all.push(Arc::new(opened));
                     start += segment.rows;
                 }
@@ -4693,6 +4801,105 @@ mod tests {
         // the manifest and the new end of the heap, not the heap from its start
         let heap_read = fs.state.heap_bytes_read.load(Ordering::SeqCst) - before;
         assert_eq!(heap_read, heap_now - heap_at_open);
+    }
+
+    /// A sealed folder of 300 rows of the search schema in 3 segments, with compressed index files.
+    fn sealed_search_folder() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("indexed", search_schema(true)).unwrap();
+        for i in 0..300 {
+            push_search_row(&frame, i);
+            if i % 100 == 99 {
+                store.commit().unwrap();
+            }
+        }
+        store.seal().unwrap();
+        dir
+    }
+
+    both_stores! {
+        /// Whatever a store is told to keep, its reads and its searches give what the default gives.
+        fn results_do_not_depend_on_the_cache() {
+            let dir = sealed_search_folder();
+            let nothing = CacheOptions { column_blocks: false, row_heap_blocks: false, indexes: IndexCache::OnDemand, store_bytes: Some(0) };
+            let settings = [
+                ("the default", CacheOptions::default()),
+                ("small", CacheOptions::small()),
+                ("no kind kept", CacheOptions { column_blocks: false, row_heap_blocks: false, ..CacheOptions::default() }),
+                ("a store limit of one block", CacheOptions { store_bytes: Some(4096), ..CacheOptions::default() }),
+                ("nothing kept at all", nothing),
+            ];
+            let reference = Store::open_read_only(dir.path(), options()).unwrap();
+            let expected = all_rows(&reference.frame("indexed").unwrap());
+            for (label, cache) in settings {
+                let store = run!(S::open_read_only(dir.path(), StoreOptions { cache, ..options() })).unwrap();
+                let frame = run!(store.frame("indexed")).unwrap();
+                for round in 0..2 {
+                    check_search(&frame, &format!("{label}, round {round}"));
+                    assert_eq!(all_rows(&frame), expected, "{label}, round {round}");
+                }
+                run!(store.verify()).unwrap();
+                if let Some(limit) = cache.store_bytes {
+                    // a target passed by at most what one read stores before the next one makes room
+                    assert!(store.cached_bytes() <= limit.max(options().cache_bytes.min(1 << 20)), "{label}: {}", store.cached_bytes());
+                }
+                if label == "nothing kept at all" {
+                    assert_eq!(store.cached_bytes(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_index_on_demand_is_loaded_by_the_first_query_that_needs_it() {
+        let dir = sealed_search_folder();
+        let on_demand = StoreOptions { cache: CacheOptions { indexes: IndexCache::OnDemand, ..CacheOptions::default() }, ..options() };
+        let store = Store::open_read_only(dir.path(), on_demand).unwrap();
+        let frame = store.frame("indexed").unwrap();
+        assert_eq!(store.cached_bytes(), 0, "the open read no index and no block");
+        let errors = Query::new().equals(1, Value::Str("ERROR"));
+        let reference = Store::open_read_only(dir.path(), options()).unwrap();
+        let expected = reference.frame("indexed").unwrap().count(&errors).unwrap();
+        assert!(expected > 0);
+        assert_eq!(frame.count(&errors).unwrap(), expected);
+        let with_indexes = store.cached_bytes();
+        assert!(with_indexes > 0, "the three indexes are held and counted");
+        assert_eq!(frame.count(&errors).unwrap(), expected);
+        assert_eq!(store.cached_bytes(), with_indexes, "the second query loaded nothing");
+        // the index files are read at the first query, not at the open: without them the query fails, the open does not
+        for segment in 0..3 {
+            std::fs::remove_file(dir.path().join(format!("f0-{segment:06}.idx"))).unwrap();
+        }
+        assert_eq!(frame.count(&errors).unwrap(), expected, "this store holds its indexes");
+        let late = Store::open_read_only(dir.path(), options()).unwrap();
+        assert_eq!(late.frame("indexed").unwrap().count(&errors).unwrap(), expected, "a folder without index files is scanned");
+    }
+
+    #[test]
+    fn a_damaged_index_fails_the_query_not_the_open() {
+        let dir = sealed_search_folder();
+        let index = dir.path().join("f0-000001.idx");
+        let mut bytes = std::fs::read(&index).unwrap();
+        let end = bytes.len();
+        bytes.truncate(end / 2);
+        std::fs::write(&index, &bytes).unwrap();
+        // at the open, as before
+        assert!(matches!(Store::open_read_only(dir.path(), options()), Err(Error::Corrupt(_))));
+        // on demand: the open succeeds, the query that needs the index says what is wrong, every time
+        let on_demand = StoreOptions { cache: CacheOptions { indexes: IndexCache::OnDemand, ..CacheOptions::default() }, ..options() };
+        let store = Store::open_read_only(dir.path(), on_demand.clone()).unwrap();
+        let frame = store.frame("indexed").unwrap();
+        let errors = Query::new().equals(1, Value::Str("ERROR"));
+        assert!(matches!(frame.count(&errors), Err(Error::Corrupt(_))));
+        assert!(matches!(frame.count(&errors), Err(Error::Corrupt(_))));
+        assert!(matches!(store.verify(), Err(Error::Corrupt(_))));
+        assert_eq!(frame.rows().filter(|row| row.is_ok()).count(), 300, "rows need no index");
+        // an index file that disappeared after the open
+        std::fs::remove_file(&index).unwrap();
+        let store = Store::open_read_only(dir.path(), on_demand).unwrap();
+        std::fs::remove_file(dir.path().join("f0-000002.idx")).unwrap();
+        assert!(matches!(store.frame("indexed").unwrap().count(&errors), Err(Error::Io(_))));
     }
 
     #[test]

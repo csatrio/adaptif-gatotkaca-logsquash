@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `StoreOptions::cache`, a `CacheOptions`: the caller chooses what a store keeps in memory (`DESIGN.md` decisions 178
+  to 180). `column_blocks` and `row_heap_blocks` say which kinds of decoded block are kept; `store_bytes` is a limit
+  for the whole store, beside `cache_bytes` per segment (whole segments are dropped, the one filled longest ago
+  first); `indexes` is `IndexCache::AtOpen` or `IndexCache::OnDemand` (the open reads no index file; the first query
+  that needs one loads it, and a damaged or missing index file fails that query, not the open). The default keeps
+  what 0.4.0 kept. `CacheOptions::small()` is indexes on demand and 64 MiB for the store: a reader of 2,000,000 rows
+  in 200 segments took 71 MiB in place of 517 MiB, and a store of 10 segments opens in 0.77 ms in place of 8.9 ms.
+  Results do not depend on the setting.
+- `Store::cached_bytes` and `AsyncStore::cached_bytes`: the bytes of blocks and of indexes loaded on demand that a
+  store holds.
+
 ### Fixed
 
 - `Frame::rows` (and the row cursor of an `AsyncFrame`) ended without an error when a read-only store failed to pick
@@ -15,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking for code that writes out every field of `StoreOptions`:** it needs the new field `cache` (or
+  `..StoreOptions::default()`).
 - Reads write fewer shared counters, which matters with several reading threads (`DESIGN.md` decisions 169 to 171,
   measured on Linux x86_64, AMD Ryzen 5 7520U): a page of 50 sorted results and a time-range count take 0.63 and
   0.64 of their time; 4 threads paging through a sealed store get 1.50 times as many pages; 4 threads reading single
