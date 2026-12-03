@@ -379,7 +379,8 @@ impl<F: FsBase> FilePool<F> {
 /// Reads rows of one segment file lazily, block by block. The file is opened through the store's [`FilePool`]; when the
 /// pool has closed it, the next block read opens it again.
 ///
-/// Decoded blocks are kept for reuse in one snapshot cell per block, without a lock. Any reading thread stores into a
+/// Decoded blocks are kept for reuse in one snapshot cell per block, without a lock. A read that finds its block there
+/// takes no reference to it: it runs on the block under a `Peek` of the cell. Any reading thread stores into a
 /// cell: two threads may decode the same block, both results are equal and the last store wins. `cached_bytes` is
 /// the sum of what was stored since the cells were last emptied; when it would pass `cache_limit`, every cell is
 /// emptied (the policy of the locked cache it replaces). Threads that insert and empty at the same moment can leave
@@ -590,22 +591,19 @@ pub(crate) trait SegmentRows {
     /// The index of the segment: its rows and the places of its blocks.
     fn index(&self) -> &Index;
 
-    /// The decoded column block at `at` (`block * columns + column`, in range).
-    fn column_data(&self, at: usize) -> Result<Arc<ColumnData>>;
+    /// Runs `f` on the decoded column block at `at` (`block * columns + column`, in range).
+    fn with_column<R>(&self, at: usize, f: impl FnOnce(&ColumnData) -> R) -> Result<R>;
 
-    /// The bytes of the row-heap block `index` (in range).
-    fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>>;
+    /// Runs `f` on the bytes of the row-heap block `index` (in range).
+    fn with_heap<R>(&self, index: usize, f: impl FnOnce(&[u8]) -> R) -> Result<R>;
 
-    /// The row-heap block holding `offset`, and the position of `offset` inside it.
-    fn heap_at(&self, offset: u64) -> Result<(Arc<Vec<u8>>, usize)> {
+    /// Runs `f` on the row-heap bytes from `offset` to the end of its block.
+    fn with_heap_at<R>(&self, offset: u64, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
         let blocks = &self.index().heap_blocks;
         let i = blocks.partition_point(|(start, _)| *start <= offset).checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?;
-        let block = self.heap_block(i)?;
         let pos = usize::try_from(offset - blocks[i].0).map_err(|_| Error::Corrupt("row heap offset"))?;
-        if pos > block.len() {
-            return Err(Error::Corrupt("row heap offset"));
-        }
-        Ok((block, pos))
+        // `get(pos..)` is `None` exactly when `pos` is past the end of the block
+        self.with_heap(i, |block| block.get(pos..).map(f).ok_or(Error::Corrupt("row heap offset")))?
     }
 
     /// The cell of a row and whether it is null.
@@ -615,15 +613,13 @@ pub(crate) trait SegmentRows {
             return Err(Error::RowOutOfRange);
         }
         let block_rows = u64::from(index.block_rows);
-        let data = self.column_data((row / block_rows) as usize * index.columns as usize + column)?;
         let i = (row % block_rows) as usize;
-        Ok((data.cells[i], data.is_null(i)))
+        self.with_column((row / block_rows) as usize * index.columns as usize + column, |data| (data.cells[i], data.is_null(i)))
     }
 
     /// Calls `f` with the row-heap bytes starting at the entry of a string cell.
     fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let (block, pos) = self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?;
-        f(&block[pos..])
+        self.with_heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?, |tail| f(tail))?
     }
 
     /// Rows whose non-null cell in `column` lies in `lo..=hi`, skipping blocks by their minimum and maximum.
@@ -641,12 +637,13 @@ pub(crate) trait SegmentRows {
             if stats.non_null == 0 || stats.max < lo || stats.min > hi {
                 continue;
             }
-            let data = self.column_data(at)?;
-            for (i, &c) in data.cells.iter().enumerate() {
-                if !data.is_null(i) && (lo..=hi).contains(&c) {
-                    rows.push((block * block_rows) as u32 + i as u32);
+            self.with_column(at, |data| {
+                for (i, &c) in data.cells.iter().enumerate() {
+                    if !data.is_null(i) && (lo..=hi).contains(&c) {
+                        rows.push((block * block_rows) as u32 + i as u32);
+                    }
                 }
-            }
+            })?;
         }
         Ok(rows)
     }
@@ -656,8 +653,9 @@ pub(crate) trait SegmentRows {
         let ty = schema.columns().get(column).ok_or(Error::ColumnOutOfRange)?.ty;
         let (cell, null) = self.cell(row, column)?;
         if ty.is_variable() && !null {
-            let (block, pos) = self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?;
-            decode_value(ty, null, cell, &block[pos..], words)
+            self.with_heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?, |tail| {
+                decode_value(ty, null, cell, tail, words)
+            })?
         } else {
             decode_value(ty, null, cell, &[], words)
         }
@@ -669,8 +667,9 @@ pub(crate) trait SegmentRows {
         if null {
             return Ok(false);
         }
-        let (block, pos) = self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?;
-        crate::tokenizer::decode_with(words, &block[pos..], out)?;
+        self.with_heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?, |tail| {
+            crate::tokenizer::decode_with(words, tail, out)
+        })??;
         Ok(true)
     }
 
@@ -686,17 +685,25 @@ impl<F: FileSystem> SegmentRows for SegmentReader<F> {
         &self.index
     }
 
-    fn column_data(&self, at: usize) -> Result<Arc<ColumnData>> {
-        match self.columns[at].load() {
-            Some(data) => Ok(data),
-            None => self.load_column(at),
+    fn with_column<R>(&self, at: usize, f: impl FnOnce(&ColumnData) -> R) -> Result<R> {
+        let cached = self.columns[at].peek();
+        match cached.get() {
+            Some(data) => Ok(f(data)),
+            None => {
+                drop(cached);
+                Ok(f(&*self.load_column(at)?))
+            }
         }
     }
 
-    fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>> {
-        match self.heap[index].load() {
-            Some(data) => Ok(data),
-            None => self.load_heap(index),
+    fn with_heap<R>(&self, index: usize, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let cached = self.heap[index].peek();
+        match cached.get() {
+            Some(data) => Ok(f(data)),
+            None => {
+                drop(cached);
+                Ok(f(&self.load_heap(index)?))
+            }
         }
     }
 }
@@ -765,12 +772,13 @@ impl<F: FsBase> SegmentRows for Pinned<'_, F> {
         &self.reader.index
     }
 
-    fn column_data(&self, at: usize) -> Result<Arc<ColumnData>> {
+    fn with_column<R>(&self, at: usize, f: impl FnOnce(&ColumnData) -> R) -> Result<R> {
         if let Some(data) = &self.columns[at] {
-            return Ok(Arc::clone(data));
+            return Ok(f(data));
         }
-        if let Some(data) = self.reader.columns[at].load() {
-            return Ok(data);
+        let cached = self.reader.columns[at].peek();
+        if let Some(data) = cached.get() {
+            return Ok(f(data));
         }
         if self.missing_column.get().is_none() {
             self.missing_column.set(Some(at));
@@ -778,12 +786,13 @@ impl<F: FsBase> SegmentRows for Pinned<'_, F> {
         self.miss()
     }
 
-    fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>> {
+    fn with_heap<R>(&self, index: usize, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
         if let Some(data) = &self.heap[index] {
-            return Ok(Arc::clone(data));
+            return Ok(f(data));
         }
-        if let Some(data) = self.reader.heap[index].load() {
-            return Ok(data);
+        let cached = self.reader.heap[index].peek();
+        if let Some(data) = cached.get() {
+            return Ok(f(data));
         }
         self.missing_heap[index].set(true);
         self.miss()
@@ -793,8 +802,8 @@ impl<F: FsBase> SegmentRows for Pinned<'_, F> {
     /// for it, and the round goes on (see [`Prefetch::Column`]).
     fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let misses = self.misses.get();
-        match self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?) {
-            Ok((block, pos)) => f(&block[pos..]),
+        match self.with_heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?, |tail| f(tail)) {
+            Ok(result) => result,
             Err(_) if self.prefetch != Prefetch::Block && self.misses.get() != misses => Ok(()),
             Err(e) => Err(e),
         }
@@ -1340,6 +1349,42 @@ mod tests {
                         column.iter().for_each(|data| assert_block(data, at));
                         heap.iter().for_each(|heap| assert_eq!(***heap, [at as u8; 16], "round {round}"));
                     }
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn a_read_through_a_peek_survives_the_cache_being_emptied() {
+        // Two threads read column block 0 through `with_column`, which looks at its cell without taking a reference,
+        // and look at the block twice with a yield between. A third keeps the other blocks under a limit of one
+        // block, so that every insert empties every cell, also the one the readers are looking at.
+        const BLOCKS: usize = 4;
+        let (fs, pool) = (MemFs::default(), FilePool::new(4));
+        let reader = bare_reader(&fs, &pool, 1, BLOCKS).with_cache_limit(8 * BARE_ROWS);
+        let rounds = sized(5_000, 30);
+        keep_block(&reader, 0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..rounds {
+                        let read = SegmentRows::with_column(&reader, 0, |data| {
+                            assert_block(data, 0);
+                            std::thread::yield_now();
+                            assert_block(data, 0);
+                        });
+                        match read {
+                            Ok(()) => {}
+                            // the cell was emptied and a bare reader's file holds no block: put it back as a read would
+                            Err(Error::Corrupt("block checksum")) => _ = keep_block(&reader, 0),
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for round in 0..rounds {
+                    keep_block(&reader, 1 + round % (BLOCKS - 1));
                 }
             });
         });
