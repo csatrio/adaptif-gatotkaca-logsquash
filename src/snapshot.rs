@@ -39,6 +39,15 @@ impl<T> Snapshot<T> {
     }
 }
 
+impl<T> Snapshot<Vec<T>> {
+    /// Replaces the list with `longer` unless the stored list is at least as long: for lists that only grow and
+    /// that several threads may extend with the same elements at once. The longer list stays.
+    #[cfg_attr(not(feature = "mmap"), allow(dead_code))] // its one caller, `Region::refresh`, needs the `mmap` feature
+    pub(crate) fn keep_longer(&self, longer: Arc<Vec<T>>) {
+        self.rcu(|stored| if stored.len() >= longer.len() { Arc::clone(stored) } else { Arc::clone(&longer) });
+    }
+}
+
 /// A [`Snapshot`] that may be empty.
 pub(crate) struct SnapshotOption<T>(ArcSwapOption<T>);
 
@@ -185,6 +194,38 @@ mod tests {
             keeper.join().unwrap();
             assert_eq!(*cell.load(), 3, "the larger value wins in either order");
         }
+    }
+
+    #[test]
+    fn the_longer_list_stays_when_several_threads_extend_it() {
+        // `Region::refresh` of a read-only mapped region: readers extend one list with the same elements at once, each
+        // as far as the chunk count it read (thread `id` adds `id + 1` elements), so lists of different lengths race
+        let (threads, rounds) = (4u64, sized(200, 20));
+        let cell = Arc::new(Snapshot::new(Vec::<u64>::new()));
+        let start = Arc::new(std::sync::Barrier::new(threads as usize));
+        let handles: Vec<_> = (0..threads)
+            .map(|id| {
+                let (cell, start) = (cell.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut longest = 0;
+                    for _ in 0..rounds {
+                        let list = cell.load();
+                        assert!(list.iter().enumerate().all(|(i, n)| *n == i as u64), "{list:?}");
+                        // once this thread's list is in, the stored list is never shorter than it
+                        assert!(list.len() >= longest, "a shorter list overwrote a longer one: {} < {longest}", list.len());
+                        let longer: Vec<u64> = (0..=list.len() as u64 + id).collect();
+                        longest = longest.max(longer.len());
+                        cell.keep_longer(Arc::new(longer));
+                    }
+                    longest
+                })
+            })
+            .collect();
+        let longest = handles.into_iter().map(|t| t.join().unwrap()).max().unwrap();
+        let list = cell.load();
+        assert!(list.iter().enumerate().all(|(i, n)| *n == i as u64), "{list:?}");
+        assert!(list.len() >= longest, "a shorter list overwrote a longer one: {} < {longest}", list.len());
     }
 
     /// A value that counts its drops.

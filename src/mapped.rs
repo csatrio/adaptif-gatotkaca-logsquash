@@ -380,8 +380,7 @@ impl Region {
         }
         // Another thread may have mapped the same chunks meanwhile: the longer list stays, and the maps of the loser
         // are dropped. Both lists are maps of the same files in the same order, so either serves every reader.
-        let mine = Arc::new(chunks);
-        self.chunks.rcu(|stored| if stored.len() >= mine.len() { Arc::clone(stored) } else { Arc::clone(&mine) });
+        self.chunks.keep_longer(Arc::new(chunks));
         Ok(len)
     }
 
