@@ -949,7 +949,7 @@ impl<F> Frame<F>, async trait FrameAsync {
         let view = aw!(self.view())?;
         let prepared = query::prepare(query, &self.schema, &self.words)?;
         let (mut n, mut unit) = (0, 0);
-        while let Some(rows) = aw!(self.search_unit(&view, &prepared, unit))? {
+        while let Some((_, rows)) = aw!(self.evaluate_unit(&view, &prepared, unit))? {
             n += rows.len() as u64;
             unit += 1;
         }
@@ -1030,30 +1030,37 @@ impl<F> Frame<F>, async trait FrameAsync {
         Ok(keys)
     }
 
-    /// The matches of `prepared` in one unit of `view`: the segments in order, then the rows of a commit under way, then
-    /// the pending rows. `None` after the last.
+    /// The matches of `prepared` in one unit of `view`, as global row numbers: the segments in order, then the rows of a
+    /// commit under way, then the pending rows. `None` after the last.
     fn search_unit(&self, view: &View<F>, prepared: &[Prepared], unit: usize) -> Result<Option<Vec<u64>>> {
+        let found = aw!(self.evaluate_unit(view, prepared, unit))?;
+        Ok(found.map(|(base, rows)| rows.into_iter().map(|r| base + u64::from(r)).collect()))
+    }
+
+    /// The matches of `prepared` in one unit of `view` (see `search_unit`): the number of the unit's first row and the
+    /// matching rows counted from it. A count needs only how many there are.
+    fn evaluate_unit(&self, view: &View<F>, prepared: &[Prepared], unit: usize) -> Result<Option<(u64, Vec<u32>)>> {
         if let Some(segment) = view.segments().get(unit) {
             let index = segment.index.as_ref();
             let rows = aw!(segment.reader.with_blocks(Prefetch::Column, |blocks| query::evaluate(blocks, index, &self.words, prepared)))?;
-            return Ok(Some(rows.into_iter().map(|r| segment.start + u64::from(r)).collect()));
+            return Ok(Some((segment.start, rows)));
         }
         let (buffer, rows, base) = match unit - view.segments().len() {
             0 => match view.committing() {
                 Some((buffer, rows)) => (buffer, rows, view.committed_rows()),
-                None => return Ok(Some(Vec::new())),
+                None => return Ok(Some((view.committed_rows(), Vec::new()))),
             },
             1 => (view.pending(), view.pending_rows, view.committed_rows() + view.committing_rows()),
             _ => return Ok(None),
         };
         if rows == 0 {
-            return Ok(Some(Vec::new()));
+            return Ok(Some((base, Vec::new())));
         }
         let found = buffer.with_source(rows, |source| {
             let index = buffer.index(source, &self.schema, &self.words)?;
             query::evaluate(source, index.as_deref(), &self.words, prepared)
         })?;
-        Ok(Some(found.into_iter().map(|r| base + u64::from(r)).collect()))
+        Ok(Some((base, found)))
     }
 }
 }
