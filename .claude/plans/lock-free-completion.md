@@ -1,11 +1,12 @@
 # Completing the lock-free work of 0.4.0: checks, measurements, and four speed changes
 
 Status: specified 2026-12-03; **built 2026-12-03** by an unattended relay on the branch `lock-free-completion` (not
-merged): units `baseline`, `checks`, `speed` and `report` done, `checks` and `speed` judged; the final judge is after
-this. All four speed changes were reverted (DESIGN.md decisions 163 to 167). Last `just verify` (unit `report`, at
-`2d765d8`): green, 280 tests and 4 doctests, 247 and 4 without default features. Where the built work differs from
-the text below: "Plan changes" at the end. The relay: `docs/run/lock-free-completion/` (`run.sh`, `prompt.md`,
-`decisions.md`; its result for the user, `REPORT.md`).
+merged): units `baseline`, `checks`, `speed` and `report` done, `checks` and `speed` judged, and the whole
+branch judged by the node `final` the same day (two document corrections). All four speed changes were reverted
+(DESIGN.md decisions 163 to 167). Last `just verify` (unit `report`, at `2d765d8`): green, 280 tests and 4 doctests,
+247 and 4 without default features. Where the built work differs from the text below: "Plan changes" at the end.
+The relay: `docs/run/lock-free-completion/` (`run.sh`, `prompt.md`, `decisions.md`; its result for the user,
+`REPORT.md`).
 Read at commit `425c74a` (master, `adaptif-gatotkaca-utils` 0.17.1). Symbols are the reference; line numbers are a
 convenience.
 
@@ -529,3 +530,7 @@ relay's batons (`.relay/lock-free-completion/*.md`, not in git); 2026-12-03.
   searches. The 0.1 table is untouched. `CHANGELOG.md` `## [Unreleased]` gains one documentation line.
 - **`report`, P5:** `docs/TODO.md` lists a fifth item beside the four of D8 (S3 again, decision 166) and asks for a
   quieter measure first (decision 163).
+- **`final`:** two corrections of documents (16.13 credited the judge's contention spread to unit `speed`;
+  `REPORT.md` called `keep_longer` a fix). **Decided unattended** (final judge): the `report` deviations of P4, of
+  `CHANGELOG.md` and of P5 above stay; each makes a document true or records work the run found, and none changes
+  code. `REPORT.md` gains "For the user".

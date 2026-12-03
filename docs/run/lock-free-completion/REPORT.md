@@ -6,10 +6,10 @@ The checks are done, and so are the measurements. All four speed changes were re
 tagged or published. The work is on the branch `lock-free-completion`, waiting for your review.
 
 - **The checks of the lock-free code ran on Linux and are green.** `just verify`, `just miri` and `just loom` all
-  passed. The open items of `docs/TODO.md` on checker coverage are closed. There is one fix: the refresh of a mapped
-  region now keeps the longer chunk list through `Snapshot::keep_longer`, which Miri can test. There is also one new
-  guard: `just test` runs each `cargo test` with a 300 s limit, so a lost wake-up fails the gate instead of hanging
-  it.
+  passed. The open items of `docs/TODO.md` on checker coverage are closed. The refresh of a mapped region keeps
+  the longer chunk list through `Snapshot::keep_longer`: the same `rcu` as before, moved where Miri can test it (no
+  change of behaviour). There is also one new guard: `just test` runs each `cargo test` with a 300 s limit, so a lost
+  wake-up fails the gate instead of hanging it.
 - **0.4.0 against 0.2.2 is measured for the first time,** on this machine (Linux x86_64, AMD Ryzen 5 7520U). 16 of the
   19 criterion benchmarks are faster. The searches that a quick run during the 0.4.0 work showed 2 to 16% slower are
   faster here: equality at 0.74 to 0.75 of the 0.2.2 time, phrase at 0.92 to 0.95. A commit's peak memory is the same
@@ -76,3 +76,24 @@ Every other point where the work differs from the plan is listed under "Plan cha
 - **The `speed` node's whole-suite comparison against `before` stops at the `ingest` group.** That group has no
   `before` baseline, so criterion exits with an error after running the other groups. A new `before` baseline would
   fix this.
+
+## For the user
+
+From the final judge, which read `git diff master...HEAD` against the plan and the batons of every node.
+
+- **Review first: the code, which is small.** `src/snapshot.rs` (`keep_longer` and its test), `src/mapped.rs` (its
+  one caller), `src/ingest.rs` (the wait in one test), `Justfile` (`test-rust` in its time box) and
+  `benches/store.rs` (group `ingest`). Then `DESIGN.md` decisions 160 to 167 and section 16.13. Then `README.md`
+  "Benchmarks": the plan said to add a pointer only, and the node `report` also replaced the paragraph "Not measured
+  yet", which had become false.
+- **The figures were checked.** Every figure in 16.13, decisions 163 to 167 and this report is in a baton of the relay
+  (`.relay/lock-free-completion/*.md`, not in git) with its command; the ratios of the criterion table were computed
+  again from the raw figures and agree. Two corrections were made: 16.13 credited the spread 1,138,176 to 2,007,429 to
+  unit `speed` (it was its judge's runs), and this report called `keep_longer` a fix (it moves the same `rcu`).
+- **Decided unattended by the final judge:** the `report` node's three steps past the plan's letter stay (the README
+  paragraph above, a documentation line in `CHANGELOG.md`, a fifth item in `docs/TODO.md` for S3). Each makes a
+  document true or records work the run found; none changes code, and undoing them would leave a false sentence.
+- **Miri `words` is tighter than 16.14 says.** The runner's own `just miri` runs after the two judges took 170 s and
+  169 s for `words` (`.relay/lock-free-completion/checks_judge.miri.log`, `speed_judge.miri.log`), 10 s inside its
+  180 s box; 16.14 quotes the worker's 168 s and 167 s. A run that passes the box on a busier machine is this sizing,
+  not a deadlock.

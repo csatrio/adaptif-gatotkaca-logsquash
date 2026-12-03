@@ -1212,7 +1212,7 @@ brackets).
   0.4.0 keeps rising, and at 8 readers reads 3.95 times as many. The writer kept its pace in every `row` run of every
   version (19,985 to 20,012 pushes per second).
 - **The 8-reader figure is noisy:** 8 readers, the writer and the committer are 10 threads on 8 logical CPUs. One
-  branch run read 895,593, and five runs of one binary in unit `speed` spread from 1,138,176 to 2,007,429.
+  branch run read 895,593, and five runs of one binary by the judge of unit `speed` spread from 1,138,176 to 2,007,429.
 - The `both` mix (a row and a word count per read) is not comparable across versions: on 0.2.2 the writer reached
   530 to 1,278 pushes per second against its 20,000, on 0.4.0 and the branch 17,746 to 19,360, so the readers of
   0.4.0 searched many more pending rows. 0.4.0 medians: 14, 23, 41, 54 reads per second at 1, 2, 4, 8 readers;
