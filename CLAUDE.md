@@ -106,8 +106,8 @@ tool through its recipe, so its flags and configuration are the ones the gate us
 ## Skills (`skills/`): guidance inlined into a prompt
 A skill is a page of guidance pasted into a prompt (`@skills/<path>.md`) and applied by the agent that reads it, in
 the session it is already in. Nothing launches it. The pages are copies from the gatotkaca skills academy: change them
-there and apply again, not here. `skills/SELECTION.md` says which were chosen and how to update them (the academy
-script needs bash 4 or later and GNU `sed`); `skills/INDEX.md` says when to use each.
+there and apply again, not here. `skills/ACADEMY.md` records where the copies came from; `skills/rust-library.md`
+says when to use each.
 
 - A page in `skills/general/` and the page at the same path in `skills/rust/` are one lens: inline both.
 - **Every piece of work**: `code-reviewer`, `silent-failure-hunter`, `pr-test-analyzer`, `code-simplifier` (general
@@ -121,13 +121,14 @@ script needs bash 4 or later and GNU `sed`); `skills/INDEX.md` says when to use 
 | `unsafe`, memory maps (`mapped.rs`, `filebytes.rs`) | `skills/rust/unsafe/unsafe-auditor.md` |
 | shared counters, atomics, the pending buffer and its readers | `skills/general/concurrency/shared-state-reviewer.md` + `skills/rust/concurrency/lock-free-reviewer.md` |
 | locks, the commit thread, state shared between threads or processes | `skills/general/concurrency/shared-state-reviewer.md` |
+| async code, futures, cancellation, the async store (`async_store.rs`, `pool.rs`, `fs.rs`, `maybe.rs`) | `skills/general/concurrency/async-reviewer.md` + `skills/rust/concurrency/async-reviewer.md` |
 | push, commit, search or hydration paths | `skills/general/performance/hot-path-reviewer.md` + `skills/rust/performance/hot-path-reviewer.md`, `skills/rust/performance/zero-copy-reviewer.md` |
 | a type's size or layout, memory per reader | `skills/rust/performance/memory-layout-reviewer.md` |
 | a size or speed claim | `skills/general/performance/benchmark-designer.md` + `skills/rust/performance/benchmark-designer.md` |
 | Cargo profiles, compiler flags, linker, build wrappers | `skills/rust/performance/build-profile-reviewer.md` |
 | `cfg`, features, `Cargo.toml`, platform-specific file or lock behaviour | `skills/general/platform/portability-reviewer.md` + `skills/rust/platform/portability-reviewer.md` |
 | the public surface, or a release | `skills/general/api/public-api-reviewer.md` + `skills/rust/api/public-api-reviewer.md` |
-| reading files that may be corrupt or hostile, log text as input, a trust boundary | `skills/general/security/threat-model.md`, `skills/general/security/security-auditor.md`, `skills/general/security/secure-coding-patterns.md` |
+| reading files that may be corrupt or hostile, log text as input, a trust boundary | `skills/general/security/security-auditor.md`, `skills/general/security/secure-coding-patterns.md` |
 | a reported vulnerability | `skills/general/security/finding-verifier.md` |
 | a rewrite or refactor that must not move behaviour or the on-disk format | `skills/general/testing/characterization-tests.md` + `skills/rust/testing/characterization-tests.md` |
 | a new or reshaped type | `skills/general/design/type-design-analyzer.md` + `skills/rust/design/type-design-analyzer.md` |
