@@ -664,18 +664,41 @@ impl<F: FsBase> FrameState<F> {
 
 /// A consistent snapshot of a frame for one read or query: its segments, the rows of a commit under way, and its pending
 /// buffer up to a row count.
-#[derive(Clone)]
 struct View<F: FsBase> {
-    segments: Arc<Vec<Arc<Segment<F>>>>,
-    committed_rows: u64,
-    committing: Option<(Arc<Pending>, u64)>,
-    pending: Arc<Pending>,
+    /// The state the view was taken from: its segments and its buffers.
+    state: Arc<FrameState<F>>,
+    /// Readable rows of the committing buffer when the view was taken; 0 if there is none.
+    committing_rows: u64,
     pending_rows: u64,
 }
 
+// not derived: a derive would ask for `F: Clone`, which has nothing to do with it
+impl<F: FsBase> Clone for View<F> {
+    fn clone(&self) -> Self {
+        Self { state: Arc::clone(&self.state), committing_rows: self.committing_rows, pending_rows: self.pending_rows }
+    }
+}
+
 impl<F: FsBase> View<F> {
+    fn segments(&self) -> &[Arc<Segment<F>>] {
+        &self.state.segments
+    }
+
+    fn committed_rows(&self) -> u64 {
+        self.state.committed_rows
+    }
+
+    fn pending(&self) -> &Arc<Pending> {
+        &self.state.pending
+    }
+
+    /// The buffer of a commit under way and its readable rows.
+    fn committing(&self) -> Option<(&Arc<Pending>, u64)> {
+        self.state.committing.as_ref().map(|buffer| (buffer, self.committing_rows))
+    }
+
     fn committing_rows(&self) -> u64 {
-        self.committing.as_ref().map_or(0, |(_, rows)| *rows)
+        self.committing_rows
     }
 
     /// Rows not in a segment yet.
@@ -685,23 +708,24 @@ impl<F: FsBase> View<F> {
 
     /// The committed segment holding `row` and the row's number in it; `None` if `row` is not committed or past the end.
     fn locate(&self, row: u64) -> Option<(usize, u64)> {
-        if row >= self.committed_rows {
+        if row >= self.committed_rows() {
             return None;
         }
-        let i = self.segments.partition_point(|s| s.start + s.rows <= row);
-        Some((i, row - self.segments[i].start))
+        let segments = self.segments();
+        let i = segments.partition_point(|s| s.start + s.rows <= row);
+        Some((i, row - segments[i].start))
     }
 
     /// The buffer holding an uncommitted `row`, its readable rows, and the row's number in it.
     fn buffer_row(&self, row: u64) -> Result<(&Arc<Pending>, u64, u64)> {
-        let mut local = row.checked_sub(self.committed_rows).ok_or(Error::RowOutOfRange)?;
-        if let Some((buffer, rows)) = &self.committing {
-            if local < *rows {
-                return Ok((buffer, *rows, local));
+        let mut local = row.checked_sub(self.committed_rows()).ok_or(Error::RowOutOfRange)?;
+        if let Some((buffer, rows)) = self.committing() {
+            if local < rows {
+                return Ok((buffer, rows, local));
             }
             local -= rows;
         }
-        if local < self.pending_rows { Ok((&self.pending, self.pending_rows, local)) } else { Err(Error::RowOutOfRange) }
+        if local < self.pending_rows { Ok((self.pending(), self.pending_rows, local)) } else { Err(Error::RowOutOfRange) }
     }
 }
 
@@ -740,18 +764,12 @@ impl<F: FsBase> Frame<F> {
     /// What the frame holds now, as a snapshot for one read or query. It does not look for news of a writer (see `view`).
     fn snapshot(&self) -> Result<View<F>> {
         let state = self.state.load();
-        let committing = match &state.committing {
-            Some(buffer) => Some((buffer.clone(), buffer.rows()?)),
-            None => None,
+        let committing_rows = match &state.committing {
+            Some(buffer) => buffer.rows()?,
+            None => 0,
         };
         let pending_rows = state.pending.rows()?;
-        Ok(View {
-            segments: state.segments.clone(),
-            committed_rows: state.committed_rows,
-            committing,
-            pending: state.pending.clone(),
-            pending_rows,
-        })
+        Ok(View { state, committing_rows, pending_rows })
     }
 
     /// Bytes the pending rows of this dataframe take (cells and row heap), including those of a commit under way.
@@ -827,7 +845,7 @@ impl<F> Frame<F>, async trait FrameAsync {
 
     /// Number of rows, committed and pending.
     pub fn len(&self) -> u64 {
-        aw!(self.view()).map_or(0, |v| v.committed_rows + v.buffered_rows())
+        aw!(self.view()).map_or(0, |v| v.committed_rows() + v.buffered_rows())
     }
 
     /// Whether there are no rows.
@@ -846,7 +864,7 @@ impl<F> Frame<F>, async trait FrameAsync {
         let view = aw!(self.view())?;
         match view.locate(row) {
             Some((segment, local)) => {
-                let reader = &view.segments[segment].reader;
+                let reader = &view.segments()[segment].reader;
                 aw!(reader.with_blocks(Prefetch::Block, |rows| rows.row(&self.schema, &self.words, local)))
             }
             None => {
@@ -864,7 +882,7 @@ impl<F> Frame<F>, async trait FrameAsync {
         let view = aw!(self.view())?;
         match view.locate(row) {
             Some((segment, local)) => {
-                let reader = &view.segments[segment].reader;
+                let reader = &view.segments()[segment].reader;
                 aw!(reader.with_blocks(Prefetch::Block, |rows| rows.value(&self.schema, &self.words, local, column)))
             }
             None => {
@@ -884,7 +902,7 @@ impl<F> Frame<F>, async trait FrameAsync {
         let view = aw!(self.view())?;
         match view.locate(row) {
             Some((segment, local)) => {
-                let reader = &view.segments[segment].reader;
+                let reader = &view.segments()[segment].reader;
                 // run again after a missing block (see `with_blocks`), it has written nothing yet: the text is decoded
                 // when the cell and its row-heap block are there
                 aw!(reader.with_blocks(Prefetch::Block, |rows| rows.write_string(&self.words, local, column, out)))
@@ -955,7 +973,7 @@ impl<F> Frame<F>, async trait FrameAsync {
     fn sort_keys(&self, view: &View<F>, rows: &[u64], column: usize) -> Result<Vec<Option<u64>>> {
         let mut keys = Vec::with_capacity(rows.len());
         let mut rest = rows;
-        for segment in view.segments.iter() {
+        for segment in view.segments() {
             let (inside, after) = rest.split_at(rest.partition_point(|&row| row < segment.start + segment.rows));
             rest = after;
             if inside.is_empty() {
@@ -978,17 +996,17 @@ impl<F> Frame<F>, async trait FrameAsync {
     /// The matches of `prepared` in one unit of `view`: the segments in order, then the rows of a commit under way, then
     /// the pending rows. `None` after the last.
     fn search_unit(&self, view: &View<F>, prepared: &[Prepared], unit: usize) -> Result<Option<Vec<u64>>> {
-        if let Some(segment) = view.segments.get(unit) {
+        if let Some(segment) = view.segments().get(unit) {
             let index = segment.index.as_ref();
             let rows = aw!(segment.reader.with_blocks(Prefetch::Column, |blocks| query::evaluate(blocks, index, &self.words, prepared)))?;
             return Ok(Some(rows.into_iter().map(|r| segment.start + u64::from(r)).collect()));
         }
-        let (buffer, rows, base) = match unit - view.segments.len() {
-            0 => match &view.committing {
-                Some((buffer, rows)) => (buffer, *rows, view.committed_rows),
+        let (buffer, rows, base) = match unit - view.segments().len() {
+            0 => match view.committing() {
+                Some((buffer, rows)) => (buffer, rows, view.committed_rows()),
                 None => return Ok(Some(Vec::new())),
             },
-            1 => (&view.pending, view.pending_rows, view.committed_rows + view.committing_rows()),
+            1 => (view.pending(), view.pending_rows, view.committed_rows() + view.committing_rows()),
             _ => return Ok(None),
         };
         if rows == 0 {
