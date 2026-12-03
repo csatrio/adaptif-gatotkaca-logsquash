@@ -15,6 +15,7 @@ use crate::splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter, split_words
 use crate::tokenizer::{Symbol, decode_with, symbols_into};
 use crate::types::{ColumnType, OwnedValue, Value};
 use crate::words::Words;
+use adaptif_gatotkaca_utils::FastU64Map;
 
 /// One condition of a [`Query`].
 #[derive(Debug, Clone, PartialEq)]
@@ -365,6 +366,13 @@ fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
+/// Most verdicts a scan filter remembers for the cells of one source. Any value gives the same results.
+const VERDICT_ENTRIES: usize = 1 << 16;
+/// After this many lookups a scan filter gives its memo up unless at least one lookup in `VERDICT_MIN_HIT_DIVISOR`
+/// was a hit: a column of distinct strings would only pay for it. Any values give the same results.
+const VERDICT_TRIAL: u32 = 1024;
+const VERDICT_MIN_HIT_DIVISOR: u32 = 8;
+
 /// What one evaluation reuses from row to row, so that a row allocates nothing. One per call of [`evaluate`].
 #[derive(Default)]
 struct Scratch {
@@ -374,8 +382,57 @@ struct Scratch {
     text: Vec<u8>,
 }
 
+/// What a scan filter has decided for the cells of one source. The cell of a string is the place of its entry, so two
+/// rows with the same cell have the same entry and the same verdict; whole-string dedup makes that common (a level,
+/// a host, a repeated message).
+#[derive(Default)]
+struct Verdicts {
+    /// By cell, mixed (see [`Verdicts::key`]): whether the entry satisfies the filter.
+    known: FastU64Map<bool>,
+    /// Lookups and hits of the trial (the first `VERDICT_TRIAL` lookups).
+    lookups: u32,
+    hits: u32,
+    /// The trial ended with too few hits: the filter looks at every entry from here on.
+    off: bool,
+}
+
+impl Verdicts {
+    /// The key of a cell. The map uses the key as its hash, and cells are small numbers that would all fall into the
+    /// same groups of it: multiplying by an odd constant spreads them and keeps distinct cells distinct.
+    fn key(cell: u64) -> u64 {
+        cell.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    /// What is known for `cell`, counting the lookup while the trial runs.
+    fn get(&mut self, cell: u64) -> Option<bool> {
+        let known = self.known.get(&Self::key(cell)).copied();
+        if self.lookups < VERDICT_TRIAL {
+            self.lookups += 1;
+            self.hits += u32::from(known.is_some());
+            if self.lookups == VERDICT_TRIAL && self.hits < VERDICT_TRIAL / VERDICT_MIN_HIT_DIVISOR {
+                self.off = true;
+                self.known = FastU64Map::new();
+            }
+        }
+        known
+    }
+
+    fn remember(&mut self, cell: u64, verdict: bool) {
+        if !self.off && self.known.len() < VERDICT_ENTRIES {
+            self.known.insert(Self::key(cell), verdict);
+        }
+    }
+}
+
 /// Whether `row` matches `filter`. A row whose entry the source skipped (see [`RowSource::skipped`]) does not match.
-fn row_matches(src: &impl RowSource, words: &Words, filter: &Prepared, row: u64, scratch: &mut Scratch) -> Result<bool> {
+fn row_matches(
+    src: &impl RowSource,
+    words: &Words,
+    filter: &Prepared,
+    row: u64,
+    scratch: &mut Scratch,
+    verdicts: &mut Verdicts,
+) -> Result<bool> {
     let column = match filter {
         Prepared::Nothing => return Ok(false),
         Prepared::Equals { column, target: Target::Null } => return Ok(src.cell(row, *column)?.1),
@@ -396,7 +453,19 @@ fn row_matches(src: &impl RowSource, words: &Words, filter: &Prepared, row: u64,
     if null {
         return Ok(false);
     }
-    decide(src, words, filter, cell, scratch)
+    if verdicts.off {
+        return decide(src, words, filter, cell, scratch);
+    }
+    if let Some(known) = verdicts.get(cell) {
+        return Ok(known);
+    }
+    let skipped = src.skipped();
+    let verdict = decide(src, words, filter, cell, scratch)?;
+    // not for an entry the source could not look at: its `false` means "not decided"
+    if src.skipped() == skipped {
+        verdicts.remember(cell, verdict);
+    }
+    Ok(verdict)
 }
 
 /// Whether the string entry of `cell` satisfies `filter`, which is one of the filters that look at an entry: a word, a
@@ -492,14 +561,15 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
     };
     if !scans.is_empty() {
         let mut scratch = Scratch::default();
+        let mut verdicts: Vec<Verdicts> = scans.iter().map(|_| Verdicts::default()).collect();
         let mut kept = Vec::with_capacity(candidates.len());
         for row in candidates {
             let mut all = true;
-            for filter in &scans {
+            for (filter, verdicts) in scans.iter().zip(&mut verdicts) {
                 let skipped = src.skipped();
                 // A row that could not be looked at is not decided: its other filters are looked at too, so that one
                 // evaluation finds everything the source is missing for the row.
-                if !row_matches(src, words, filter, u64::from(row), &mut scratch)? && src.skipped() == skipped {
+                if !row_matches(src, words, filter, u64::from(row), &mut scratch, verdicts)? && src.skipped() == skipped {
                     all = false;
                     break;
                 }
@@ -521,6 +591,154 @@ mod tests {
     fn intersection() {
         assert_eq!(intersect(&[1, 3, 5, 7], &[3, 4, 5, 8]), [3, 5]);
         assert!(intersect(&[], &[1]).is_empty());
+    }
+
+    use crate::dataframe::DataFrame;
+    use crate::schema::Column;
+    use std::cell::Cell;
+
+    fn frame(rows: u64) -> (DataFrame, std::sync::Arc<Words>) {
+        let schema = Schema::new(vec![
+            Column::new("id", ColumnType::U64),
+            Column::new("level", ColumnType::String),
+            Column::new("msg", ColumnType::String),
+        ])
+        .unwrap();
+        let words = Words::new(1 << 24);
+        let frame = DataFrame::new(schema, words.clone());
+        for id in 0..rows {
+            // levels repeat (one entry each, by dedup); messages are distinct except every 10th, which is fixed
+            let level = ["INFO", "warn", "Error"][(id % 3) as usize];
+            let msg = if id % 10 == 0 { "disk is full: retry later".to_owned() } else { format!("request {id} took {} ms: ok", id % 97) };
+            let level = if id % 50 == 7 { Value::Null } else { Value::Str(level) };
+            frame.push_row(&[Value::U64(id), level, Value::Str(&msg)]).unwrap();
+        }
+        (frame, words)
+    }
+
+    /// The rows of `frame` for which `keep` holds of the decoded row.
+    fn filtered(frame: &DataFrame, keep: impl Fn(&[OwnedValue]) -> bool) -> Vec<u32> {
+        (0..frame.len()).filter(|&row| keep(&frame.row(row).unwrap())).map(|row| row as u32).collect()
+    }
+
+    fn text(value: &OwnedValue) -> Option<&str> {
+        if let OwnedValue::Str(text) = value { Some(text) } else { None }
+    }
+
+    #[test]
+    fn scans_agree_with_a_filter_over_the_decoded_rows() {
+        // more rows than the trial of a memo, so that both a memo that stays and one that gives up are used
+        let (frame, words) = frame(u64::from(VERDICT_TRIAL) * 2 + 500);
+        let has_word =
+            |value: &OwnedValue, word: &str| text(value).is_some_and(|t| t.split(|c: char| !c.is_alphanumeric()).any(|w| w == word));
+        let has_word_ci = |value: &OwnedValue, word: &str| {
+            text(value).is_some_and(|t| t.split(|c: char| !c.is_alphanumeric()).any(|w| w.to_lowercase() == word.to_lowercase()))
+        };
+        type Check = Box<dyn Fn(&[OwnedValue]) -> bool>;
+        let cases: Vec<(Query, Check)> = vec![
+            (Query::new().equals(1, Value::Str("warn")), Box::new(|r| text(&r[1]) == Some("warn"))),
+            (Query::new().equals(1, Value::Str("WARN")), Box::new(|_| false)),
+            (Query::new().equals(1, Value::Null), Box::new(|r| r[1] == OwnedValue::Null)),
+            (Query::new().word(1, "Error"), Box::new(move |r| has_word(&r[1], "Error"))),
+            (Query::new().word_ci(1, "ERROR"), Box::new(move |r| has_word_ci(&r[1], "error"))),
+            (Query::new().word_ci(2, "DISK"), Box::new(move |r| has_word_ci(&r[2], "disk"))),
+            (Query::new().word(2, "retry"), Box::new(move |r| has_word(&r[2], "retry"))),
+            (Query::new().word(2, ":"), Box::new(|r| text(&r[2]).is_some_and(|t| t.contains(':')))),
+            (Query::new().word_ci(2, "7"), Box::new(move |r| has_word(&r[2], "7"))),
+            (Query::new().phrase(2, "is full"), Box::new(|r| text(&r[2]).is_some_and(|t| t.contains("is full")))),
+            (Query::new().phrase(2, "took 5 ms"), Box::new(|r| text(&r[2]).is_some_and(|t| t.contains("took 5 ms")))),
+            (
+                Query::new().equals(1, Value::Str("INFO")).word(2, "retry").range(0, Some(Value::U64(100)), Some(Value::U64(5000))),
+                Box::new(move |r| text(&r[1]) == Some("INFO") && has_word(&r[2], "retry") && matches!(r[0], OwnedValue::U64(100..=5000))),
+            ),
+        ];
+        for (query, keep) in &cases {
+            let prepared = prepare(query, frame.schema(), &words).unwrap();
+            let found = frame.with_inner(|inner| evaluate(&BufferSource::all(inner), None, &words, &prepared)).unwrap();
+            assert_eq!(found, filtered(&frame, keep), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn a_memo_keeps_repeated_cells_and_gives_up_on_distinct_ones() {
+        let mut repeated = Verdicts::default();
+        for round in 0..u64::from(VERDICT_TRIAL) * 2 {
+            let cell = round % 3 + 1;
+            match repeated.get(cell) {
+                Some(known) => assert_eq!(known, cell == 2),
+                None => repeated.remember(cell, cell == 2),
+            }
+        }
+        assert!(!repeated.off && repeated.known.len() == 3);
+
+        let mut distinct = Verdicts::default();
+        for cell in 1..=u64::from(VERDICT_TRIAL) {
+            assert_eq!(distinct.get(cell), None);
+            distinct.remember(cell, true);
+        }
+        assert!(distinct.off && distinct.known.is_empty(), "no hit in the trial: the memo is off and holds nothing");
+        distinct.remember(1, true);
+        assert!(distinct.known.is_empty(), "a memo that is off takes nothing");
+
+        let mut full = Verdicts::default();
+        // cells that repeat often enough to pass the trial, and more distinct ones than the memo takes
+        for cell in (0..VERDICT_ENTRIES as u64 * 2).flat_map(|cell| [cell, cell]) {
+            if full.get(cell).is_none() {
+                full.remember(cell, false);
+            }
+        }
+        assert!(!full.off && full.known.len() == VERDICT_ENTRIES);
+    }
+
+    /// A source that does not have the entry of a cell the first time it is asked for it, as the segment of an
+    /// asynchronous store whose row-heap block is not loaded.
+    struct Skipping<'a> {
+        rows: BufferSource<'a>,
+        skipped: Cell<u64>,
+        seen: std::cell::RefCell<std::collections::HashSet<u64>>,
+    }
+
+    impl RowSource for Skipping<'_> {
+        fn row_count(&self) -> u64 {
+            self.rows.row_count()
+        }
+
+        fn cell(&self, row: u64, column: usize) -> Result<(u64, bool)> {
+            self.rows.cell(row, column)
+        }
+
+        fn with_entry(&self, cell: u64, f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+            if self.seen.borrow_mut().insert(cell) {
+                self.skipped.set(self.skipped.get() + 1);
+                return Ok(());
+            }
+            self.rows.with_entry(cell, f)
+        }
+
+        fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
+            self.rows.range(column, lo, hi)
+        }
+
+        fn skipped(&self) -> u64 {
+            self.skipped.get()
+        }
+    }
+
+    #[test]
+    fn a_verdict_is_not_remembered_for_a_skipped_entry() {
+        let (frame, words) = frame(60);
+        let prepared = prepare(&Query::new().equals(1, Value::Str("warn")), frame.schema(), &words).unwrap();
+        frame
+            .with_inner(|inner| {
+                let source = Skipping { rows: BufferSource::all(inner), skipped: Cell::new(0), seen: Default::default() };
+                // the first row of each level is skipped and kept as "not decided"; the later ones are decided by their entry
+                let found = evaluate(&source, None, &words, &prepared)?;
+                let expected: Vec<u32> = (0..60).filter(|id| id % 3 == 1 || [0, 2].contains(id)).filter(|id| id % 50 != 7).collect();
+                assert_eq!(found, expected);
+                assert_eq!(source.skipped(), 3);
+                Result::<()>::Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

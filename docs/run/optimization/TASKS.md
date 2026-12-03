@@ -56,7 +56,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 ### Unit 03: scan (`03-scan.md`), order E3, E4, E5, E1, E2, E6, E7
 - [x] 03-E0 errors built only when they are returned (`ok_or_else` on the decode paths; found by the profile)
 - [x] 03-E3 scratch buffers (`symbols_into`)
-- [ ] 03-E4 verdict memo
+- [x] 03-E4 verdict memo
 - [ ] 03-E5 fold memo
 - [ ] 03-E1 early returns, `may_match_range`
 - [ ] 03-E2 range as a check
@@ -109,6 +109,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 01e: decision 168 and the CLAUDE.md line; the paragraph of DESIGN 16.13 comes with the final figures.
 - 2026-12-03 03-E0: KEPT. 34 `.ok_or(Error::..)` became `.ok_or_else(|| ..)` in tokenizer, varint, codec, segment, dataframe, query, index, pending; `clippy::unnecessary_lazy_evaluations` allowed in lib.rs with the reason. `read/hydrate one random row` 0.6334 and 0.6346 (2,925 -> 1,853 ns); `hydrate 100 consecutive rows` 0.6622, 0.6741; `search/phrase` 0.6529, 0.6719; `single char scan` 0.6316, 0.6391; `readers 4 1 row sealed` 1.2754 separated. `tokenizer/encode 1000 JSON strings` 1.04 in both rounds: its code is not touched (K5).
 - 2026-12-03 03-E3: KEPT. `search/phrase` 0.4785, 0.4803 (35.7 -> 17.1 ms); `single char scan` 0.4955, 0.4996; `scan/word (no index)` 0.4715, 0.4730; `scan/equals level (no index)` 0.6372, 0.6393; `scan/word ci (no index)` 0.8629, 0.8591. (The commit also makes the 15 eager errors of mapped.rs and store.rs lazy.)
+- 2026-12-03 03-E4: KEPT. `scan/equals level = ERROR (no index)` 0.4051, 0.4112 (4.19 -> 1.70 ms). Not worse: `scan/word (no index)` 1.0020, 0.9941; `phrase` 0.9589, 0.9564; `single char scan` 0.9219, 0.9355. First try (trial of 4,096 lookups, the off test inside `get`) cost the distinct-string scans 3 to 5%; the trial is 1,024 and a memo that is off costs one branch. Tests: `scans_agree_with_a_filter_over_the_decoded_rows` (a plain test over 12 queries, not a proptest), `a_memo_keeps_repeated_cells_and_gives_up_on_distinct_ones`, `a_verdict_is_not_remembered_for_a_skipped_entry`.
 
 ## Deviations
 
