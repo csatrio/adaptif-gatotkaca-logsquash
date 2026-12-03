@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
+Faster reads, scans and commits, a choice of what a store keeps in memory, and a folder layout of five files. The
+defaults write the same files as 0.4.0 and keep the same things in memory: folders need nothing. Not yet published.
+
+### Summary of the speed (`DESIGN.md` section 16.13)
+
+0.5.0 against 0.4.0 on Linux x86_64 (AMD Ryzen 5 7520U), time of the new version over the old: indexed word and
+equality searches 0.10 to 0.14, phrase and single-character scans 0.19 to 0.24, a sorted page of 50 results 0.32 to
+0.40, a single row read 0.76, 100 consecutive rows 0.67, a commit at `zstd_level: 3` 0.87. Writing rows is unchanged
+(1.00 to 1.02).
+
 ### Added
 
 - `StoreOptions::cache`, a `CacheOptions`: the caller chooses what a store keeps in memory (`DESIGN.md` decisions 178
@@ -54,7 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hour skips the segments of the other hours before it reads an index (0.70).
 - A sorted page orders only the rows it returns (a page of 50 by an unordered key: 0.31), and `count` builds no row
   numbers (indexed counts: 0.6).
-- A commit keeps one zstd compressor for the blocks of a segment: at `zstd_level: 3` it takes 0.67 of its time; at
+- A commit keeps one zstd compressor for the blocks of a segment: at `zstd_level: 3` it took 0.67 of its time when
+  the change was measured alone and 0.87 for the version as a whole (`DESIGN.md` 16.13 says why the two differ); at
   the default level 19, where the compression itself is the cost, 0.98 to 0.99 (`DESIGN.md` decision 176).
 - A read-only store that fell behind its writer reads only the words added to `heap.bin` since it last looked, not
   the whole file (`DESIGN.md` decision 184). `Store::lookup_word` of a sealed store is a hash lookup (decision 183).

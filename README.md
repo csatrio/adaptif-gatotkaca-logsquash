@@ -81,7 +81,7 @@ This is a library. A server or web app calls it; neither is part of this crate.
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-logsquash = "0.4"
+adaptif-gatotkaca-logsquash = "0.5"
 ```
 
 ```rust
@@ -413,6 +413,13 @@ What was measured for 0.4.0 (each once, on Apple Silicon; details in [DESIGN.md]
 - One quick, noisy criterion run during development showed `push_row` 5 to 21% faster and two searches (phrase,
   equality) 2 to 16% slower than 0.2.2. The full run below does not confirm the slower searches.
 
+**0.5.0 against 0.4.0** (Linux x86_64, AMD Ryzen 5 7520U, 2026-12-03; the full table and the method are in
+[DESIGN.md](DESIGN.md), section 16.13), time of 0.5.0 over 0.4.0: indexed word and equality searches 0.10 to 0.14
+(a word in 100,000 rows: 97 to 10.5 us), phrase and single-character scans 0.19 to 0.24 (59 to 12 ms), a sorted page
+of 50 results 0.32 to 0.40, a single row read 0.76 (2.4 to 1.8 us), a commit at `zstd_level: 3` 0.87; writing rows is
+unchanged. The files are the same, so the sizes below hold. With `cache: CacheOptions::small()` a reader of 2,000,000
+rows in 200 segments took 71 MiB of memory in place of 517 MiB.
+
 Measured on Linux x86_64 (AMD Ryzen 5 7520U, 2026-12-03), 0.4.0 against 0.2.2, the two versions interleaved (two
 rounds of the criterion suite, three runs of the others; every figure is in [DESIGN.md](DESIGN.md), section 16.13):
 
@@ -471,6 +478,13 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   that stays with `commit_if_due`.
 - Text types are validated: out-of-range numbers, bad dates and over-precise times are errors.
 
+## Upgrading from 0.4.0
+
+Folders need nothing, and the defaults behave as before. Code that builds `StoreOptions` with every field written
+out needs the two new fields, `cache` and `layout` (or `..StoreOptions::default()`). New, and opt-in: `cache:
+CacheOptions::small()` for a reader that should stay small, and `layout: StoreLayout::Packed` for a new folder of
+five files (such a folder cannot be opened by 0.4.0 or older).
+
 ## Upgrading from 0.2.x
 
 Folders need nothing: the formats are the same. Code that only uses `Store`, `Frame`, `Query` and the options compiles
@@ -506,8 +520,8 @@ The full list is in [CHANGELOG.md](CHANGELOG.md).
 ## MSRV
 
 The minimum supported Rust version is **1.85** (edition 2024). Raising the MSRV counts as a minor version bump.
-0.4.0 was type-checked on 1.85 with and without the default features (`cargo +1.85 check --all-targets`); its tests
-run on the pinned toolchain (`rust-toolchain.toml`).
+0.4.0 and 0.5.0 were type-checked on 1.85 with and without the default features (`cargo +1.85 check --all-targets`);
+the tests run on the pinned toolchain (`rust-toolchain.toml`).
 
 Dependencies added in 0.4.0: `arc-swap`, `adaptif-gatotkaca-utils` and, on Unix, `nix` (which replaces `rustix`).
 

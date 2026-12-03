@@ -1266,6 +1266,58 @@ brackets).
 **Speed changes tried on top of 0.4.0** (unit `speed`, decision 163): four, all reverted under the keep rule; their
 figures are in decisions 164 to 167.
 
+**0.5.0 (the branch `optimization`, 2026-12-03).** The start of the branch (commit `718df0a`, 0.4.0 with `adaptif-gatotkaca-utils` 0.17.1) against its end, the whole criterion suite of `benches/store.rs`, on Linux x86_64 (AMD Ryzen 5 7520U), built with fixed code alignment (decision 186); a ratio is end over start, lower is faster. The last column is the same comparison of the `search` group in the default build, two rounds. Each change has its own figures in the decision that records it (169 to 187), measured before and after that change alone.
+
+| Benchmark | start of the branch | end | ratio (fixed alignment) | ratio (default build, two rounds) |
+|---|---|---|---|---|
+| `dataframe/push_row x1000 (in memory)` | 2.88 ms | 2.95 ms | 1.02 | - |
+| `dataframe/push_row x1000 into a store (mapped pending buffer)` | 3.74 ms | 3.77 ms | 1.01 | - |
+| `dataframe/push_row x1000 into a store (memory pending buffer)` | 2.99 ms | 3.03 ms | 1.01 | - |
+| `ingest/4 senders x 25,000 rows, then close` | 367 ms | 366 ms | 1.00 | - |
+| `read/hydrate 100 consecutive rows` | 195 us | 130 us | 0.67 | - |
+| `read/hydrate one random row` | 2.37 us | 1.80 us | 0.76 | - |
+| `read/open_read_only (100k rows)` | 4.81 ms | 4.74 ms | 0.98 | - |
+| `search/equals level = ERROR` | 192 us | 20.0 us | 0.10 | 0.13, 0.13 |
+| `search/page of 50, sorted by id` | 828 us | 328 us | 0.40 | 0.33, 0.32 |
+| `search/phrase 'in 5'` | 58.6 ms | 11.9 ms | 0.20 | 0.23, 0.21 |
+| `search/prefix suggestions 'rej'` | 160 ns | 162 ns | 1.01 | 1.01, 1.00 |
+| `search/single char scan '_'` | 54.0 ms | 11.8 ms | 0.22 | 0.19, 0.19 |
+| `search/time range (text bounds)` | 13.5 us | 9.14 us | 0.68 | 0.65, 0.62 |
+| `search/word 'rejected' in msg` | 96.5 us | 10.5 us | 0.11 | 0.14, 0.13 |
+| `search/word + equals + range` | 502 us | 263 us | 0.52 | 0.53, 0.50 |
+| `search/word in JSON 'line'` | 767 us | 81.0 us | 0.11 | 0.12, 0.12 |
+| `search/word, case-insensitive` | 97.1 us | 10.5 us | 0.11 | 0.14, 0.13 |
+| `store/build_indexes (4 segments)` | 90.9 ms | 78.7 ms | 0.87 | - |
+| `store/commit 20k rows with indexes (zstd 3)` | 101 ms | 87.4 ms | 0.87 | - |
+| `tokenizer/encode 1000 JSON strings` | 1.19 ms | 1.24 ms | 1.04 | - |
+
+- **What the gains come from:** indexed searches (the four at 0.10 to 0.14): a read over many rows keeps the block it is in (171), errors are built only when returned (185), a count builds no row numbers (175), and `varint::get` is inlined into the posting-list loop (187). Scans (`phrase`, `single char scan`): one symbol buffer and one text buffer per scan (173), and 185. The sorted page: 171 and a partial sort (175). Row reads: 169, 170, 185, 187. The commit: one zstd compressor per file (176).
+- **The commit at `zstd_level: 3` is 0.87 here and was 0.67 when its change was measured alone** (136 to 91 ms, decision 176): the start of the branch measures 101 ms in this run, so either the earlier base was taken in a slower state of the machine or an earlier change of the branch cost the commit what 176 then gave back. Not resolved; 0.87 is the figure for the branch.
+- **Not faster, and one figure slower:** the write path (`push_row` 1.01 to 1.02, the ingest writer 1.00) was not a subject of this work. `tokenizer/encode 1000 JSON strings` reads 1.04 in every run since decision 185 although no line of the encoding path changed on the branch (the diff of `tokenizer.rs` is in `decode_with` and `symbols`): a difference of the generated code that was not traced to its cause (instructions per call were not counted).
+- **How quiet the machine was:** an editor ran beside every measurement. Of the five whole runs taken for this table, two were disturbed and are not used: benchmarks that no change touches (the ingest writer, the commit at zstd 19) read 1.33 and 1.45 times their value of ten minutes before. The table is the run in which those controls read 1.00 to 1.02.
+
+Benchmarks the branch added (no figure at its start), fixed alignment:
+
+| Benchmark added on the branch | end |
+|---|---|
+| `read/hydrate one random row (cache_bytes 0)` | 2.36 ms |
+| `read/hydrate one random row (packed)` | 1.77 us |
+| `read/iterate 10,000 rows` | 13.4 ms |
+| `read/open_read_only (10 segments)` | 8.69 ms |
+| `read/open_read_only (10 segments) (packed)` | 8.69 ms |
+| `read/open_read_only (10 segments, indexes on demand)` | 702 us |
+| `scan/equals level = ERROR (no index)` | 1.71 ms |
+| `scan/word 'rejected' (no index)` | 10.7 ms |
+| `scan/word, case-insensitive (no index)` | 12.9 ms |
+| `search/lookup_word (sealed)` | 66 ns |
+| `search/page of 50, sorted by a key in no order` | 359 us |
+| `search/word 'user7' + whole-day range` | 4.00 us |
+| `search/word + one hour (10 segments)` | 19.3 us |
+| `store/commit 20k rows with indexes (zstd 19)` | 1.20 s |
+| `store/commit 20k rows with indexes (zstd 3) (packed)` | 87.1 ms |
+
+Memory (`examples/reader_memory.rs`, maximum resident set of a reader that counts a word and reads every 7th row, three runs each, medians; decision 179): a sealed store of 2,000,000 rows in 200 segments, default options 529,572 KiB, `CacheOptions::small()` 73,060 KiB, a store limit of 4 MiB 11,796 KiB.
+
 ### 16.14 Code layout, tests and gates
 | Module | 0.4.0 | Holds | `unsafe` |
 |---|---|---|---|

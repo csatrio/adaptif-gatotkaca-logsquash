@@ -89,8 +89,8 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 06 docs: decisions 181 and 182, `README.md`, `AGENTS.md`, `CHANGELOG.md`, `DESIGN.md` 7 and 16.12
 
 ### End
-- [ ] version 0.5.0 in `Cargo.toml`, `AGENTS.md` ("This guide describes"), `CHANGELOG.md`
-- [ ] `just verify`, `just miri`, `just loom`; `REPORT.md` in this folder for the user
+- [x] version 0.5.0 in `Cargo.toml`, `AGENTS.md` ("This guide describes"), `CHANGELOG.md`
+- [x] `just verify`, `just miri`, `just loom`; `REPORT.md` in this folder for the user
 
 ## Progress log
 
@@ -126,6 +126,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 07-F3: KEPT (fixed alignment). Cause of a 2.6 times slower indexed search in the tree of unit 05: the compiler no longer inlined `varint::get` into `SegmentIndex::postings` (perf: 37% `postings`, 20% `varint::get`). `#[inline]` did not help (1.000, 0.998); `#[inline(always)]` did: with unit 05 `word 'rejected' in msg` 0.3955 (27.7 -> 10.9 us), `equals level = ERROR` 0.3823, `word in JSON 'line'` 0.3838. Without unit 05: `hydrate one random row` 0.8873, 0.9007; `hydrate 100 consecutive rows` 0.8792, 0.8909; `phrase 'in 5'` 0.7969, 0.8113; `word 'rejected'` 1.0025, 1.0001; not on its path: `tokenizer/encode` 1.04, 1.04, `push_row x1000 (in memory)` 1.02, 1.03. `just verify` green. Helper `/tmp/lsq/inl.sh` (the tree without and with `/tmp/lsq/varint.patch`).
 - 2026-12-03 05 (C1 to C3, one commit): DONE. Default not slower (fixed alignment, two rounds): `read/hydrate one random row` 0.9820, 0.9672; `(cache_bytes 0)` 1.0033, 0.9992; `open_read_only (10 segments)` 1.0047, 1.0004; `search/page of 50, sorted by id` 1.0066, 0.9757; `word 'rejected' in msg` 0.9990, 1.0078; `equals level = ERROR` 0.9927, 1.0071; `readers 5 4 row sealed` 1.0033 not separated. New `read/open_read_only (10 segments, indexes on demand)`: 0.769 ms against 8.93 ms at open. Memory (`reader_memory`, 2,000,000 rows, 200 segments, max resident, 3 runs, medians): default 529,572 KiB, small 73,060 KiB, tiny (4 MiB) 11,796 KiB; on 100,000 rows default 30,180 and small 30,248 (the store never reaches 64 MiB), tiny 10,208. `just verify` green (306 and 270 tests), `just miri` green (segment group about 80 s).
 - 2026-12-03 06 (a to d, one commit): DONE. Default layout not slower (fixed alignment, two rounds): `store/commit 20k rows with indexes (zstd 3)` 0.9704, 0.9927; `read/open_read_only (10 segments)` 0.9963, 0.9906; `read/hydrate one random row` 0.9197, 0.9395; `(cache_bytes 0)` 1.0013, 0.9990. Packed, recorded: commit 87.1 and 87.5 ms (files 86.4, 88.4); open of 10 segments 8.78, 8.77 ms (files 8.65, 8.60); a row 1,735 and 1,835 ns (files 1,711, 1,748). Tests: 14 new (321 with `mmap`, 284 without). `just verify` green; `just miri` green; `rg set_len src/store.rs`: `heap.bin` and the pending lock file only.
+- 2026-12-03 End: version 0.5.0 (`Cargo.toml`, `Cargo.lock`, `AGENTS.md`, `README.md`, `CHANGELOG.md`). `just loom` green (67 s). `cargo +1.85 check --all-targets` type-checks with and without default features; `cargo xwin check` type-checks with `/usr/lib/llvm-18/bin` on the PATH. Whole suite, `718df0a` against the end (fixed alignment, the quiet run): indexed searches 0.10 to 0.11, phrase 0.20, single char scan 0.22, page by id 0.40, word + equals + range 0.52, time range 0.68, one row 0.76, 100 rows 0.67, commit zstd 3 0.87, build_indexes 0.87, push_row 1.01 to 1.02, ingest 1.00, tokenizer encode 1.04. Default build, `search` group, two rounds: indexed 0.12 to 0.14, phrase 0.23 and 0.21, single char 0.19, page by id 0.33 and 0.32. Two of five runs were disturbed and not used. `DESIGN.md` 16.13, `REPORT.md`.
 
 ## Deviations
 

@@ -4,7 +4,7 @@ Instructions for coding agents (and humans) writing code that stores or searches
 is `adaptif-gatotkaca-logsquash`; the Rust import is `adaptif_gatotkaca_logsquash`; the main types are `Store`, `Frame`,
 `Schema`, `Query`, and for asynchronous code `AsyncStore` and `AsyncFrame`. It is a library: it has no server, CLI or
 web UI. Run `cargo run --release --example quickstart` to see the whole flow (`async_quickstart` for the async one).
-This guide describes 0.4.0.
+This guide describes 0.5.0.
 
 Changing this crate itself? Also read `CLAUDE.md` in the repository: it holds the rules for contributors.
 

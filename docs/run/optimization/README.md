@@ -1,7 +1,8 @@
 # Optimization: specifications, 2026-12-03
 
-**Status:** specified, not built. Nothing in this folder was compiled or run, except the benchmark baseline in
-`baseline-quick.txt`. Seven units, one document each, written to `skills/general/principal-architect.md` for someone
+**Status:** built 2026-12-03 on the branch `optimization`: `TASKS.md` has every task with its commit and figures and
+every deviation from these documents, `REPORT.md` the outcome for the user. The text below and the unit documents
+are the specifications as they were written before the work ("not built" in them is of that time). Seven units, one document each, written to `skills/general/principal-architect.md` for someone
 else to build. Read at commit `718df0a` (branch `lock-free-completion`, `adaptif-gatotkaca-utils` 0.17.1).
 
 The request (user, 2026-12-03): find code that is too defensive now that the utils crate is fixed, and make it
