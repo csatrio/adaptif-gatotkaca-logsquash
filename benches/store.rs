@@ -294,6 +294,7 @@ fn reading(c: &mut Criterion) {
     let errors = Query::new().equals(2, Value::Str("ERROR"));
     group.bench_function("page of 50, sorted by id", |b| b.iter(|| black_box(frame.search_page(&errors, &page).unwrap())));
     group.bench_function("prefix suggestions 'rej'", |b| b.iter(|| black_box(store.words_with_prefix("rej", 10))));
+    group.bench_function("lookup_word (sealed)", |b| b.iter(|| black_box(store.lookup_word(black_box("rejected")))));
     let unordered = Store::open_read_only(shuffled(), options()).unwrap();
     let unordered_frame = unordered.frame("logs").unwrap();
     group.bench_function("page of 50, sorted by a key in no order", |b| {
