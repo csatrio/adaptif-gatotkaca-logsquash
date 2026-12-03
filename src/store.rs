@@ -722,6 +722,8 @@ pub struct Frame<F: FsBase = StdFs> {
     state: Snapshot<FrameState<F>>,
     /// The store, for the auto refresh of read-only stores (DESIGN.md 14.7).
     shared: OnceLock<Weak<Shared<F>>>,
+    /// The store only reads (`Shared::read_only`): the only kind that looks for news of a writer before a read.
+    read_only: bool,
 }
 
 impl<F: FsBase> Frame<F> {
@@ -811,7 +813,7 @@ io_impl! {
 impl<F> Frame<F>, async trait FrameAsync {
     /// A snapshot for one read or query. A read-only store first picks up new commits and pending rows of the writer.
     fn view(&self) -> Result<View<F>> {
-        let shared = self.shared.get().and_then(Weak::upgrade);
+        let shared = if self.read_only { self.shared.get().and_then(Weak::upgrade) } else { None };
         if let Some(shared) = &shared {
             aw!(shared.refresh())?;
         }
@@ -1773,6 +1775,7 @@ impl<F> Store<F>, async trait StoreAsync {
                     writer: writer.clone(),
                     state: Snapshot::new(state),
                     shared: OnceLock::new(),
+                    read_only: !writable,
                 })
             })
             .collect();
@@ -1878,6 +1881,7 @@ impl<F> Store<F>, async trait StoreAsync {
             writer: s.writer.clone(),
             state: Snapshot::new(FrameState::new(Vec::new(), 0, 0, pending)),
             shared: OnceLock::new(),
+            read_only: false,
         });
         let _ = frame.shared.set(Arc::downgrade(s));
         let mut all: Vec<Arc<Frame<F>>> = frames.to_vec();
@@ -2808,6 +2812,7 @@ impl<F> Shared<F>, async trait SharedAsync {
                 writer: self.writer.clone(),
                 state: Snapshot::new(state),
                 shared: OnceLock::new(),
+                read_only: self.read_only,
             });
             if let Some(me) = self.me.get() {
                 let _ = frame.shared.set(me.clone());
