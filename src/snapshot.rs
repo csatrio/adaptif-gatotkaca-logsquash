@@ -70,11 +70,6 @@ impl<T> SnapshotOption<T> {
         self.0.load().is_some()
     }
 
-    /// A look at the value that takes no reference to it (see [`Peek`]).
-    pub(crate) fn peek(&self) -> Peek<T> {
-        Peek(self.0.load())
-    }
-
     /// Replaces the value; returns the one that was there.
     pub(crate) fn store(&self, value: T) -> Option<Arc<T>> {
         self.store_arc(Arc::new(value))
@@ -88,16 +83,6 @@ impl<T> SnapshotOption<T> {
     /// Empties the cell; returns the value that was there.
     pub(crate) fn take(&self) -> Option<Arc<T>> {
         self.0.swap(None)
-    }
-}
-
-/// A look at the value of a [`SnapshotOption`] that takes no reference to it: for a read that ends at once.
-/// It keeps what it saw alive; hold it for a call, not in a struct.
-pub(crate) struct Peek<T>(arc_swap::Guard<Option<Arc<T>>>);
-
-impl<T> Peek<T> {
-    pub(crate) fn get(&self) -> Option<&T> {
-        self.0.as_deref()
     }
 }
 
@@ -275,25 +260,6 @@ mod tests {
             assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0, "the taker still holds the value");
             drop(taken);
             assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1, "dropped once, by its last holder");
-        }
-    }
-
-    #[test]
-    fn a_peek_keeps_its_value_while_the_cell_is_emptied() {
-        for round in 0..sized(2_000, 20) {
-            let drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let cell = Arc::new(SnapshotOption::new(Some(Counted(round, drops.clone()))));
-            let peek = cell.peek();
-            let taker = {
-                let cell = cell.clone();
-                std::thread::spawn(move || drop(cell.take().expect("only this thread takes")))
-            };
-            taker.join().unwrap();
-            assert!(cell.load().is_none());
-            assert_eq!(peek.get().map(|value| value.0), Some(round), "the peek reads the value it saw");
-            assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0, "the peek keeps the value alive");
-            drop(peek);
-            assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1, "dropped once the peek is gone");
         }
     }
 
