@@ -17,7 +17,7 @@ pub fn get(buf: &[u8], pos: &mut usize) -> Result<u64> {
     let mut value = 0u64;
     let mut shift = 0u32;
     loop {
-        let byte = *buf.get(*pos).ok_or(Error::Corrupt("varint: unexpected end"))?;
+        let byte = *buf.get(*pos).ok_or_else(|| Error::Corrupt("varint: unexpected end"))?;
         *pos += 1;
         if shift >= 64 || (shift == 63 && byte > 1) {
             return Err(Error::Corrupt("varint: overflow"));

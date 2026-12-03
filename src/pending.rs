@@ -190,7 +190,7 @@ impl Epoch {
         }
         let header = Arc::new(CounterFile::create(&dir.join(format!("{prefix}.hdr")), HEADER_SLOTS)?);
         let (epoch, writer) = Self::with_header(dir, prefix, number, header, base_words, sizes, true)?;
-        Ok((epoch, writer.ok_or(Error::ReadOnly)?))
+        Ok((epoch, writer.ok_or_else(|| Error::ReadOnly)?))
     }
 
     /// Opens epoch `number`; `None` if its header does not exist (never created, or lost with a tmpfs directory). A
@@ -277,7 +277,7 @@ impl Epoch {
         let mut written = self.loaded_words.load(Ordering::Relaxed);
         let mut buf = BytesMut::new();
         while self.base_words + written < words.word_count() {
-            let word = words.get(self.base_words + written).ok_or(Error::Corrupt("missing word"))?;
+            let word = words.get(self.base_words + written).ok_or_else(|| Error::Corrupt("missing word"))?;
             buf.clear();
             varint::put(&mut buf, word.len() as u64);
             buf.extend_from_slice(word.as_bytes());
@@ -324,7 +324,7 @@ impl Epoch {
                 let slice = view.slice_from(loaded_bytes)?;
                 let mut pos = 0;
                 let n = varint::get(slice, &mut pos)? as usize;
-                let bytes = slice.get(pos..pos + n).ok_or(Error::Corrupt("pending word length"))?;
+                let bytes = slice.get(pos..pos + n).ok_or_else(|| Error::Corrupt("pending word length"))?;
                 let word = std::str::from_utf8(bytes).map_err(|_| Error::Corrupt("pending word is not UTF-8"))?;
                 if words.intern(word)? != self.base_words + loaded_words {
                     return Err(Error::Corrupt("pending word ordinal"));
@@ -462,7 +462,7 @@ impl MappedFrame {
                     }
                     let (cell, null) = RowSource::cell(&source, row, column)?;
                     if !null {
-                        let offset = cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?;
+                        let offset = cell.checked_sub(1).ok_or_else(|| Error::Corrupt("row heap offset"))?;
                         starts.push((offset, col.ty == crate::types::ColumnType::String));
                     }
                 }
@@ -526,7 +526,7 @@ impl MappedFrame {
     /// Writer: a source over every row with the row-heap block starts, to write a segment from. The buffer must have
     /// been frozen ([`MappedFrame::freeze`]); a buffer without a writer (of a read-only store) never is.
     pub(crate) fn segment_source(&self) -> Result<MappedSource> {
-        let blocks = self.frozen_blocks.load().ok_or(Error::ReadOnly)?;
+        let blocks = self.frozen_blocks.load().ok_or_else(|| Error::ReadOnly)?;
         let rows = self.published_rows()?;
         let mut source = self.source(rows)?;
         source.block_starts = Some(blocks);
@@ -656,7 +656,7 @@ impl RowSource for MappedSource {
     }
 
     fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        f(self.rheap.slice_from(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?)
+        f(self.rheap.slice_from(cell.checked_sub(1).ok_or_else(|| Error::Corrupt("row heap offset"))?)?)
     }
 
     fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
@@ -689,8 +689,8 @@ impl SegmentInput for MappedSource {
     }
 
     fn heap_block(&self, index: usize) -> Result<(u64, Cow<'_, [u8]>)> {
-        let starts = self.block_starts.as_deref().ok_or(Error::Corrupt("row heap block of a buffer that is not frozen"))?;
-        let start = *starts.get(index).ok_or(Error::Corrupt("row heap block index"))?;
+        let starts = self.block_starts.as_deref().ok_or_else(|| Error::Corrupt("row heap block of a buffer that is not frozen"))?;
+        let start = *starts.get(index).ok_or_else(|| Error::Corrupt("row heap block index"))?;
         let end = starts.get(index + 1).copied().unwrap_or(self.rheap.len());
         Ok((start, self.rheap.range(start, end)?))
     }

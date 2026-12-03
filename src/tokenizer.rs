@@ -196,11 +196,11 @@ pub fn decode_with(words: &Words, stream: &[u8], out: &mut impl BufMut) -> Resul
         match value & 3 {
             TAG_WORD => {
                 let ordinal = u32::try_from(value >> 2).map_err(|_| Error::Corrupt("word ordinal out of range"))?;
-                out.put_slice(words.get(ordinal).ok_or(Error::Corrupt("unknown word ordinal"))?.as_bytes());
+                out.put_slice(words.get(ordinal).ok_or_else(|| Error::Corrupt("unknown word ordinal"))?.as_bytes());
             }
             TAG_CHAR => {
                 let code = u32::try_from(value >> 2).ok().and_then(char::from_u32);
-                let c = code.ok_or(Error::Corrupt("invalid character"))?;
+                let c = code.ok_or_else(|| Error::Corrupt("invalid character"))?;
                 out.put_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
             }
             TAG_OPAQUE => out.put_slice(take(stream, &mut pos, value >> 2)?),
@@ -271,7 +271,9 @@ pub fn symbols(stream: &[u8]) -> Result<Vec<Symbol>> {
         let value = varint::get(stream, &mut pos)?;
         out.push(match value & 3 {
             TAG_WORD => Symbol::Word(u32::try_from(value >> 2).map_err(|_| Error::Corrupt("word ordinal out of range"))?),
-            TAG_CHAR => Symbol::Char(u32::try_from(value >> 2).ok().and_then(char::from_u32).ok_or(Error::Corrupt("invalid character"))?),
+            TAG_CHAR => {
+                Symbol::Char(u32::try_from(value >> 2).ok().and_then(char::from_u32).ok_or_else(|| Error::Corrupt("invalid character"))?)
+            }
             TAG_OPAQUE => {
                 take(stream, &mut pos, value >> 2)?;
                 Symbol::Inline
@@ -286,8 +288,8 @@ pub fn symbols(stream: &[u8]) -> Result<Vec<Symbol>> {
 }
 
 fn take<'a>(stream: &'a [u8], pos: &mut usize, len: u64) -> Result<&'a [u8]> {
-    let end = usize::try_from(len).ok().and_then(|len| pos.checked_add(len)).ok_or(Error::Corrupt("run length"))?;
-    let bytes = stream.get(*pos..end).ok_or(Error::Corrupt("inline run is cut off"))?;
+    let end = usize::try_from(len).ok().and_then(|len| pos.checked_add(len)).ok_or_else(|| Error::Corrupt("run length"))?;
+    let bytes = stream.get(*pos..end).ok_or_else(|| Error::Corrupt("inline run is cut off"))?;
     *pos = end;
     Ok(bytes)
 }

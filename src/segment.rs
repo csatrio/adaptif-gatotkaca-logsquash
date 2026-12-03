@@ -158,8 +158,8 @@ impl SegmentInput for Inner {
     }
 
     fn cell(&self, row: u64, column: usize) -> Result<(u64, bool)> {
-        let data = self.columns.get(column).ok_or(Error::ColumnOutOfRange)?;
-        Ok((*data.cells.get(row as usize).ok_or(Error::RowOutOfRange)?, data.nulls.get(row as usize)))
+        let data = self.columns.get(column).ok_or_else(|| Error::ColumnOutOfRange)?;
+        Ok((*data.cells.get(row as usize).ok_or_else(|| Error::RowOutOfRange)?, data.nulls.get(row as usize)))
     }
 
     fn heap_blocks(&self) -> usize {
@@ -415,7 +415,7 @@ impl<F: FsBase> Drop for SegmentReader<F> {
 
 /// The cells of a column block, from the bytes of the block (`rows` rows).
 fn decode_column(raw: &[u8], rows: usize) -> Result<ColumnData> {
-    let (&flags, rest) = raw.split_first().ok_or(Error::Corrupt("empty column block"))?;
+    let (&flags, rest) = raw.split_first().ok_or_else(|| Error::Corrupt("empty column block"))?;
     let bitmap_len = if flags == 1 { rows.div_ceil(8) } else { 0 };
     if flags > 1 || rest.len() != bitmap_len + 8 * rows {
         return Err(Error::Corrupt("column block size"));
@@ -756,7 +756,7 @@ pub(crate) trait SegmentRows {
 
     /// Calls `f` with the row-heap bytes starting at the entry of a string cell.
     fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        self.with_heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?, |tail| f(tail))?
+        self.with_heap_at(cell.checked_sub(1).ok_or_else(|| Error::Corrupt("row heap offset"))?, |tail| f(tail))?
     }
 
     /// Rows whose non-null cell in `column` lies in `lo..=hi`, skipping blocks by their minimum and maximum.
@@ -787,10 +787,10 @@ pub(crate) trait SegmentRows {
 
     /// Reads one value.
     fn value(&self, schema: &Schema, words: &Words, row: u64, column: usize) -> Result<OwnedValue> {
-        let ty = schema.columns().get(column).ok_or(Error::ColumnOutOfRange)?.ty;
+        let ty = schema.columns().get(column).ok_or_else(|| Error::ColumnOutOfRange)?.ty;
         let (cell, null) = self.cell(row, column)?;
         if ty.is_variable() && !null {
-            let offset = cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?;
+            let offset = cell.checked_sub(1).ok_or_else(|| Error::Corrupt("row heap offset"))?;
             self.with_heap_at(offset, |tail| decode_value(ty, null, cell, tail, words))?
         } else {
             decode_value(ty, null, cell, &[], words)
@@ -803,7 +803,7 @@ pub(crate) trait SegmentRows {
         if null {
             return Ok(false);
         }
-        let offset = cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?;
+        let offset = cell.checked_sub(1).ok_or_else(|| Error::Corrupt("row heap offset"))?;
         self.with_heap_at(offset, |tail| crate::tokenizer::decode_with(words, tail, out))??;
         Ok(true)
     }
@@ -985,7 +985,7 @@ impl<F: FsBase> SegmentRows for Pinned<'_, F> {
     /// for it, and the round goes on (see [`Prefetch::Column`]).
     fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let misses = self.misses.get();
-        match self.with_heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?, |tail| f(tail)) {
+        match self.with_heap_at(cell.checked_sub(1).ok_or_else(|| Error::Corrupt("row heap offset"))?, |tail| f(tail)) {
             Ok(result) => result,
             Err(_) if self.prefetch != Prefetch::Block && self.misses.get() != misses => Ok(()),
             Err(e) => Err(e),

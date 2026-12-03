@@ -166,7 +166,7 @@ impl<'a> BufferSource<'a> {
     }
 
     fn column(&self, column: usize) -> Result<&crate::dataframe::ColumnData> {
-        self.inner.columns.get(column).ok_or(Error::ColumnOutOfRange)
+        self.inner.columns.get(column).ok_or_else(|| Error::ColumnOutOfRange)
     }
 }
 
@@ -184,7 +184,7 @@ impl RowSource for BufferSource<'_> {
     }
 
     fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let tail = self.inner.row_heap.get((cell - 1) as usize..).ok_or(Error::Corrupt("row heap offset"))?;
+        let tail = self.inner.row_heap.get((cell - 1) as usize..).ok_or_else(|| Error::Corrupt("row heap offset"))?;
         f(tail)
     }
 
@@ -247,7 +247,7 @@ fn splitter_for(schema: &Schema, column: usize) -> &'static dyn Splitter {
 }
 
 fn string_column(schema: &Schema, column: usize) -> Result<()> {
-    let col = schema.columns().get(column).ok_or(Error::ColumnOutOfRange)?;
+    let col = schema.columns().get(column).ok_or_else(|| Error::ColumnOutOfRange)?;
     if col.ty != ColumnType::String {
         return Err(Error::TypeMismatch { column: col.name.clone() });
     }
@@ -323,7 +323,7 @@ pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<V
                 }
             }
             Filter::Equals { column, value } => {
-                let col = schema.columns().get(*column).ok_or(Error::ColumnOutOfRange)?;
+                let col = schema.columns().get(*column).ok_or_else(|| Error::ColumnOutOfRange)?;
                 let target = match (col.ty, value) {
                     (_, OwnedValue::Null) => Target::Null,
                     (ColumnType::String, OwnedValue::Str(text)) => Target::Text { hash: xxh3(text.as_bytes(), 0), text: text.clone() },
@@ -333,7 +333,7 @@ pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<V
                 Prepared::Equals { column: *column, target }
             }
             Filter::Range { column, min, max } => {
-                let col = schema.columns().get(*column).ok_or(Error::ColumnOutOfRange)?;
+                let col = schema.columns().get(*column).ok_or_else(|| Error::ColumnOutOfRange)?;
                 if col.ty.is_variable() {
                     return Err(Error::TypeMismatch { column: col.name.clone() });
                 }

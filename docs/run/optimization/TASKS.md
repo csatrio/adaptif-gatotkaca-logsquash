@@ -54,7 +54,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 02 docs: decisions 169 to 172, `DESIGN.md` 16.2 and 16.7, `CHANGELOG.md`, `docs/TODO.md`
 
 ### Unit 03: scan (`03-scan.md`), order E3, E4, E5, E1, E2, E6, E7
-- [ ] 03-E0 errors built only when they are returned (`ok_or_else` on the decode paths; found by the profile)
+- [x] 03-E0 errors built only when they are returned (`ok_or_else` on the decode paths; found by the profile)
 - [ ] 03-E3 scratch buffers (`symbols_into`)
 - [ ] 03-E4 verdict memo
 - [ ] 03-E5 fold memo
@@ -107,6 +107,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 02-R4: KEPT (a bug fix, and faster). `read/iterate 10,000 rows` 0.9558 and 0.9594. Tests `rows_yields_the_error_of_a_failed_look_at_the_writer`, `rows_sees_rows_pushed_while_it_iterates`.
 - 2026-12-03 02 docs: decisions 168 to 172, DESIGN 16.2 and 16.7, CHANGELOG, docs/TODO.md, CLAUDE.md. `just miri` after R3: pool, gate, snapshot, segment green (segment 80 s); `words` passed its 180 s box while tests were being compiled beside it (untouched code, known to take about 170 s): to be run again alone.
 - 2026-12-03 01e: decision 168 and the CLAUDE.md line; the paragraph of DESIGN 16.13 comes with the final figures.
+- 2026-12-03 03-E0: KEPT. 34 `.ok_or(Error::..)` became `.ok_or_else(|| ..)` in tokenizer, varint, codec, segment, dataframe, query, index, pending; `clippy::unnecessary_lazy_evaluations` allowed in lib.rs with the reason. `read/hydrate one random row` 0.6334 and 0.6346 (2,925 -> 1,853 ns); `hydrate 100 consecutive rows` 0.6622, 0.6741; `search/phrase` 0.6529, 0.6719; `single char scan` 0.6316, 0.6391; `readers 4 1 row sealed` 1.2754 separated. `tokenizer/encode 1000 JSON strings` 1.04 in both rounds: its code is not touched (K5).
 
 ## Deviations
 

@@ -52,7 +52,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self.pos.checked_add(len).filter(|&end| end <= self.buf.len()).ok_or(Error::Corrupt("unexpected end of data"))?;
+        let end = self.pos.checked_add(len).filter(|&end| end <= self.buf.len()).ok_or_else(|| Error::Corrupt("unexpected end of data"))?;
         let bytes = &self.buf[self.pos..end];
         self.pos = end;
         Ok(bytes)

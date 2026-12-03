@@ -109,7 +109,7 @@ pub(crate) fn build_index(src: &impl RowSource, schema: &Schema, words: &Words) 
                     }
                     if want_fold {
                         for &ordinal in &info.ordinals {
-                            let word = words.get(ordinal).ok_or(Error::Corrupt("unknown word ordinal"))?;
+                            let word = words.get(ordinal).ok_or_else(|| Error::Corrupt("unknown word ordinal"))?;
                             info.folds.push(*fold_of.entry(ordinal).or_insert_with(|| fold_hash(word)));
                         }
                         info.folds.sort_unstable();
@@ -201,7 +201,7 @@ impl SegmentIndex {
             let raw_len = bytes
                 .get(8..12)
                 .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
-                .ok_or(Error::Corrupt("segment index file"))?;
+                .ok_or_else(|| Error::Corrupt("segment index file"))?;
             let raw = zstd::bulk::decompress(&bytes[12..], raw_len).map_err(|_| Error::Corrupt("segment index does not decompress"))?;
             return Self::from_vec(raw);
         }
@@ -279,7 +279,7 @@ impl SegmentIndex {
         let mut previous = 0u32;
         for i in 0..count {
             let delta = u32::try_from(varint::get(section, &mut pos)?).map_err(|_| Error::Corrupt("posting list"))?;
-            previous = if i == 0 { delta } else { previous.checked_add(delta).ok_or(Error::Corrupt("posting list"))? };
+            previous = if i == 0 { delta } else { previous.checked_add(delta).ok_or_else(|| Error::Corrupt("posting list"))? };
             rows.push(previous);
         }
         Ok(Some(rows))

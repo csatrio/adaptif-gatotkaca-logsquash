@@ -301,7 +301,7 @@ impl DataFrame {
     }
 
     fn check(&self, inner: &Inner, row: u64, column: usize) -> Result<&Column> {
-        let col = self.schema.columns().get(column).ok_or(Error::ColumnOutOfRange)?;
+        let col = self.schema.columns().get(column).ok_or_else(|| Error::ColumnOutOfRange)?;
         if row >= inner.rows {
             return Err(Error::RowOutOfRange);
         }
@@ -364,8 +364,8 @@ pub(crate) fn decode_value(ty: ColumnType, null: bool, cell: u64, heap_tail: &[u
         ColumnType::Blob => {
             let mut pos = 0;
             let len = varint::get(heap_tail, &mut pos)? as usize;
-            let bytes = heap_tail.get(pos..pos.checked_add(len).ok_or(Error::Corrupt("blob length"))?);
-            bytes.map(|b| OwnedValue::Blob(b.to_vec())).ok_or(Error::Corrupt("blob is cut off"))
+            let bytes = heap_tail.get(pos..pos.checked_add(len).ok_or_else(|| Error::Corrupt("blob length"))?);
+            bytes.map(|b| OwnedValue::Blob(b.to_vec())).ok_or_else(|| Error::Corrupt("blob is cut off"))
         }
         ty => Ok(cell::decode(ty, cell)),
     }
