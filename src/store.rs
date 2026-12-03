@@ -14,7 +14,7 @@
 //! live in memory-mapped files: they survive a crash of the writer process, and read-only stores in other processes
 //! search them.
 
-use crate::codec::{Reader, Writer};
+use crate::codec::{Compressor, Reader, Writer};
 use crate::dataframe::{DataFrame, DataFrameOptions, decode_value};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
@@ -394,6 +394,7 @@ fn decode_heap(bytes: &[u8], committed_words: u32, mut each: impl FnMut(u32, &st
 fn encode_heap_blocks(words: &[&str], block_bytes: usize, level: i32) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut next = 0;
+    let mut compressor = Compressor::new(level)?;
     while next < words.len() {
         let mut raw = Writer::new();
         let mut count = 0u32;
@@ -402,7 +403,7 @@ fn encode_heap_blocks(words: &[&str], block_bytes: usize, level: i32) -> Result<
             next += 1;
             count += 1;
         }
-        let comp = zstd::bulk::compress(&raw.buf, level)?;
+        let comp = compressor.compress(&raw.buf)?;
         let mut record = Writer::new();
         record.u32(comp.len() as u32);
         record.u32(raw.buf.len() as u32);

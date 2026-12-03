@@ -9,7 +9,7 @@
 //! ```
 //! Every block is checksummed (xxh3-64 of its compressed bytes) in the index and verified when read.
 
-use crate::codec::{Reader, Writer};
+use crate::codec::{Compressor, Reader, Writer};
 use crate::dataframe::{Inner, decode_value};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
@@ -123,12 +123,13 @@ pub(crate) struct WriteOptions {
 /// The bytes of a segment file while they are put together.
 struct BlockWriter {
     out: Vec<u8>,
-    level: i32,
+    /// One compressor for every block of the file.
+    compressor: Compressor,
 }
 
 impl BlockWriter {
     fn put(&mut self, raw: &[u8]) -> Result<BlockRef> {
-        let comp = zstd::bulk::compress(raw, self.level)?;
+        let comp = self.compressor.compress(raw)?;
         let offset = self.out.len() as u64;
         let block = BlockRef { offset, comp_len: comp.len() as u32, raw_len: raw.len() as u32, checksum: xxh3(&comp, 0) };
         self.out.extend_from_slice(&comp);
@@ -176,7 +177,7 @@ impl SegmentInput for Inner {
 /// The bytes of the segment file of the buffered rows of a dataframe. It does no I/O: the caller writes them with
 /// [`FsExt::write_new_file`](crate::fs::FsExt::write_new_file).
 pub(crate) fn encode_segment(data: &impl SegmentInput, options: WriteOptions) -> Result<Vec<u8>> {
-    let mut writer = BlockWriter { out: MAGIC.to_vec(), level: options.zstd_level };
+    let mut writer = BlockWriter { out: MAGIC.to_vec(), compressor: Compressor::new(options.zstd_level)? };
 
     let block_rows = options.block_rows.max(1);
     let rows = data.rows() as usize;
@@ -222,7 +223,7 @@ pub(crate) fn encode_segment(data: &impl SegmentInput, options: WriteOptions) ->
 
     let index = Index { rows: data.rows(), block_rows: block_rows as u32, columns: columns as u32, column_blocks, heap_blocks };
     let raw = index.encode();
-    let comp = zstd::bulk::compress(&raw, options.zstd_level)?;
+    let comp = writer.compressor.compress(&raw)?;
     let index_offset = writer.out.len() as u64;
     writer.out.extend_from_slice(&comp);
     let mut footer = Writer::new();

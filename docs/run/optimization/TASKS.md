@@ -65,7 +65,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 03 docs: decisions 173 to 175, `DESIGN.md` 6.5, `CHANGELOG.md`
 
 ### Unit 04: zstd (`04-zstd.md`)
-- [ ] 04-Z1 one compressor per encoded file
+- [x] 04-Z1 one compressor per encoded file
 - [ ] 04-Z2 one decompressor per thread
 - [ ] 04 gate `zstd-calls`, decisions 176 and 177, docs
 
@@ -116,6 +116,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 03-E6: KEPT (fixed alignment). New benchmark `search/page of 50, sorted by a key in no order` 0.3006, 0.3188 (1.51 -> 0.45 ms); `page of 50, sorted by id` 0.9345, 0.9625. Deviation: before selecting, one pass tells whether the rows are already in the order or in its reverse (then they are truncated, or reversed and truncated); without it the page by id was 7 to 13% slower, since the full sort recognised that run.
 - 2026-12-03 03-E7: KEPT (fixed alignment). `search/equals level = ERROR` 0.5905, 0.5782 (35.2 -> 20.3 us); `word 'rejected' in msg` 0.6268, 0.6290; `word in JSON 'line'` 0.6148, 0.6205. Shape: `evaluate_unit` gives the base and the rows of the unit; `search_unit` maps them, `count` takes the length.
 - 2026-12-03 03 docs: decisions 173 to 175 in DESIGN section 8, 6.5, the utils row of section 10, CHANGELOG. Decisions 185 (E0) and 186 (fixed alignment) are written with the final documents.
+- 2026-12-03 04-Z1: KEPT (fixed alignment). `store/commit 20k rows with indexes (zstd 3)` 0.6707, 0.6717 (136.2 -> 91.4 ms); `(zstd 19)` 0.9845, 0.9910 (1.21 -> 1.19 s: the compression itself); `build_indexes (4 segments)` 1.0176, 1.0061. Test `codec::tests::a_kept_compressor_writes_the_same_bytes`.
 
 ## Deviations
 

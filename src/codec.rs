@@ -1,7 +1,26 @@
-//! Small binary reader and writer used by the file formats (little-endian, varints, length-prefixed strings).
+//! Small binary reader and writer used by the file formats (little-endian, varints, length-prefixed strings), and the
+//! zstd calls of the crate.
+//!
+//! **zstd contexts are kept.** `zstd::bulk::compress` and `decompress` make and free a context for every call. A file
+//! is encoded with one [`Compressor`] for all its blocks, which gives the bytes the one-shot call gives.
 
 use crate::error::{Error, Result};
 use crate::varint;
+
+/// A zstd compressor that is kept for the blocks of one file: its context is made once.
+pub(crate) struct Compressor(zstd::bulk::Compressor<'static>);
+
+impl Compressor {
+    /// A compressor for `level` (0 is zstd's default, as for `zstd::bulk::compress`).
+    pub(crate) fn new(level: i32) -> std::io::Result<Self> {
+        zstd::bulk::Compressor::new(level).map(Self)
+    }
+
+    /// One frame holding `raw`: the bytes `zstd::bulk::compress(raw, level)` gives, whatever was compressed before.
+    pub(crate) fn compress(&mut self, raw: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.0.compress(raw)
+    }
+}
 
 /// Appends binary values to a buffer.
 #[derive(Default)]
@@ -91,6 +110,36 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "zstd is foreign code")]
+    fn a_kept_compressor_writes_the_same_bytes() {
+        let mut seed = 7u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        };
+        let inputs: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![9],
+            vec![3; 4096],
+            (0..64 * 1024u32).flat_map(|n| n.to_le_bytes()).collect(),
+            (0..1 << 20).map(|_| random()).collect(),
+            "request 17 from host-3 finished with status 200\n".repeat(20_000).into_bytes(),
+        ];
+        for level in [1, 3, 19] {
+            let expected: Vec<Vec<u8>> = inputs.iter().map(|raw| zstd::bulk::compress(raw, level).unwrap()).collect();
+            // in order and in reverse order: what a context compressed before does not show in a frame
+            let mut forward = Compressor::new(level).unwrap();
+            let mut backward = Compressor::new(level).unwrap();
+            for (raw, frame) in inputs.iter().zip(&expected) {
+                assert_eq!(&forward.compress(raw).unwrap(), frame, "level {level}, {} bytes", raw.len());
+            }
+            for (raw, frame) in inputs.iter().zip(&expected).rev() {
+                assert_eq!(&backward.compress(raw).unwrap(), frame, "level {level}, {} bytes, reversed", raw.len());
+            }
+        }
+    }
 
     #[test]
     fn round_trip_and_truncation() {

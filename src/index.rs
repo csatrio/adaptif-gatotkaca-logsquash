@@ -68,7 +68,7 @@ fn encode_postings(rows: &[u32], out: &mut Vec<u8>) {
 pub(crate) fn compress_index(raw: &[u8], level: i32) -> Result<Vec<u8>> {
     let mut out = Vec::from(&MAGIC_COMPRESSED[..]);
     out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    out.extend_from_slice(&zstd::bulk::compress(raw, level)?);
+    out.extend_from_slice(&crate::codec::Compressor::new(level)?.compress(raw)?);
     Ok(out)
 }
 
