@@ -368,6 +368,11 @@ A store is a **folder** covering one day or other time period. All its dataframe
 | 160 | One cfg name for the loom builds? | Agent (plan `lock-free-completion`, D3): `gk_loom` stays the one name, also for `gate.rs` and `ingest.rs`. `pool.rs` must use the switch of `adaptif-gatotkaca-utils`, so a name of this crate's own for the rest would still leave a dependent that sets `gk_loom` with a `PoolFs` of loom types. The trap is documented instead (`AGENTS.md` section 8, 16.14). |
 | 161 | A native guard for the ingest close handshake and the fence in `Sleepers::pick`? | Agent (plan `lock-free-completion`, D4): no; loom (and for the fence Miri) stays the only guard. The window is a few instructions and x86 hardware does not show a missing fence, so a native test would pass with the mutation and guard nothing. Said in 16.14. |
 | 162 | A checker for the refresh of a mapped region? | Agent (plan `lock-free-completion`, D5): no loom model of `mapped.rs`. Its one racy step, the `rcu` of `Region::refresh` that keeps the longer chunk list, moved into `Snapshot::keep_longer` and is tested there (`snapshot::tests::the_longer_list_stays_when_several_threads_extend_it`), where Miri runs it. A loom stand-in would model `arc-swap`, which loom cannot see, and would not notice a change of the shipped code. |
+| 163 | When is a speed change kept? | User (plan `lock-free-completion`, U3): "Internal only": no public API or format change. Agent (that plan, D6): each change is one commit, measured before and after on this machine with figures it names in advance (criterion: `--save-baseline pre`, then `--baseline pre` twice, the larger ratio; `examples/contention.rs` at 8 readers: 5 runs of each binary, alternating, ratio of the medians). Kept if one named figure is 3% better and none 3% worse, and `just verify`, `just miri` and `just loom` pass; otherwise `git revert`, with the figures kept in the decision log. A judge repeats a figure that decides a keep. Found by applying it (2026-12-03): the contention figure at 8 readers spreads by 15 to 40% from run to run on this machine (8 readers, a writer and a committer on 8 logical CPUs, a desktop in use), so a median of 5 cannot tell a 3% change; repeated, one change measured +8% and -14% (165). A later attempt needs a quieter measure first: fewer readers than CPUs, longer or more runs, or counts of cache misses. |
+| 164 | Separate cache lines for the two counters of an ingest lane? | Agent (plan `lock-free-completion`, S1): `sent` (written by the sender) and `done` (by the ingest thread) each on a 128-byte line. **Reverted** (`8d3da1e`, reverted by `ba709b8`): `ingest/4 senders x 25,000 rows, then close` 384,074,061 ns before, 382,506,202 and 383,486,803 after, ratio 0.9985; nothing 3% better. The worker's reading: the ingest thread is the limit (3.8 us a row), not the line the counters share. The benchmark stays (`benches/store.rs`, group `ingest`). |
+| 165 | `Frame::view` without upgrading the store's `Weak` in a writable store? | Agent (plan `lock-free-completion`, S2): a `read_only` flag on `Frame`, so a read of a writable store skips `Weak::upgrade` (a compare-and-swap on a count every reader shares) and two calls that return at once there. **Reverted** (`43b97fd`, reverted by `7d17a95`). The worker measured contention `row` at 8 readers 1.0809 (medians 1,642,759 and 1,775,641 reads per second) and `read/hydrate one random row` 1.0041, and kept it; the judge, with binaries built again from the same sources, measured 0.864 (medians 1,805,380 before and 1,559,927 after) and 1.0253, and reverted it. Same code, +8% and -14%: the figure is inside the noise (163). The code removes one shared write per read; that this is faster is not shown. |
+| 166 | Read a cached block under an `arc-swap` guard instead of a cloned `Arc`? | Agent (plan `lock-free-completion`, S3): `SnapshotOption::peek` and `SegmentRows::with_column`, `with_heap`, `with_heap_at` in place of `column_data`, `heap_block`, `heap_at`, so a cell read writes no shared count. **Reverted** (`52dae34`, reverted by `5f2f793`). Better: `search/page of 50` 0.7006, `search/time range` 0.6986, `search/single char scan` 0.9389, `search/phrase` 0.9512, `read/hydrate 100 consecutive rows` 0.9551, `search/word + equals + range` 0.9701. Worse: `search/prefix suggestions 'rej'` 1.0697 (a path S3 does not touch: `words_with_prefix` reads no segment block; its `pre` of 156 ns was below the 167 to 170 ns of the baseline rounds), contention `row` at 8 readers 0.7608 and `search` at 8 readers 0.9231. Reverted by the rule as written. Re-applying it is `git revert 5f2f793`; its two new tests never ran under Miri. |
+| 167 | Let a `View` hold the frame state's `Arc` once instead of four? | Agent (plan `lock-free-completion`, S4): the view keeps `Arc<FrameState>` and reads segments and buffers through it, three fewer shared counts per read. **Reverted** (`43f8fdd`, reverted by `5edcb55`): `read/hydrate one random row` 1.0264, contention `row` at 8 readers 0.8692 (medians 1,922,587 and 1,671,186); nothing 3% better. |
 | (note) | Folder = period | A folder covers a day or other period and is shared by all its dataframes; on rotation the dictionary is dropped, the heap and indexes stay. |
 
 ## 9. Open Questions
@@ -1127,10 +1132,95 @@ What was measured while the version was built, each on the development machine (
 | `AsyncStore<PoolFs>` against `Store<StdFs>`, cold reads | 0.96 to 1.13 times with 1 MiB row-heap blocks; queries 1.04 to 1.13 times and a cold row 1.28 times with 64 KiB blocks | `examples/async_vs_sync.rs`, 200,000 rows in 4 segments, median of 7 (16.7) |
 | The criterion benchmarks after the word store was replaced, 0.2.2 against the code of that day | `push_row` 5 to 21% faster, hydration 9 to 11% faster, `search phrase` and `search equals` 2 to 16% slower | `cargo bench --bench store -- --quick`, one run each. **Quick mode was noisy**: read these as a direction, not as figures. The cause of the slower searches is not confirmed (probably the cache footprint of a slot with its text in a separate allocation) |
 
-**Not yet measured.** The speed of 0.4.0 was not measured against 0.2.2 beyond the rows above; the tables of section 13 and of the README are those of 0.2.x. Left for a later session:
-- the full criterion suite (`cargo bench --bench store`, not `--quick`) on 0.2.2 and on 0.4.0, interleaved on a quiet machine;
-- the peak memory of a commit, now that a segment and its index are held whole in memory before the write (decision 144): `examples/commit_memory.rs` under a tool that reports the peak resident memory, with and without the commit, on both versions;
-- how reads scale with 1 to 8 reader threads while one thread pushes and one commits, which is what removing the locks was for: `examples/contention.rs`, on both versions. Both examples use only calls that 0.2.2 has too, so the same files build there.
+**Measured on Linux, 2026-12-03** (plan `lock-free-completion`, units `baseline` and `report`). Three versions: 0.2.2
+(tag `v0.2.2`, in a worktree), 0.4.0 (the code of `425c74a`, measured at `0536a67`, which adds only the plan), and the
+branch `lock-free-completion` at `7d17a95` (0.4.0 plus `Snapshot::keep_longer`, the same `rcu` moved out of the refresh of a mapped region, and changes of
+tests, gates and benchmarks: the third column measures the machine's drift as much as the code).
+
+- Machine: `Linux 7.0.0-44-generic x86_64`, AMD Ryzen 5 7520U (8 logical CPUs), 13,792 MB, governor `performance`
+  (not changed). The user's desktop, in use (an editor) during every run; no build, test or other measurement ran
+  beside them.
+- Build: Rust 1.100.0 for all three, default release and bench profiles, default features, `sccache`, linked with
+  `mold`; criterion 0.7.0.
+- 0.2.2 and 0.4.0 were measured in one session, interleaved (0.2.2, 0.4.0, 0.2.2, 0.4.0); the branch three hours later.
+
+*Criterion* (`cargo bench --bench store -- --save-baseline <name>`; `median.point_estimate` of each run's
+`estimates.json`, nanoseconds per iteration). Each version ran the suite twice, so a cell holds both rounds; a ratio
+compares round with round. The benchmark `search/single char scan ':'` is stored in the folder `single char scan '_'`.
+
+| Benchmark | 0.2.2 | 0.4.0 | branch | 0.4.0 / 0.2.2 | branch / 0.4.0 |
+|---|---:|---:|---:|---:|---:|
+| `tokenizer/encode 1000 JSON strings` | 1506563 / 1511925 | 1292695 / 1283024 | 1329267 / 1314559 | 0.86 / 0.85 | 1.03 / 1.02 |
+| `dataframe/push_row x1000 (in memory)` | 3260340 / 3208841 | 2985385 / 3004621 | 3073334 / 3045832 | 0.92 / 0.94 | 1.03 / 1.01 |
+| `dataframe/push_row x1000 into a store (mapped pending buffer)` | 3901873 / 3912703 | 3850339 / 3825194 | 3870756 / 3869568 | 0.99 / 0.98 | 1.01 / 1.01 |
+| `dataframe/push_row x1000 into a store (memory pending buffer)` | 3014586 / 3037669 | 3121235 / 3108571 | 3146903 / 3134884 | 1.04 / 1.02 | 1.01 / 1.01 |
+| `store/commit 20k rows with indexes (zstd 3)` | 106937147 / 105640159 | 99886292 / 98372549 | 99182118 / 99644948 | 0.93 / 0.93 | 0.99 / 1.01 |
+| `store/build_indexes (4 segments)` | 94661404 / 93510251 | 90901750 / 89255894 | 90619522 / 90982467 | 0.96 / 0.95 | 1.00 / 1.02 |
+| `read/open_read_only (100k rows)` | 4592720 / 4608630 | 4852921 / 4883989 | 4976734 / 4781583 | 1.06 / 1.06 | 1.03 / 0.98 |
+| `read/hydrate one random row` | 2952 / 2882 | 2433 / 2358 | 2311 / 2352 | 0.82 / 0.82 | 0.95 / 1.00 |
+| `read/hydrate 100 consecutive rows` | 234597 / 226351 | 192844 / 188788 | 183826 / 185234 | 0.82 / 0.83 | 0.95 / 0.98 |
+| `search/equals level = ERROR` | 256255 / 257848 | 190909 / 193378 | 193735 / 191344 | 0.74 / 0.75 | 1.01 / 0.99 |
+| `search/word, case-insensitive` | 128035 / 127933 | 95534 / 96467 | 96965 / 97043 | 0.75 / 0.75 | 1.01 / 1.01 |
+| `search/word 'rejected' in msg` | 129903 / 129222 | 95464 / 96867 | 96378 / 95845 | 0.73 / 0.75 | 1.01 / 0.99 |
+| `search/word in JSON 'line'` | 1040854 / 1033205 | 775987 / 765083 | 772307 / 776295 | 0.75 / 0.74 | 1.00 / 1.01 |
+| `search/phrase 'in 5'` | 56330792 / 58466167 | 53257257 / 54009526 | 55612159 / 55517877 | 0.95 / 0.92 | 1.04 / 1.03 |
+| `search/single char scan ':'` | 52193869 / 53972651 | 49773890 / 53604499 | 52336005 / 52128426 | 0.95 / 0.99 | 1.05 / 0.97 |
+| `search/time range (text bounds)` | 23186 / 23316 | 13252 / 19683 | 13699 / 13492 | 0.57 / 0.84 | 1.03 / 0.69 |
+| `search/word + equals + range` | 506084 / 502746 | 518446 / 517409 | 498804 / 495713 | 1.02 / 1.03 | 0.96 / 0.96 |
+| `search/page of 50, sorted by id` | 1252520 / 1245927 | 814996 / 837537 | 830503 / 837456 | 0.65 / 0.67 | 1.02 / 1.00 |
+| `search/prefix suggestions 'rej'` | 323 / 327 | 169 / 167 | 154 / 158 | 0.52 / 0.51 | 0.91 / 0.95 |
+| `ingest/4 senders x 25,000 rows, then close` | - | - | 380522379 / 380292304 | - | - |
+
+- **0.4.0 against 0.2.2:** lower in both rounds for 16 of 19 benchmarks; higher in both for `open_read_only` (1.06),
+  `push_row` into a store with the memory buffer (1.04, 1.02) and `word + equals + range` (1.02, 1.03). Every search
+  except that one is 1 to 49% faster, hydration 17 to 18%.
+- **The quick run of the 0.4.0 work is refuted for searches** ("`search phrase` and `search equals` 2 to 16% slower",
+  the last row of the table above): equals is 0.74 and 0.75 of 0.2.2 here, phrase 0.95 and 0.92. The quick run was
+  on another machine (macOS) in quick mode.
+- **A new word "about twice as slow" is neither confirmed nor refuted:** the suite does not time interning alone.
+  `push_row x1000 (in memory)` starts every iteration with an empty word store, so each word of its rows is new to it,
+  and it is 0.92 and 0.94 of 0.2.2: whatever a new word costs more, it does not show at the level of a push.
+- **The branch against 0.4.0:** within 0.91 to 1.05 except `time range` round 2 (0.69), whose 0.4.0 round 2 was the
+  outlier of the session (13252 and 19683 for one code). The branch changes no code on these paths: these ratios are
+  the spread of the machine between two sessions, which is also the size of change this suite cannot see here.
+- `ingest` was added on the branch (unit `speed`, S1), so it has no 0.2.2 or 0.4.0 figure.
+
+*Peak memory of a commit* (`/usr/bin/time -v target/release/examples/commit_memory <mode>`, "Maximum resident set
+size", kB; three runs each, the median; each run commits or only pushes 100,000 rows, 4,975,009 bytes on disk after a
+commit, 19,094,904 bytes pending after the pushes).
+
+| Mode | 0.2.2 | 0.4.0 | branch |
+|---|---:|---:|---:|
+| `commit` | 194856 (194768, 194868, 194856) | 192348 (192108, 192352, 192348) | 192280 (192280, 192384, 192156) |
+| `push-only` | 28704 (28704, 28672, 28736) | 28944 (28944, 28944, 28944) | 28916 (28968, 28916, 28816) |
+
+Holding a segment and its index whole in memory before the write (decision 144) does not raise the peak: the commit
+of 0.4.0 peaks at 0.987 of 0.2.2's.
+
+*Reads beside a writer* (`target/release/examples/contention 5 20000 1,2,4,8 <mix>`: 5 s per reader count, a writer
+paced at 20,000 rows per second and a committing thread; total reads per second; three runs each, the median, runs in
+brackets).
+
+| Readers | 0.2.2, `row` | 0.4.0, `row` | branch, `row` | 0.4.0 / 0.2.2 |
+|---:|---:|---:|---:|---:|
+| 1 | 304431 (303921, 304431, 307207) | 417899 (417899, 419558, 416600) | 421365 (423029, 421276, 421365) | 1.37 |
+| 2 | 530991 (534042, 530991, 529738) | 821590 (821590, 835527, 809389) | 826273 (826807, 826273, 796966) | 1.55 |
+| 4 | 678027 (665011, 678027, 767896) | 1510929 (1510929, 1490098, 1538012) | 1523440 (1523440, 1537123, 1502978) | 2.23 |
+| 8 | 463218 (467468, 463218, 461980) | 1830805 (1617520, 2007684, 1830805) | 1935074 (895593, 1939488, 1935074) | 3.95 |
+
+- **This is what removing the locks was for, and it shows:** 0.2.2 reads fewer rows with 8 readers than with 4;
+  0.4.0 keeps rising, and at 8 readers reads 3.95 times as many. The writer kept its pace in every `row` run of every
+  version (19,985 to 20,012 pushes per second).
+- **The 8-reader figure is noisy:** 8 readers, the writer and the committer are 10 threads on 8 logical CPUs. One
+  branch run read 895,593, and five runs of one binary in unit `speed` spread from 1,138,176 to 2,007,429.
+- The `both` mix (a row and a word count per read) is not comparable across versions: on 0.2.2 the writer reached
+  530 to 1,278 pushes per second against its 20,000, on 0.4.0 and the branch 17,746 to 19,360, so the readers of
+  0.4.0 searched many more pending rows. 0.4.0 medians: 14, 23, 41, 54 reads per second at 1, 2, 4, 8 readers;
+  branch 15, 24, 39, 54; 0.2.2 130, 129, 184, 244 (on far fewer rows). The raw runs are in the relay's batons
+  (`baseline.md`, `report.md`).
+
+**Speed changes tried on top of 0.4.0** (unit `speed`, decision 163): four, all reverted under the keep rule; their
+figures are in decisions 164 to 167.
 
 ### 16.14 Code layout, tests and gates
 | Module | 0.4.0 | Holds | `unsafe` |
@@ -1193,6 +1283,6 @@ Gates: `just verify` runs `just locks` and `just unsafe-modules` with the format
 - **`push_row` can block for milliseconds in async code** when the mapped buffer needs a new chunk file (created with `std`, 16.4). The ingest writer is the answer for async producers.
 - **Async scans and memory** (16.7): not bounded by `cache_bytes`.
 - **An abandoned commit future** needs a reopen (16.8).
-- **The cost of a new word** doubled, and the memory per word rises just after a bucket doubling (16.9).
+- **The cost of a new word** doubled when measured alone (macOS, 16.9), and the memory per word rises just after a bucket doubling. On Linux a push of rows whose words are all new is 6 to 8% faster than on 0.2.2 (16.13); interning alone was not timed there.
 - **A read's search of pending rows** still builds an index of them per reader when they have grown (14.16);
 - **The wake-up handshake of the pool** is the queue crate's protocol; a mistake would be a lost wake-up (an async call that hangs). The loom models and the watchdog test guard it.
