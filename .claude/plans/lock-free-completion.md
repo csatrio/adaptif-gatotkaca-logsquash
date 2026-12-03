@@ -1,7 +1,11 @@
 # Completing the lock-free work of 0.4.0: checks, measurements, and four speed changes
 
-Status: specified 2026-12-03. Not built. Nothing in this document has been compiled or run, except where a line says
-"ran". It is built by an unattended relay: `docs/run/lock-free-completion/` (`run.sh`, `prompt.md`, `decisions.md`).
+Status: specified 2026-12-03; **built 2026-12-03** by an unattended relay on the branch `lock-free-completion` (not
+merged): units `baseline`, `checks`, `speed` and `report` done, `checks` and `speed` judged; the final judge is after
+this. All four speed changes were reverted (DESIGN.md decisions 163 to 167). Last `just verify` (unit `report`, at
+`2d765d8`): green, 280 tests and 4 doctests, 247 and 4 without default features. Where the built work differs from
+the text below: "Plan changes" at the end. The relay: `docs/run/lock-free-completion/` (`run.sh`, `prompt.md`,
+`decisions.md`; its result for the user, `REPORT.md`).
 Read at commit `425c74a` (master, `adaptif-gatotkaca-utils` 0.17.1). Symbols are the reference; line numbers are a
 convenience.
 
@@ -482,3 +486,46 @@ deleted by their recipes, `df -h .` in each baton. `cargo clean` is not run (D10
 - **The sign-in of the Claude CLI on this machine ends between 2026-12-06 and 2026-12-09.** A run that is still
   going then stops with infrastructure failures (the runner waits and retries, then gives up; nothing is lost).
 - **Rust 1.85 and Windows are not checked by the run** (D9, decision 123).
+
+## Plan changes
+
+Where the built work differs from the text above, by unit, and what was decided unattended (rule D7 of
+`docs/run/lock-free-completion/decisions.md`: the option that changes least). Recorded after the work from the
+relay's batons (`.relay/lock-free-completion/*.md`, not in git); 2026-12-03.
+
+- **`baseline`, B4 and B5:** the two versions alternate inside each of the three repeats, where the text says "three
+  times each"; it spreads slow drift over both. **M3's `both` mix is not comparable across versions:** on 0.2.2 the
+  writer reached 530 to 1,278 pushes per second instead of 20,000, so its readers searched far fewer pending rows.
+- **`checks`, C1:** the test as written did not catch its mutation (load, then store: 0 failures in 300 native runs,
+  8 of 8 Miri seeds passed). The test starts its threads on a barrier, thread `id` adds `id + 1` elements, and every
+  load asserts the list is at least as long as the longest this thread built; then 199 of 200 native runs and Miri
+  caught the mutation. `keep_longer` carries `cfg_attr(not(feature = "mmap"), allow(dead_code))`: its one caller is
+  behind `mmap`.
+- **`checks`, C2:** no seed count changed by the rule, but `words` takes 167 to 168 s of its 180 s box and `ingest`
+  125 to 127 s, over the 120 s the text expects. **Decided unattended** (checks judge): both stay at their counts;
+  fewer seeds or smaller scenarios would weaken a check. `just miri` takes about 9 minutes here, not the 5 of
+  `CLAUDE.md`.
+- **`checks`, C4:** D4 says loom is the only guard of two orderings; Miri also catches the missing fence in
+  `Sleepers::pick`. DESIGN.md 16.14 says so. The judge added the row for `mapped.rs` and `pending.rs` (no checker
+  scenario) that went with the TODO table.
+- **`speed`, K1:** for S2 the change was stashed to take `pre`; the `pre` binary of S3 and S4 is S2's (no source
+  changed between). **K5 cannot run as written:** `--baseline before` panics at the `ingest` group, which has no
+  `before` baseline (criterion 0.7.0), and exits 101 after the other groups.
+- **`speed`, S1's benchmark:** the store, the frame and the rows are made untimed; starting the writer, the four
+  threads, the joins and `close()` are timed.
+- **`speed`, S3:** the segment test treats `Error::Corrupt("block checksum")` (a bare reader has no block in its
+  file) as a miss and puts the block back; `with_heap_at` computes `pos` before it asks for the block (a different
+  first error only on 32-bit targets with a missing block). Moot: S3 is reverted.
+- **`speed`, S2:** kept by the worker (contention 1.0809), **reverted by the judge** on a repeat with binaries built
+  again (0.864). Not a decision: the keep rule on the repeated figure.
+- **`speed`, reverts:** **decided unattended** (speed judge): the judge's revert messages were amended to one line
+  that says why, as the relay's rule 8 asks; `git revert --no-edit` gives only "Revert ...".
+- **`report`, P1:** the suite now holds the `ingest` group, so the branch has one benchmark more than the other two
+  versions. The criterion folder of `search/single char scan ':'` is `single char scan '_'`.
+- **`report`, P2:** 16.15's bullet on the cost of a new word now says the doubling was measured on macOS and that a
+  push of new words is not slower on Linux.
+- **`report`, P4:** the README's paragraph "Not measured yet" had become false; it is replaced by three lines of the
+  Linux figures with the pointer to 16.13, and the quick-run bullet says the full run does not confirm the slower
+  searches. The 0.1 table is untouched. `CHANGELOG.md` `## [Unreleased]` gains one documentation line.
+- **`report`, P5:** `docs/TODO.md` lists a fifth item beside the four of D8 (S3 again, decision 166) and asks for a
+  quieter measure first (decision 163).
