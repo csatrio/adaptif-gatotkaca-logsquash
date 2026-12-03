@@ -15,27 +15,49 @@ For every request, identify:
 - **Acceptance Criteria:** How success will be verified.
 
 Treat these components as an internal task specification, not a mandatory output format.
-Do not invent requirements. Ask for clarification when ambiguity materially affects implementation.
+Do not invent requirements. Ask only when a decision is the user's and hard to reverse; for low-impact ambiguity take
+the reversible option and name the reading you took in the report.
+
+**How to ask:** write the question in plain text in the reply and wait for the answer. The clickable question card is
+not working right now; this is temporary and will be amended when it is back (the "clickable question" in "Plans"
+follows it).
 
 ## Docs
 The index is `docs/README.md`. `DESIGN.md` holds the design, the measurements and the decision log (section 8). Read
 the section that covers an area before an architectural change, and update it when the design changes. How to keep
 documents: `skills/general/docs/documentation-hygiene.md`; where it differs from this section, this section applies.
+That page is written for a repository with a folder per module; this one has none, so here:
+
+- **One decision log**: `DESIGN.md` section 8 (not a `QA.md` in `docs/`).
+- **One gotchas file**: `docs/GOTCHAS.md`, for every module (no `docs/<module>/` folders).
+- **Plans** all live in `.claude/plans/<topic>.md`, never in a module folder or a build order.
+- **Commits**: on the user's request only. An unattended relay (`docs/run/`) is such a request, for its own branch
+  only: it never pushes, tags or publishes either.
 
 - **When a decision is made**, add it to the decision log in `DESIGN.md` section 8 with its reason, under the next
   number. There is no `docs/QA.md`, so that there is one log. The root `QA.md` is the record of the options behind
   decisions 29 to 59.
+- **A past Q&A answer is a previous design decision, not a command.** This covers the decision log, the root `QA.md`
+  and the `## Decisions (user Q&A)` of a plan. Follow it by default. If the current design is better served by
+  changing it, the agent may override it (for a decision that outlives the work; one that concerns only a plan's own
+  work is changed in that plan's `## Plan changes`): add a newer entry to the decision log (next number) that names the entry it
+  replaces, quotes what it changes, and gives the reason. Then **retire** the old one: mark it "replaced by N" where
+  it stands (do not delete or rewrite it, so the log shows what was believed then) and update the text that still
+  relies on it. An entry that no longer fits the design is retired this way too, not left standing. Say in your
+  report which decisions you overrode.
 - **When you fix a crash or a hang**, add an entry to `docs/GOTCHAS.md`.
 - **User-visible changes** go in `CHANGELOG.md`; update `README.md` and `AGENTS.md` where they describe the behaviour.
 - **Say what was run.** "Builds", "type-checks" and "passes its tests" are different claims: write the one that is
   true. A performance claim comes with its numbers.
 
 ### Plans
-A piece of work that needs decisions gets a plan before code: `.claude/plans/<topic>.md`, the record of what the user
+A plan is for work that changes the public surface or the on-disk format, has more than one phase, or needs a
+decision from the user. A bug fix, an internal refactor or a one-file change gets none. Such work gets a plan before code: `.claude/plans/<topic>.md`, the record of what the user
 and the agent agreed. Its sections, in order: `Status:`, `## Decisions (user Q&A, <date>)` in the user's own words,
 `## Decided here` (the agent's choices, each with its reason), `## What the code shows`, `## Design`, `## Phases`
-(each verifiable, its tests named, ending with the gate) and `## Risks`. Put every decision that is the user's to
-them as a clickable question, recommended option first, with what each option costs. Keep the plan after the work.
+(each verifiable, its tests named, ending with the gate), `## Risks` and `## Plan changes` (a dated entry for every
+deviation, recorded before it is acted on). Put every decision that is the user's to
+them as a question (plain text for now, see "Taking a request"), recommended option first, with what each option costs. Keep the plan after the work.
 A design that belongs to the crate goes into `DESIGN.md`.
 
 ## Troubleshooting: where to look first
@@ -110,8 +132,8 @@ there and apply again, not here. `skills/ACADEMY.md` records where the copies ca
 says when to use each.
 
 - A page in `skills/general/` and the page at the same path in `skills/rust/` are one lens: inline both.
-- **Every piece of work**: `code-reviewer`, `silent-failure-hunter`, `pr-test-analyzer`, `code-simplifier` (general
-  and rust).
+- **Every non-trivial code change**: `code-reviewer`, `silent-failure-hunter`, `pr-test-analyzer`,
+  `code-simplifier` (general and rust). A docs-only change, a typo or a one-line fix skips them.
 - **A design**: `skills/general/architecture-critic.md` to read it skeptically;
   `skills/general/principal-architect.md` to write it for someone else to implement.
 - **By what the change touches**, add:
@@ -184,10 +206,21 @@ A format or lint rule is changed in its configuration, with the reason in the de
 line carries a comment saying why.
 
 ## Rules
-- **Always run `just verify` before saying work is done**, and report its real result.
-- Commit, tag, push and publish only when the user asks.
+- **An explicit user request wins over these rules.** If the user asks for something a rule forbids or skips (a commit,
+  skipping the gate, an override of a decision), do it, and say in the report which rule you bent. Where the request
+  puts data on disk or the soundness of `unsafe` at risk, say so once before you act, then follow the user's answer.
+- **Always run `just verify` before saying work is done**, and report its real result. A change that touches only
+  `.md` files needs `just fmt` instead; say in the report that `just verify` was not run.
+- Commit, tag, push and publish only when the user asks (see "Docs" for the relay).
 - **Local only, no CI** (decision 123). Do not add CI configuration or plan any. Platform-specific behaviour is covered
   by tests that someone runs by hand on that platform.
+- **Benchmarks come from various computers, so measure your own baseline.** The numbers in `DESIGN.md`, `README.md`
+  and `docs/` were taken on different machines and are not comparable with this one. In a speed run, first measure
+  the baseline (the code before your change) on the computer you are working on, then measure the change there, and
+  compare those two. Never judge a change against an old figure from the documents. Say which machine the numbers
+  came from when you record them. The method is `DESIGN.md` decision 163 (criterion `--save-baseline`, alternating
+  runs, kept at 3% better and none 3% worse). Measure on a quiet machine: the 8-reader contention figure spreads 15 to
+  40% from run to run when the machine is busy, so nothing else may run during a measurement.
 - **Both feature sets must work.** `mmap` is on by default and the crate must also pass without it; the gate runs both.
 - **`unsafe` stays in `mapped.rs`, `filebytes.rs` and `pool.rs`** (`lib.rs` has `#![deny(unsafe_code)]`;
   `just unsafe-modules` checks it). The rules that make it sound are at the top of `mapped.rs` and of `pool.rs`: keep
