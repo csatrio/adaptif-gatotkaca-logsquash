@@ -1,10 +1,10 @@
-//! Benchmarks on synthetic logs (no corpus needed): tokenizing, inserting, committing, opening, hydrating rows and
-//! searching. Run with `cargo bench` (add `-- --quick` for a fast pass). For compression ratios on real logs use the
-//! examples (`tune_corpus`, `search_corpus`).
+//! Benchmarks on synthetic logs (no corpus needed): tokenizing, inserting, committing, opening, hydrating rows,
+//! searching and the ingest writer. Run with `cargo bench` (add `-- --quick` for a fast pass). For compression ratios
+//! on real logs use the examples (`tune_corpus`, `search_corpus`).
 
 use adaptif_gatotkaca_logsquash::{
-    Column, ColumnType, DataFrame, DefaultSplitter, OrderBy, Page, PendingMode, Query, Schema, Store, StoreOptions, Tokenizer,
-    TokenizerOptions, Value, Words,
+    Column, ColumnType, DataFrame, DefaultSplitter, IngestOptions, OrderBy, OwnedValue, Page, PendingMode, Query, Schema, Store,
+    StoreOptions, Tokenizer, TokenizerOptions, Value, Words,
 };
 use bytes::BytesMut;
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -250,5 +250,55 @@ fn reading(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, tokenizing, inserting, writing, reading);
+fn ingesting(c: &mut Criterion) {
+    const SENDERS: u64 = 4;
+    const PER_SENDER: u64 = 25_000;
+    let mut rng = Rng(13);
+    let lanes: Vec<Vec<Vec<OwnedValue>>> = (0..SENDERS)
+        .map(|sender| {
+            (0..PER_SENDER)
+                .map(|n| {
+                    let (level, msg, data, id, ts) = row(sender * PER_SENDER + n, &mut rng);
+                    vec![OwnedValue::I64(id), OwnedValue::Str(ts), OwnedValue::Str(level), OwnedValue::Str(msg), OwnedValue::Str(data)]
+                })
+                .collect()
+        })
+        .collect();
+    let mut group = c.benchmark_group("ingest");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(SENDERS * PER_SENDER));
+    group.bench_function("4 senders x 25,000 rows, then close", |b| {
+        b.iter_batched(
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Store::create(dir.path(), StoreOptions { pending: PendingMode::Memory, ..options() }).unwrap();
+                let frame = store.create_frame("logs", schema()).unwrap();
+                (dir, store, frame, lanes.clone())
+            },
+            |(dir, store, frame, lanes)| {
+                let writer = frame.ingest(IngestOptions::default()).unwrap();
+                let producers: Vec<_> = lanes
+                    .into_iter()
+                    .map(|rows| {
+                        let mut sender = writer.sender().unwrap();
+                        std::thread::spawn(move || {
+                            for row in rows {
+                                sender.send(row).unwrap();
+                            }
+                        })
+                    })
+                    .collect();
+                for producer in producers {
+                    producer.join().unwrap();
+                }
+                assert_eq!(writer.close().unwrap(), SENDERS * PER_SENDER);
+                (dir, store, frame)
+            },
+            BatchSize::PerIteration,
+        )
+    });
+    group.finish();
+}
+
+criterion_group!(benches, tokenizing, inserting, writing, reading, ingesting);
 criterion_main!(benches);
