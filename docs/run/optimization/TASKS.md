@@ -71,8 +71,8 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 
 ### Unit 07: small fixes (`07-small.md`)
 - [x] 07-F1 `lookup_word` through the chains
-- [ ] 07-F2 a reload reads only the new words
-- [ ] 07 docs: decisions 183 and 184
+- [x] 07-F2 a reload reads only the new words
+- [x] 07 docs: decisions 183 and 184
 
 ### Unit 05: cache options (`05-cache.md`)
 - [ ] 05-C1 kinds
@@ -120,6 +120,8 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 04-Z2: NOT KEPT (never committed; fixed alignment): `read/hydrate one random row (cache_bytes 0)` 0.9987, 1.0093; `open_read_only (10 segments)` 0.9974, 0.9893; `open_read_only (100k rows)` 0.9835, 1.0291; `build_indexes` 0.9896, 0.9848. A decompression context costs nothing that shows. Also: zstd gives no bytes and no error for an empty input, where the specification's input matrix said an error.
 - 2026-12-03 04 gate: `just zstd-calls` (compress only, since Z2 is not kept) in `just check`; decisions 176 and 177; DESIGN 16.8; CHANGELOG; CLAUDE.md commands.
 - 2026-12-03 07-F1: KEPT (fixed alignment). New benchmark `search/lookup_word (sealed)` 0.5103, 0.5082 (130 -> 66 ns). `WordTable::lookup` is test-only now.
+- 2026-12-03 07-F2: DONE (no benchmark: its test counts bytes). `a_reader_that_missed_commits_reads_only_the_new_words`: the reload reads exactly `heap_bytes(now) - heap_bytes(at open)` from heap.bin; `heap_records_decode_from_a_committed_length`.
+- 2026-12-03 07 docs: decisions 183 and 184, DESIGN 14.7, CHANGELOG.
 
 ## Deviations
 

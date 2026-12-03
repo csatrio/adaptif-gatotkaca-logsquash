@@ -356,9 +356,16 @@ impl Manifest {
 
 /// Checks the bytes of `heap.bin` ([`StoreFs::read_heap`]) block by block and hands every word to `each` with its ordinal, in
 /// ordinal order. It does no I/O. `each` may have taken words when this fails.
-fn decode_heap(bytes: &[u8], committed_words: u32, mut each: impl FnMut(u32, &str) -> Result<()>) -> Result<()> {
-    let mut ordinal = 0u32;
-    let mut r = Reader::new(&bytes[8..]);
+fn decode_heap(bytes: &[u8], committed_words: u32, each: impl FnMut(u32, &str) -> Result<()>) -> Result<()> {
+    decode_heap_records(&bytes[8..], 0, committed_words, each)
+}
+
+/// [`decode_heap`] for the records of `heap.bin` from a committed length on (`records`, without the magic of the
+/// file): the first word has the ordinal `first`, the last must have `committed_words - 1`. Every commit appends whole
+/// records after the committed length, so the records after the length of one manifest start at its word count.
+fn decode_heap_records(records: &[u8], first: u32, committed_words: u32, mut each: impl FnMut(u32, &str) -> Result<()>) -> Result<()> {
+    let mut ordinal = first;
+    let mut r = Reader::new(records);
     while !r.is_empty() {
         let (comp_len, raw_len, words, checksum) = (r.u32()?, r.u32()?, r.u32()?, r.u64()?);
         let comp = r.take(comp_len as usize)?;
@@ -1472,6 +1479,21 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
             return Err(corrupt());
         }
         Ok(bytes)
+    }
+
+    /// Reads the bytes `from..to` of `heap.bin`, both committed lengths of it (to be decoded with
+    /// [`decode_heap_records`]). The magic of the file is not read again: the open checked it.
+    fn read_heap_tail(&self, path: &Path, from: u64, to: u64) -> Result<Vec<u8>> {
+        let corrupt = || Error::Corrupt("heap file header or length");
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        let file = aw!(self.open(path, OpenMode::Read))?;
+        // the length first: a damaged manifest must not make this allocate more than the file holds
+        if aw!(file.stat())?.len < to {
+            return Err(corrupt());
+        }
+        Ok(aw!(file.read_exact_at(from, vec![0u8; usize::try_from(to - from).map_err(|_| corrupt())?]))?)
     }
 
     /// Reads the committed words of `heap.bin` into `words`, which must be empty, and publishes them: word `i` of the file
@@ -2835,9 +2857,19 @@ impl<F> Shared<F>, async trait SharedAsync {
         let have = self.words.word_count();
         let heap: Option<Vec<Box<str>>> = match &plan {
             Plan::Fresh(_) if have < manifest.heap_words => {
-                let bytes = aw!(self.fs.read_heap(&self.dir.join("heap.bin"), manifest.heap_bytes))?;
+                // Only what the heap gained since the manifest this store has: its length there is the end of a record
+                // and its word count the ordinal of the next (`have` is at least that count). Reading the whole
+                // file would cost every such reload the vocabulary of the folder.
+                let (from, first) = {
+                    let known = self.committed.load();
+                    (known.heap_bytes, known.heap_words)
+                };
+                if manifest.heap_bytes < from || manifest.heap_words < first {
+                    return Err(Error::Corrupt("the manifest lost heap words"));
+                }
+                let bytes = aw!(self.fs.read_heap_tail(&self.dir.join("heap.bin"), from, manifest.heap_bytes))?;
                 let mut tail = Vec::new();
-                decode_heap(&bytes, manifest.heap_words, |ordinal, word| {
+                decode_heap_records(&bytes, first, manifest.heap_words, |ordinal, word| {
                     if ordinal >= have {
                         tail.push(word.into());
                     }
@@ -4604,6 +4636,66 @@ mod tests {
     }
 
     #[test]
+    fn heap_records_decode_from_a_committed_length() {
+        let first = encode_heap_blocks(&["alpha", "beta"], 1 << 20, 3).unwrap();
+        let second = encode_heap_blocks(&["gamma", "delta", "epsilon"], 4, 3).unwrap();
+        let file = [HEAP_MAGIC.as_slice(), &first, &second].concat();
+        let collect = |records: &[u8], from: u32, words: u32| {
+            let mut found = Vec::new();
+            decode_heap_records(records, from, words, |ordinal, word| {
+                found.push((ordinal, word.to_owned()));
+                Ok(())
+            })
+            .map(|()| found)
+        };
+        let whole = collect(&file[8..], 0, 5).unwrap();
+        assert_eq!(whole.len(), 5);
+        // the records after the first commit, numbered from its word count: the same words with the same ordinals
+        assert_eq!(collect(&second, 2, 5).unwrap(), whole[2..]);
+        assert_eq!(collect(&[], 5, 5).unwrap(), []);
+        // a tail that does not start or end where the manifest says is refused
+        assert!(matches!(collect(&second, 1, 5), Err(Error::Corrupt("heap word count"))));
+        assert!(matches!(collect(&second, 2, 4), Err(Error::Corrupt("heap word count"))));
+        assert!(matches!(collect(&second[1..], 2, 5), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn a_reader_that_missed_commits_reads_only_the_new_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let writer = store.create_frame("indexed", search_schema(true)).unwrap();
+        (0..10).for_each(|i| push_search_row(&writer, i));
+        store.commit().unwrap();
+        let fs = TestFs::default();
+        let reader = Store::open_read_only_in(fs.clone(), dir.path(), options()).unwrap();
+        let frame = reader.frame("indexed").unwrap();
+        assert_eq!(frame.len(), 10);
+        let heap_at_open = reader.shared.committed.load().heap_bytes;
+        // two commits with new words while the reader looks at nothing: the epochs that held them are gone
+        for round in 1..3u64 {
+            let text = format!("zebra{round} quagga{round} okapi{round}");
+            writer
+                .push_row(&[Value::I64(1000 + round as i64), Value::Str("INFO"), Value::Str(&text), Value::Str("{}"), Value::Null])
+                .unwrap();
+            store.commit().unwrap();
+        }
+        let before = fs.state.heap_bytes_read.load(Ordering::SeqCst);
+        assert_eq!(before, heap_at_open, "the open read the whole heap");
+        assert_eq!(frame.len(), 12);
+        let heap_now = reader.shared.committed.load().heap_bytes;
+        assert!(heap_now > heap_at_open);
+        for round in 1..3u64 {
+            assert_eq!(frame.count(&Query::new().word(2, &format!("quagga{round}"))).unwrap(), 1);
+            assert!(reader.lookup_word(&format!("okapi{round}")).is_some());
+        }
+        assert_eq!(frame.row(11).unwrap(), writer.row(11).unwrap());
+        // the manifest and the new end of the heap, not the heap from its start
+        let heap_read = fs.state.heap_bytes_read.load(Ordering::SeqCst) - before;
+        assert_eq!(heap_read, heap_now - heap_at_open);
+    }
+
+    #[test]
     fn a_writable_store_never_follows() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::create(dir.path(), options()).unwrap();
@@ -5432,6 +5524,8 @@ mod tests {
     #[derive(Default)]
     struct TestFsState {
         reads: AtomicU64,
+        /// Bytes read from the file `heap.bin` through a blocking handle.
+        heap_bytes_read: AtomicU64,
         writes: AtomicU64,
         /// Paths opened with a mode that creates the file, and the targets of renames.
         made: Mutex<std::collections::BTreeSet<PathBuf>>,
@@ -5510,6 +5604,9 @@ mod tests {
     impl FileHandle for TestFile {
         fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> std::io::Result<Vec<u8>> {
             self.state.reads.fetch_add(1, Ordering::SeqCst);
+            if self.path.file_name().is_some_and(|name| name == "heap.bin") {
+                self.state.heap_bytes_read.fetch_add(buf.len() as u64, Ordering::SeqCst);
+            }
             self.file.read_exact_at(offset, buf)
         }
 

@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   numbers (indexed counts: 0.6).
 - A commit keeps one zstd compressor for the blocks of a segment: at `zstd_level: 3` it takes 0.67 of its time; at
   the default level 19, where the compression itself is the cost, 0.98 to 0.99 (`DESIGN.md` decision 176).
+- A read-only store that fell behind its writer reads only the words added to `heap.bin` since it last looked, not
+  the whole file (`DESIGN.md` decision 184). `Store::lookup_word` of a sealed store is a hash lookup (decision 183).
 - Benchmarks and examples: `examples/readers.rs` (readers alone on a store), `examples/reader_memory.rs`, and new
   groups in `benches/store.rs` (`scan`, a store in 10 segments, the default zstd level).
 
