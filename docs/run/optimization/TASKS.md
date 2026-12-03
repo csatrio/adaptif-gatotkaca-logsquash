@@ -73,6 +73,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - [x] 07-F1 `lookup_word` through the chains
 - [x] 07-F2 a reload reads only the new words
 - [x] 07 docs: decisions 183 and 184
+- [x] 07-F3 `varint::get` is always inlined (found while unit 05 was built; decision 187)
 
 ### Unit 05: cache options (`05-cache.md`)
 - [ ] 05-C1 kinds
@@ -122,6 +123,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03 07-F1: KEPT (fixed alignment). New benchmark `search/lookup_word (sealed)` 0.5103, 0.5082 (130 -> 66 ns). `WordTable::lookup` is test-only now.
 - 2026-12-03 07-F2: DONE (no benchmark: its test counts bytes). `a_reader_that_missed_commits_reads_only_the_new_words`: the reload reads exactly `heap_bytes(now) - heap_bytes(at open)` from heap.bin; `heap_records_decode_from_a_committed_length`.
 - 2026-12-03 07 docs: decisions 183 and 184, DESIGN 14.7, CHANGELOG.
+- 2026-12-03 07-F3: KEPT (fixed alignment). Cause of a 2.6 times slower indexed search in the tree of unit 05: the compiler no longer inlined `varint::get` into `SegmentIndex::postings` (perf: 37% `postings`, 20% `varint::get`). `#[inline]` did not help (1.000, 0.998); `#[inline(always)]` did: with unit 05 `word 'rejected' in msg` 0.3955 (27.7 -> 10.9 us), `equals level = ERROR` 0.3823, `word in JSON 'line'` 0.3838. Without unit 05: `hydrate one random row` 0.8873, 0.9007; `hydrate 100 consecutive rows` 0.8792, 0.8909; `phrase 'in 5'` 0.7969, 0.8113; `word 'rejected'` 1.0025, 1.0001; not on its path: `tokenizer/encode` 1.04, 1.04, `push_row x1000 (in memory)` 1.02, 1.03. `just verify` green. Helper `/tmp/lsq/inl.sh` (the tree without and with `/tmp/lsq/varint.patch`).
 
 ## Deviations
 
@@ -150,3 +152,6 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
   `search/word 'rejected' in msg` measured 1.35 worse for E1 in the normal build (16.3 -> 22.0 us) and 0.9966 with
   fixed alignment; the same benchmark had flipped between 16 and 22 us for code that did not change. The default
   build's figure moves with where the linker puts the code, which a 3% rule cannot live with.
+- 2026-12-03, 07-F3: not in any specification. While C1 to C3 were measured, every indexed search was 2.6 times
+  slower with the default options; the unit 05 code is not on that path. Fixed where the cause is (`varint.rs`),
+  as a commit of its own before unit 05, whose work waited in `git stash` meanwhile.

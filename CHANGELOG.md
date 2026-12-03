@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rows get 1.04 to 1.06 times as many, twice over (two changes).
 - Decoding is faster everywhere: an error value was built and dropped for every decoded word. A single row is read in
   0.63 of the time, and scans take two thirds (`DESIGN.md` decision 185).
+- The read of a variable-length integer is always inlined into the loops that decode with it: a row read takes 0.89
+  and a phrase scan 0.80 of their time, and the speed of an indexed search no longer depends on what the compiler
+  decides for unrelated code (`DESIGN.md` decision 187).
 - Searches that scan are several times faster (`DESIGN.md` decisions 173 to 175): a phrase or single-character search
   takes about a third of its time (57 to 17 ms for 100,000 rows); without index files an equality scan takes 0.41, a
   word scan 0.47 and a case-insensitive word scan 0.20 of what remained after the decoding change.
