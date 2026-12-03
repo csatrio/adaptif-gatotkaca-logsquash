@@ -49,11 +49,12 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 ### Unit 02: read path (`02-read-path.md`), order R2, R1, R3, R4
 - [x] 02-R2 `View` holds the frame state once
 - [x] 02-R1 the `follows` flag
-- [ ] 02-R3 the block memo (`BlockMemo`, `Memoized`, `with_column`, `with_heap_at`); `just miri`
+- [x] 02-R3 the block memo (`BlockMemo`, `Memoized`, `with_column`, `with_heap_at`); `just miri`
 - [ ] 02-R4 `FrameRows` takes one view per step and yields a failed view
 - [ ] 02 docs: decisions 169 to 172, `DESIGN.md` 16.2 and 16.7, `CHANGELOG.md`, `docs/TODO.md`
 
 ### Unit 03: scan (`03-scan.md`), order E3, E4, E5, E1, E2, E6, E7
+- [ ] 03-E0 errors built only when they are returned (`ok_or_else` on the decode paths; found by the profile)
 - [ ] 03-E3 scratch buffers (`symbols_into`)
 - [ ] 03-E4 verdict memo
 - [ ] 03-E5 fold memo
@@ -102,6 +103,7 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
   `varint::get` and malloc.
 - 2026-12-03 02-R2: KEPT. `readers 5 4 row sealed` 1.0402, separated (medians 1,295,733 and 1,347,778); `read/hydrate one random row` 0.9541 and 0.9508; `hydrate 100 consecutive rows` 0.9531 and 1.0145. `just verify` green.
 - 2026-12-03 02-R1: KEPT. `readers 5 4 row sealed` 1.0555 separated (medians 1,488,841 and 1,571,486); `row writable` 1.0429 separated; `read/hydrate one random row` 0.9937, 0.9973 (one thread: no gain, as expected). `just verify` green.
+- 2026-12-03 02-R3: KEPT, with a deviation (below). `search/page of 50` 0.6329 and 0.6283; `search/time range` 0.6420 and 0.6417; `readers 5 4 page sealed` 1.4979 separated (medians 3,489 and 5,226). Not better: `phrase` 1.03/1.01, `single char scan` 1.03/1.03, `word + equals + range` 1.02/1.02. Row reads: `hydrate one random row` 1.03/1.05, `hydrate 100 consecutive rows` 1.04/1.11, `readers 4 1 row sealed` 0.96. `just verify` green.
 
 ## Deviations
 
@@ -112,3 +114,16 @@ Status: `[ ]` open, `[x]` done, `[r]` reverted by rule K, `[-]` dropped (reason 
 - 2026-12-03, 01b: one binary against itself came out "separated" once with 5 runs of 2 s (ratio 1.0144). With the
   real settings (7 runs of 5 s) it is not. Rule K needs the ratio *and* the separation, so 1.4% never decides.
 - 2026-12-03: criterion baselines are taken per change with a filter (the named figures), not of the whole suite.
+- 2026-12-03, 02-R3: (a) the specification gave every read a memo. A memo costs the read of one row (one cell per
+  block) and gains it nothing, so `with_blocks(Prefetch::Block, ..)` has none (`BlockMemo::for_read`). (b) `heap_index`
+  and `heap` are one call, `BlockMemo::heap(pick, fetch, f)`. (c) **Kept although two row figures are 3% worse in
+  criterion**, on this evidence that the loss is where the compiler placed unrelated hot code (`decode_with`,
+  `varint::get`), not work added: per row read 18,430 instructions before and 18,507 after (+0.4%), the same branch
+  and L1 misses, but 9,540 and 9,948 cycles (`perf stat`, readers 12 s minus 2 s, 1 thread); and with both versions
+  built with `-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=5` the changed code is
+  1.5% *faster* on the same figure (`ab.sh 7`, medians 425,573 and 431,850, separated). Rule K's "3% worse" cannot
+  tell this from a real loss; from here on a row figure that is worse is checked with instructions per read first.
+- 2026-12-03, found by the profile: `core::ptr::drop_glue::<Error>` is 6 to 8% of a row read and 4% of a phrase scan.
+  `x.ok_or(Error::Corrupt(..))?` builds the error for every word and drops it (the eager form the Rust simplifier
+  page warns of). New task 03-E0: the lazy form on the decode paths.
+

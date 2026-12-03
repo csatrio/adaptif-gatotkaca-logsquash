@@ -584,6 +584,107 @@ impl<F> SegmentReader<F>, async pub(crate) trait SegmentReaderAsync {
 }
 }
 
+/// The blocks one read has at hand: the last column block it read of each column and the last row-heap block. The
+/// cells of a block that is kept are read without asking the cache of the reader and without touching a reference
+/// count, which every reading thread would otherwise write for every cell.
+///
+/// It belongs to one read on one thread (it holds `Cell`s, so it is not `Sync`), and holds at most `columns + 1`
+/// blocks besides what the cache holds, for as long as the read runs. A kept block is never stale: the blocks of a
+/// segment do not change.
+pub(crate) struct BlockMemo {
+    /// By column: the place (`block * columns + column`) and the data of the block kept for that column.
+    columns: Box<[Kept<ColumnData>]>,
+    /// The number and the bytes of the row-heap block kept.
+    heap: Kept<Vec<u8>>,
+}
+
+/// A place of a [`BlockMemo`]: the number of a block and the block, or nothing yet.
+type Kept<T> = Cell<Option<(usize, Arc<T>)>>;
+
+/// Runs `f` on the block `at`: the one kept in `cell` if it is that block, otherwise the one `fetch` gives, which is
+/// kept from then on. If `fetch` fails, what was kept stays kept.
+///
+/// The entry is taken out of the cell for the call and put back after it: a call that comes from inside `f` finds the
+/// cell empty and fetches, which is correct and only slower, where a `RefCell` would panic.
+fn kept<T, U: ?Sized, R>(cell: &Kept<T>, at: usize, fetch: impl FnOnce() -> Result<Arc<T>>, f: impl FnOnce(&U) -> R) -> Result<R>
+where
+    T: AsRef<U>,
+{
+    let data = match cell.take() {
+        Some((kept, data)) if kept == at => data,
+        other => match fetch() {
+            Ok(data) => data,
+            Err(e) => {
+                cell.set(other);
+                return Err(e);
+            }
+        },
+    };
+    let result = f((*data).as_ref());
+    cell.set(Some((at, data)));
+    Ok(result)
+}
+
+impl AsRef<ColumnData> for ColumnData {
+    fn as_ref(&self) -> &ColumnData {
+        self
+    }
+}
+
+impl BlockMemo {
+    pub(crate) fn new(columns: usize) -> Self {
+        Self { columns: (0..columns).map(|_| Cell::new(None)).collect(), heap: Cell::new(None) }
+    }
+
+    /// The memo of a read of a segment with `columns` columns: none for the read of one row or one value.
+    fn for_read(prefetch: Prefetch, columns: usize) -> Option<Self> {
+        (prefetch != Prefetch::Block).then(|| Self::new(columns))
+    }
+
+    /// Runs `f` on the column block at `at` of `column` (see [`kept`]).
+    fn column<R>(
+        &self,
+        column: usize,
+        at: usize,
+        fetch: impl FnOnce() -> Result<Arc<ColumnData>>,
+        f: impl FnOnce(&ColumnData) -> R,
+    ) -> Result<R> {
+        kept(&self.columns[column], at, fetch, f)
+    }
+
+    /// Runs `f` on the bytes of the row-heap block that `pick` names: `pick` is given the number of the block kept (if
+    /// one is) and answers with the number of the block wanted. The kept block is used if it is that one; otherwise
+    /// `fetch` gives it and it is kept from then on (see [`kept`]).
+    fn heap<R>(
+        &self,
+        pick: impl FnOnce(Option<usize>) -> Result<usize>,
+        fetch: impl FnOnce(usize) -> Result<Arc<Vec<u8>>>,
+        f: impl FnOnce(usize, &[u8]) -> R,
+    ) -> Result<R> {
+        let entry = self.heap.take();
+        let index = match pick(entry.as_ref().map(|(index, _)| *index)) {
+            Ok(index) => index,
+            Err(e) => {
+                self.heap.set(entry);
+                return Err(e);
+            }
+        };
+        let data = match entry {
+            Some((kept, data)) if kept == index => data,
+            other => match fetch(index) {
+                Ok(data) => data,
+                Err(e) => {
+                    self.heap.set(other);
+                    return Err(e);
+                }
+            },
+        };
+        let result = f(index, &data);
+        self.heap.set(Some((index, data)));
+        Ok(result)
+    }
+}
+
 /// The rows of a segment, read from its decoded blocks. Whoever implements it says where the blocks come from; the
 /// reading is written once, here, and does no I/O of its own.
 pub(crate) trait SegmentRows {
@@ -596,16 +697,50 @@ pub(crate) trait SegmentRows {
     /// The bytes of the row-heap block `index` (in range).
     fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>>;
 
-    /// The row-heap block holding `offset`, and the position of `offset` inside it.
-    fn heap_at(&self, offset: u64) -> Result<(Arc<Vec<u8>>, usize)> {
-        let blocks = &self.index().heap_blocks;
-        let i = blocks.partition_point(|(start, _)| *start <= offset).checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?;
-        let block = self.heap_block(i)?;
-        let pos = usize::try_from(offset - blocks[i].0).map_err(|_| Error::Corrupt("row heap offset"))?;
-        if pos > block.len() {
-            return Err(Error::Corrupt("row heap offset"));
+    /// The memo of this read, if it has one. Without one every cell asks [`SegmentRows::column_data`].
+    fn memo(&self) -> Option<&BlockMemo> {
+        None
+    }
+
+    /// Runs `f` on the decoded column block at `at` (`block * columns + column`, in range).
+    fn with_column<R>(&self, at: usize, f: impl FnOnce(&ColumnData) -> R) -> Result<R> {
+        match self.memo() {
+            // a segment that has a column block has a column
+            Some(memo) => memo.column(at % self.index().columns as usize, at, || self.column_data(at), f),
+            None => Ok(f(&*self.column_data(at)?)),
         }
-        Ok((block, pos))
+    }
+
+    /// Runs `f` on the row-heap bytes from `offset` to the end of its block.
+    fn with_heap_at<R>(&self, offset: u64, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        let corrupt = || Error::Corrupt("row heap offset");
+        let blocks = &self.index().heap_blocks;
+        // the last block that starts at or below `offset`
+        let search = || blocks.partition_point(|(start, _)| *start <= offset).checked_sub(1).ok_or_else(corrupt);
+        let read = |i: usize, block: &[u8]| {
+            let pos = usize::try_from(offset - blocks[i].0).map_err(|_| corrupt())?;
+            if pos > block.len() { Err(corrupt()) } else { Ok(f(&block[pos..])) }
+        };
+        match self.memo() {
+            Some(memo) => {
+                // The block that was read last holds most next entries: then there is no search. The test picks the
+                // block the search picks.
+                let pick = |kept: Option<usize>| match kept {
+                    Some(i)
+                        if blocks.get(i).is_some_and(|(start, _)| *start <= offset)
+                            && blocks.get(i + 1).is_none_or(|(next, _)| offset < *next) =>
+                    {
+                        Ok(i)
+                    }
+                    _ => search(),
+                };
+                memo.heap(pick, |i| self.heap_block(i), read)?
+            }
+            None => {
+                let i = search()?;
+                read(i, &self.heap_block(i)?)
+            }
+        }
     }
 
     /// The cell of a row and whether it is null.
@@ -615,15 +750,13 @@ pub(crate) trait SegmentRows {
             return Err(Error::RowOutOfRange);
         }
         let block_rows = u64::from(index.block_rows);
-        let data = self.column_data((row / block_rows) as usize * index.columns as usize + column)?;
         let i = (row % block_rows) as usize;
-        Ok((data.cells[i], data.is_null(i)))
+        self.with_column((row / block_rows) as usize * index.columns as usize + column, |data| (data.cells[i], data.is_null(i)))
     }
 
     /// Calls `f` with the row-heap bytes starting at the entry of a string cell.
     fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let (block, pos) = self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?;
-        f(&block[pos..])
+        self.with_heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?, |tail| f(tail))?
     }
 
     /// Rows whose non-null cell in `column` lies in `lo..=hi`, skipping blocks by their minimum and maximum.
@@ -641,12 +774,13 @@ pub(crate) trait SegmentRows {
             if stats.non_null == 0 || stats.max < lo || stats.min > hi {
                 continue;
             }
-            let data = self.column_data(at)?;
-            for (i, &c) in data.cells.iter().enumerate() {
-                if !data.is_null(i) && (lo..=hi).contains(&c) {
-                    rows.push((block * block_rows) as u32 + i as u32);
+            self.with_column(at, |data| {
+                for (i, &c) in data.cells.iter().enumerate() {
+                    if !data.is_null(i) && (lo..=hi).contains(&c) {
+                        rows.push((block * block_rows) as u32 + i as u32);
+                    }
                 }
-            }
+            })?;
         }
         Ok(rows)
     }
@@ -656,8 +790,8 @@ pub(crate) trait SegmentRows {
         let ty = schema.columns().get(column).ok_or(Error::ColumnOutOfRange)?.ty;
         let (cell, null) = self.cell(row, column)?;
         if ty.is_variable() && !null {
-            let (block, pos) = self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?;
-            decode_value(ty, null, cell, &block[pos..], words)
+            let offset = cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?;
+            self.with_heap_at(offset, |tail| decode_value(ty, null, cell, tail, words))?
         } else {
             decode_value(ty, null, cell, &[], words)
         }
@@ -669,14 +803,64 @@ pub(crate) trait SegmentRows {
         if null {
             return Ok(false);
         }
-        let (block, pos) = self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?)?;
-        crate::tokenizer::decode_with(words, &block[pos..], out)?;
+        let offset = cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?;
+        self.with_heap_at(offset, |tail| crate::tokenizer::decode_with(words, tail, out))??;
         Ok(true)
     }
 
     /// Reads one row.
     fn row(&self, schema: &Schema, words: &Words, row: u64) -> Result<Vec<OwnedValue>> {
         (0..schema.len()).map(|column| self.value(schema, words, row, column)).collect()
+    }
+}
+
+/// The rows of a segment as `with_blocks` hands them to a read on a blocking file system: through a [`BlockMemo`] for a
+/// read that goes over many rows, and straight from the reader for the read of one row or one value, which has one
+/// cell in each block it touches and would only pay for a memo (measured: 5% of a row read).
+pub(crate) struct Memoized<'a, S: SegmentRows> {
+    rows: &'a S,
+    memo: Option<BlockMemo>,
+}
+
+impl<'a, S: SegmentRows> Memoized<'a, S> {
+    pub(crate) fn new(rows: &'a S, prefetch: Prefetch) -> Self {
+        Self { rows, memo: BlockMemo::for_read(prefetch, rows.index().columns as usize) }
+    }
+}
+
+impl<S: SegmentRows> SegmentRows for Memoized<'_, S> {
+    fn index(&self) -> &Index {
+        self.rows.index()
+    }
+
+    fn column_data(&self, at: usize) -> Result<Arc<ColumnData>> {
+        self.rows.column_data(at)
+    }
+
+    fn heap_block(&self, index: usize) -> Result<Arc<Vec<u8>>> {
+        self.rows.heap_block(index)
+    }
+
+    fn memo(&self) -> Option<&BlockMemo> {
+        self.memo.as_ref()
+    }
+}
+
+impl<S: SegmentRows> RowSource for Memoized<'_, S> {
+    fn row_count(&self) -> u64 {
+        self.index().rows
+    }
+
+    fn cell(&self, row: u64, column: usize) -> Result<(u64, bool)> {
+        SegmentRows::cell(self, row, column)
+    }
+
+    fn with_entry(&self, cell: u64, f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        SegmentRows::with_entry(self, cell, f)
+    }
+
+    fn range(&self, column: usize, lo: u64, hi: u64) -> Result<Vec<u32>> {
+        SegmentRows::range(self, column, lo, hi)
     }
 }
 
@@ -737,6 +921,9 @@ pub(crate) struct Pinned<'a, F: FsBase> {
     /// How often the current round was refused a block.
     misses: Cell<u64>,
     prefetch: Prefetch,
+    /// The blocks the read is in: cells of them cost no reference count (the pins stay what holds the blocks). None
+    /// for the read of one row.
+    memo: Option<BlockMemo>,
 }
 
 impl<'a, F: FsBase> Pinned<'a, F> {
@@ -749,6 +936,7 @@ impl<'a, F: FsBase> Pinned<'a, F> {
             missing_heap: reader.heap.iter().map(|_| Cell::new(false)).collect(),
             misses: Cell::new(0),
             prefetch,
+            memo: BlockMemo::for_read(prefetch, reader.index.columns as usize),
         }
     }
 
@@ -789,12 +977,16 @@ impl<F: FsBase> SegmentRows for Pinned<'_, F> {
         self.miss()
     }
 
+    fn memo(&self) -> Option<&BlockMemo> {
+        self.memo.as_ref()
+    }
+
     /// As the provided one, but a query does not end at an entry whose row-heap block is missing: `f` is not called
     /// for it, and the round goes on (see [`Prefetch::Column`]).
     fn with_entry(&self, cell: u64, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let misses = self.misses.get();
-        match self.heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?) {
-            Ok((block, pos)) => f(&block[pos..]),
+        match self.with_heap_at(cell.checked_sub(1).ok_or(Error::Corrupt("row heap offset"))?, |tail| f(tail)) {
+            Ok(result) => result,
             Err(_) if self.prefetch != Prefetch::Block && self.misses.get() != misses => Ok(()),
             Err(e) => Err(e),
         }
@@ -870,8 +1062,8 @@ impl<F: AsyncFileSystem> Pinned<'_, F> {
 impl<F: FileSystem> SegmentReader<F> {
     /// Runs `read` on the rows of the segment. With a blocking file system that is all: `read` reads the blocks it
     /// needs as it goes. The asynchronous version of this function ([`SegmentReaderPinned`]) is where the two differ.
-    pub(crate) fn with_blocks<R>(&self, _prefetch: Prefetch, mut read: impl FnMut(&Self) -> Result<R>) -> Result<R> {
-        read(self)
+    pub(crate) fn with_blocks<R>(&self, prefetch: Prefetch, mut read: impl FnMut(&Memoized<'_, Self>) -> Result<R>) -> Result<R> {
+        read(&Memoized::new(self, prefetch))
     }
 }
 
@@ -1289,6 +1481,102 @@ mod tests {
     /// Files that slots of the pool hold now.
     fn pooled_files(pool: &FilePool<MemFs>) -> usize {
         pool.readers.load().iter().filter_map(Weak::upgrade).filter(|slot| slot.file.is_some()).count()
+    }
+
+    #[test]
+    fn a_memo_fetches_a_block_once_and_keeps_it_after_a_failed_fetch() {
+        let memo = BlockMemo::new(2);
+        let fetched = Cell::new(0);
+        let block = |fill: u64| {
+            fetched.set(fetched.get() + 1);
+            Ok(Arc::new(ColumnData { cells: vec![fill; 4], nulls: None }))
+        };
+        assert_eq!(memo.column(0, 0, || block(7), |data| data.cells[1]).unwrap(), 7);
+        assert_eq!(memo.column(0, 0, || block(8), |data| data.cells[1]).unwrap(), 7, "the kept block, not a new one");
+        assert_eq!(fetched.get(), 1);
+        // another column has its own place; another block of the same column replaces the kept one
+        assert_eq!(memo.column(1, 1, || block(9), |data| data.cells[0]).unwrap(), 9);
+        assert_eq!(memo.column(0, 0, || block(8), |data| data.cells[0]).unwrap(), 7);
+        assert_eq!(fetched.get(), 2);
+        // a fetch that fails loses nothing
+        let failed = memo.column(0, 2, || Err(Error::Corrupt("gone")), |data: &ColumnData| data.cells[0]);
+        assert!(matches!(failed, Err(Error::Corrupt("gone"))));
+        assert_eq!(memo.column(0, 0, || block(8), |data| data.cells[0]).unwrap(), 7);
+        assert_eq!(fetched.get(), 2);
+        assert_eq!(memo.column(0, 2, || block(5), |data| data.cells[0]).unwrap(), 5);
+        assert_eq!(memo.column(0, 0, || block(6), |data| data.cells[0]).unwrap(), 6, "block 0 was replaced by block 2");
+        // a call from inside a call finds the place empty and fetches: no panic, the right block
+        let nested =
+            memo.column(1, 1, || block(1), |outer| outer.cells[0] + memo.column(1, 1, || block(3), |inner| inner.cells[0]).unwrap());
+        assert_eq!(nested.unwrap(), 9 + 3);
+        // the row heap: one place, and its number can be asked for
+        let first = memo.heap(|kept| Ok(kept.unwrap_or(4)), |_| Ok(Arc::new(vec![1, 2, 3])), |index, bytes| (index, bytes.len()));
+        assert_eq!(first.unwrap(), (4, 3));
+        let again = memo.heap(|kept| Ok(kept.unwrap_or(0)), |_| Ok(Arc::new(vec![1])), |index, bytes| (index, bytes.len()));
+        assert_eq!(again.unwrap(), (4, 3), "the kept block was offered and used");
+        let refused = memo.heap(|_| Err(Error::Corrupt("nowhere")), |_| Ok(Arc::new(vec![1])), |_, bytes| bytes.len());
+        assert!(matches!(refused, Err(Error::Corrupt("nowhere"))));
+        let other = memo.heap(|_| Ok(5), |_| Err(Error::Corrupt("gone")), |_, bytes: &[u8]| bytes.len());
+        assert!(matches!(other, Err(Error::Corrupt("gone"))));
+        let kept = memo.heap(|kept| Ok(kept.unwrap_or(0)), |_| Ok(Arc::new(vec![1])), |index, bytes| (index, bytes.len()));
+        assert_eq!(kept.unwrap(), (4, 3), "neither failure lost the kept block");
+        // the read of one row has no memo
+        assert!(BlockMemo::for_read(Prefetch::Block, 2).is_none() && BlockMemo::for_read(Prefetch::Column, 2).is_some());
+    }
+
+    #[test]
+    fn cells_read_through_a_memo_are_those_of_the_blocks() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(4));
+        let reader = bare_reader(&fs, &pool, 1, 3);
+        (0..3).for_each(|at| _ = keep_block(&reader, at));
+        let rows = BARE_ROWS as u64;
+        let order = [0, 1, rows, 0, 2 * rows + 1, rows + 1, 3 * rows - 1, 0];
+        let read = reader
+            .with_blocks(Prefetch::Block, |blocks| order.iter().map(|&row| SegmentRows::cell(blocks, row, 0)).collect::<Result<Vec<_>>>());
+        let expected: Vec<(u64, bool)> = order.iter().map(|&row| (bare_cell((row / rows) as usize), false)).collect();
+        assert_eq!(read.unwrap(), expected);
+        // the memo holds a block for its read only: with the cache emptied, the next read finds nothing
+        reader.columns.iter().for_each(|cell| drop(cell.take()));
+        let missing = reader.with_blocks(Prefetch::Block, |blocks| SegmentRows::cell(blocks, 0, 0));
+        assert!(missing.is_err(), "a bare reader has no file to read the block from");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "real files and zstd (C code): Miri runs neither")]
+    fn a_memo_gives_the_rows_the_reader_gives() {
+        let shared = words();
+        let frame = filled(&shared, 600);
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&frame, dir.path(), 64);
+        // with no cache at all, so that every block a read has comes from its memo or the file
+        for (limit, prefetch) in [(DEFAULT_CACHE_BYTES, Prefetch::Block), (0, Prefetch::Column), (0, Prefetch::Block)] {
+            let reader = SegmentReader::open(&StdFs, &path, 5, &pool()).unwrap().with_cache_limit(limit);
+            let orders: [Vec<u64>; 3] = [(0..600).collect(), (0..600).rev().collect(), (0..300).flat_map(|i| [i, 599 - i]).collect()];
+            for order in &orders {
+                let rows = reader.with_blocks(prefetch, |blocks| {
+                    order.iter().map(|&row| blocks.row(frame.schema(), &shared, row)).collect::<Result<Vec<_>>>()
+                });
+                let expected: Vec<_> = order.iter().map(|&row| frame.row(row).unwrap()).collect();
+                assert_eq!(rows.unwrap(), expected);
+                let texts = reader.with_blocks(prefetch, |blocks| {
+                    let mut texts = Vec::new();
+                    for &row in order {
+                        let mut out = Vec::new();
+                        texts.push(blocks.write_string(&shared, row, 2, &mut out)?.then_some(out));
+                    }
+                    Ok(texts)
+                });
+                let expected: Vec<_> = order.iter().map(|&row| reader.value(frame.schema(), &shared, row, 2).unwrap()).collect();
+                for (text, value) in texts.unwrap().into_iter().zip(expected) {
+                    match value {
+                        OwnedValue::Str(s) => assert_eq!(text.as_deref(), Some(s.as_bytes())),
+                        other => assert_eq!((text, other), (None, OwnedValue::Null)),
+                    }
+                }
+                let range = reader.with_blocks(Prefetch::Column, |blocks| RowSource::range(blocks, 0, 0, 100));
+                assert_eq!(range.unwrap(), SegmentRows::range(&reader, 0, 0, 100).unwrap());
+            }
+        }
     }
 
     #[test]
