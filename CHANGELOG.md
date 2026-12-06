@@ -85,6 +85,10 @@ equality searches 0.10 to 0.14, phrase and single-character scans 0.19 to 0.24, 
   groups in `benches/store.rs` (`scan`, a store in 10 segments, the default zstd level).
 
 - Dependency: `adaptif-gatotkaca-utils` updated from 0.17.0 to 0.18.1 (nothing in this crate had to change: the 0.18 additions, the oneshot, the node pool and `gk_dispatch!`, are not used here).
+- Dependencies: `chrono` is built with `default-features = false, features = ["std"]`: the crate only parses and formats,
+  and uses neither the clock nor the wasm bindings, so `iana-time-zone`, `js-sys`, `wasm-bindgen` and the packages
+  behind them are no longer in its tree. `criterion` (a dev-dependency) is built without its `plotters` feature, so
+  `cargo bench` writes no charts; the figures and `--save-baseline` are unchanged.
 - Documentation: `README.md` ("Benchmarks") and `DESIGN.md` section 16.13 give the speed of 0.4.0 against 0.2.2 on
   Linux x86_64: the full criterion suite, the peak memory of a commit and reads beside a writer (3.95 times as many
   with 8 readers). Four internal speed changes were tried and measured, and none showed a gain that held, so none

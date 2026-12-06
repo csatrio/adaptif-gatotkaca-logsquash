@@ -20,7 +20,7 @@ arc-swap = "1.9"
 base64 = "0.23.1"
 bytes = "1.12.2"
 caseless = "0.2.2"
-chrono = "0.4.45"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 fs4 = "1.1.0"
 memmap2 = { version = "0.9.12", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
@@ -37,7 +37,7 @@ nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 loom = "0.7"
 
 [dev-dependencies]
-criterion = "0.7.0"
+criterion = { version = "0.7.0", default-features = false, features = ["cargo_bench_support", "rayon"] }
 proptest = "1.11.0"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 tempfile = "3.27.0"
