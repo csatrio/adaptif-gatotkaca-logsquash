@@ -7,10 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-03
+## [0.5.0] - 2026-12-07
 
 Faster reads, scans and commits, a choice of what a store keeps in memory, and a folder layout of five files. The
-defaults write the same files as 0.4.0 and keep the same things in memory: folders need nothing. Not yet published.
+defaults write the same files as 0.4.0 and keep the same things in memory: folders need nothing.
 
 ### Summary of the speed (`DESIGN.md` section 16.13)
 
