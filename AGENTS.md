@@ -220,7 +220,7 @@ async fn run(dir: &Path) -> Result<(), Error> {
   named `logsquash-io-<n>` for the whole process, started by the first call). But a call is CPU-bound between its
   awaits (compressing a commit, evaluating a query run on the task that awaits): give a commit a task of its own.
 - **`producers`:** each thread that awaits a store call takes one of the pool's `producers` places and keeps it until
-  the thread ends. A thread that finds none runs its file calls itself and so blocks. Raise it when the program has
+  the thread ends, with about 8 KiB for the calls it has in flight. A thread that finds none runs its file calls itself and so blocks. Raise it when the program has
   more than 32 threads that touch stores (`PoolFs::configure_default` returns `false` and changes nothing if the pool
   was already used). `threads` matters only when many file calls are slow at once (a cold disk).
 - `AsyncFrame` is cheap to clone: keep the `AsyncStore` in your server state and clone the frame per request.

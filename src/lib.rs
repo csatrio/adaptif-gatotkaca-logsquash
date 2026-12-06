@@ -46,8 +46,8 @@ pub(crate) mod pending;
 #[cfg(not(feature = "mmap"))]
 #[path = "pending_stub.rs"]
 pub(crate) mod pending;
-// The loom models (`tests/loom_pool.rs`, built with `--cfg gk_loom` only) reach the completion and the sleepers word
-// through this path. It is no part of the API.
+// The loom model (`tests/loom_pool.rs`, built with `--cfg gk_loom` only) reaches the sleepers word through this path.
+// It is no part of the API.
 #[cfg(gk_loom)]
 #[doc(hidden)]
 pub mod pool;

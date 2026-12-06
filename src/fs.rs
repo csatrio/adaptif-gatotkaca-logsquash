@@ -24,7 +24,7 @@
 
 use crate::error::Result;
 use crate::maybe::io_impl;
-use crate::pool::{Abandoned, BlockingPool, Completer, DEFAULT_PRODUCERS, PoolJob, completion, pool_job_lanes};
+use crate::pool::{BlockingPool, DEFAULT_PRODUCERS, Stopped, pool_calls};
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
@@ -378,55 +378,30 @@ impl FileSystem for StdFs {
 /// Worker threads of the pool that [`PoolFs::default`] uses.
 const DEFAULT_POOL_THREADS: usize = 2;
 
-/// One call of [`StdFs`] or [`StdFile`], with its arguments and the completer of its result: what the pool of a
-/// [`PoolFs`] runs.
-enum FsJob {
-    Open { path: PathBuf, mode: OpenMode, done: Completer<io::Result<StdFile>> },
-    Read { path: PathBuf, done: Completer<io::Result<Vec<u8>>> },
-    Rename { from: PathBuf, to: PathBuf, done: Completer<io::Result<()>> },
-    RemoveFile { path: PathBuf, done: Completer<io::Result<()>> },
-    CreateDirAll { path: PathBuf, done: Completer<io::Result<()>> },
-    ReadDir { dir: PathBuf, done: Completer<io::Result<Vec<OsString>>> },
-    Stat { path: PathBuf, done: Completer<io::Result<Option<FileStat>>> },
-    SyncDir { dir: PathBuf, done: Completer<io::Result<()>> },
-    ReadExactAt { file: Arc<StdFile>, offset: u64, buf: Vec<u8>, done: Completer<io::Result<Vec<u8>>> },
-    WriteAllAt { file: Arc<StdFile>, offset: u64, data: Vec<u8>, done: Completer<io::Result<Vec<u8>>> },
-    FileStat { file: Arc<StdFile>, done: Completer<io::Result<FileStat>> },
-    SetLen { file: Arc<StdFile>, len: u64, done: Completer<io::Result<()>> },
-    SyncAll { file: Arc<StdFile>, done: Completer<io::Result<()>> },
+pool_calls! {
+    /// One call of [`StdFs`] or [`StdFile`], with its arguments: what the pool of a [`PoolFs`] runs. Each is the same
+    /// call as the blocking one, and the pool has an `async` method of the same name for it that returns its result.
+    enum FsCall -> FsReply {
+        Open: fn open(path: PathBuf, mode: OpenMode) -> io::Result<StdFile> => StdFs.open(&path, mode),
+        Read: fn read(path: PathBuf) -> io::Result<Vec<u8>> => StdFs.read(&path),
+        Rename: fn rename(from: PathBuf, to: PathBuf) -> io::Result<()> => StdFs.rename(&from, &to),
+        RemoveFile: fn remove_file(path: PathBuf) -> io::Result<()> => StdFs.remove_file(&path),
+        CreateDirAll: fn create_dir_all(path: PathBuf) -> io::Result<()> => StdFs.create_dir_all(&path),
+        ReadDir: fn read_dir(dir: PathBuf) -> io::Result<Vec<OsString>> => StdFs.read_dir(&dir),
+        Stat: fn stat(path: PathBuf) -> io::Result<Option<FileStat>> => StdFs.stat(&path),
+        SyncDir: fn sync_dir(dir: PathBuf) -> io::Result<()> => StdFs.sync_dir(&dir),
+        ReadExactAt: fn read_exact_at(file: Arc<StdFile>, offset: u64, buf: Vec<u8>) -> io::Result<Vec<u8>> => file.read_exact_at(offset, buf),
+        WriteAllAt: fn write_all_at(file: Arc<StdFile>, offset: u64, data: Vec<u8>) -> io::Result<Vec<u8>> => file.write_all_at(offset, data),
+        FileStat: fn file_stat(file: Arc<StdFile>) -> io::Result<FileStat> => file.stat(),
+        SetLen: fn set_len(file: Arc<StdFile>, len: u64) -> io::Result<()> => file.set_len(len),
+        SyncAll: fn sync_all(file: Arc<StdFile>) -> io::Result<()> => file.sync_all(),
+    }
 }
 
-impl PoolJob for FsJob {
-    fn run(self) {
-        match self {
-            FsJob::Open { path, mode, done } => done.complete(StdFs.open(&path, mode)),
-            FsJob::Read { path, done } => done.complete(StdFs.read(&path)),
-            FsJob::Rename { from, to, done } => done.complete(StdFs.rename(&from, &to)),
-            FsJob::RemoveFile { path, done } => done.complete(StdFs.remove_file(&path)),
-            FsJob::CreateDirAll { path, done } => done.complete(StdFs.create_dir_all(&path)),
-            FsJob::ReadDir { dir, done } => done.complete(StdFs.read_dir(&dir)),
-            FsJob::Stat { path, done } => done.complete(StdFs.stat(&path)),
-            FsJob::SyncDir { dir, done } => done.complete(StdFs.sync_dir(&dir)),
-            FsJob::ReadExactAt { file, offset, buf, done } => done.complete(file.read_exact_at(offset, buf)),
-            FsJob::WriteAllAt { file, offset, data, done } => done.complete(file.write_all_at(offset, data)),
-            FsJob::FileStat { file, done } => done.complete(file.stat()),
-            FsJob::SetLen { file, len, done } => done.complete(file.set_len(len)),
-            FsJob::SyncAll { file, done } => done.complete(file.sync_all()),
-        }
-    }
-
-    pool_job_lanes!(FsJob);
-}
-
-/// Runs the job that `job` makes on `pool` and waits for its result. Nothing is submitted before the first poll.
-async fn run_on<T: Send>(pool: &BlockingPool<FsJob>, job: impl FnOnce(Completer<io::Result<T>>) -> FsJob) -> io::Result<T> {
-    let (done, result) = completion();
-    pool.submit(job(done));
-    match result.await {
-        Ok(result) => result,
-        // the job was dropped without completing: it panicked, which no call of `std::fs` is expected to do
-        Err(Abandoned) => Err(io::Error::other("the I/O worker stopped")),
-    }
+/// The result of a call. A call that got no answer (its worker panicked, which no call of `std::fs` is expected to do)
+/// is an I/O error like any other.
+fn answered<T>(result: std::result::Result<io::Result<T>, Stopped>) -> io::Result<T> {
+    result.unwrap_or_else(|Stopped| Err(io::Error::other("the I/O worker stopped")))
 }
 
 /// The file system of the operating system for asynchronous code: each call runs the same `std::fs` call as [`StdFs`]
@@ -446,7 +421,7 @@ async fn run_on<T: Send>(pool: &BlockingPool<FsJob>, job: impl FnOnce(Completer<
 ///   [`PoolFs::configure_default`] for the pool of the whole process.
 #[derive(Clone, Debug)]
 pub struct PoolFs {
-    pool: BlockingPool<FsJob>,
+    pool: BlockingPool<FsCall>,
 }
 
 /// An open file of [`PoolFs`]. The file closes when this is dropped and the calls already started on it are done.
@@ -454,7 +429,7 @@ pub struct PoolFs {
 pub struct PoolFile {
     /// Shared with the jobs that run on the file.
     file: Arc<StdFile>,
-    pool: BlockingPool<FsJob>,
+    pool: BlockingPool<FsCall>,
 }
 
 /// The size of the pool of a [`PoolFs`].
@@ -483,7 +458,7 @@ impl Default for PoolOptions {
 }
 
 /// The pool that [`PoolFs::default`] uses, made by its first use or by [`PoolFs::configure_default`].
-static DEFAULT_POOL: OnceLock<BlockingPool<FsJob>> = OnceLock::new();
+static DEFAULT_POOL: OnceLock<BlockingPool<FsCall>> = OnceLock::new();
 
 impl PoolFs {
     /// A file system with a pool of its own of `threads` threads (clamped to 1 to 64), and the default number of
@@ -526,70 +501,70 @@ impl FsBase for PoolFs {
 impl AsyncFileSystem for PoolFs {
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<PoolFile> {
         let path = path.to_path_buf();
-        let file = run_on(&self.pool, |done| FsJob::Open { path, mode, done }).await?;
+        let file = answered(self.pool.open(path, mode).await)?;
         Ok(PoolFile { file: Arc::new(file), pool: self.pool.clone() })
     }
 
     async fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         let path = path.to_path_buf();
-        run_on(&self.pool, |done| FsJob::Read { path, done }).await
+        answered(self.pool.read(path).await)
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (from.to_path_buf(), to.to_path_buf());
-        run_on(&self.pool, |done| FsJob::Rename { from, to, done }).await
+        answered(self.pool.rename(from, to).await)
     }
 
     async fn remove_file(&self, path: &Path) -> io::Result<()> {
         let path = path.to_path_buf();
-        run_on(&self.pool, |done| FsJob::RemoveFile { path, done }).await
+        answered(self.pool.remove_file(path).await)
     }
 
     async fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         let path = path.to_path_buf();
-        run_on(&self.pool, |done| FsJob::CreateDirAll { path, done }).await
+        answered(self.pool.create_dir_all(path).await)
     }
 
     async fn read_dir(&self, dir: &Path) -> io::Result<Vec<OsString>> {
         let dir = dir.to_path_buf();
-        run_on(&self.pool, |done| FsJob::ReadDir { dir, done }).await
+        answered(self.pool.read_dir(dir).await)
     }
 
     async fn stat(&self, path: &Path) -> io::Result<Option<FileStat>> {
         let path = path.to_path_buf();
-        run_on(&self.pool, |done| FsJob::Stat { path, done }).await
+        answered(self.pool.stat(path).await)
     }
 
     async fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         let dir = dir.to_path_buf();
-        run_on(&self.pool, |done| FsJob::SyncDir { dir, done }).await
+        answered(self.pool.sync_dir(dir).await)
     }
 }
 
 impl AsyncFileHandle for PoolFile {
     async fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> io::Result<Vec<u8>> {
         let file = self.file.clone();
-        run_on(&self.pool, |done| FsJob::ReadExactAt { file, offset, buf, done }).await
+        answered(self.pool.read_exact_at(file, offset, buf).await)
     }
 
     async fn write_all_at(&self, offset: u64, data: Vec<u8>) -> io::Result<Vec<u8>> {
         let file = self.file.clone();
-        run_on(&self.pool, |done| FsJob::WriteAllAt { file, offset, data, done }).await
+        answered(self.pool.write_all_at(file, offset, data).await)
     }
 
     async fn stat(&self) -> io::Result<FileStat> {
         let file = self.file.clone();
-        run_on(&self.pool, |done| FsJob::FileStat { file, done }).await
+        answered(self.pool.file_stat(file).await)
     }
 
     async fn set_len(&self, len: u64) -> io::Result<()> {
         let file = self.file.clone();
-        run_on(&self.pool, |done| FsJob::SetLen { file, len, done }).await
+        answered(self.pool.set_len(file, len).await)
     }
 
     async fn sync_all(&self) -> io::Result<()> {
         let file = self.file.clone();
-        run_on(&self.pool, |done| FsJob::SyncAll { file, done }).await
+        answered(self.pool.sync_all(file).await)
     }
 }
 

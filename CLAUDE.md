@@ -79,7 +79,7 @@ A design that belongs to the crate goes into `DESIGN.md`.
 - `src/mapped.rs`, `src/filebytes.rs`, `src/pool.rs`: the only modules with `unsafe`.
 - `src/lock.rs`: the writer lock, with separate Unix and Windows paths.
 - `src/fs.rs`: the file system traits (`FileSystem`, `AsyncFileSystem`) and their defaults, `StdFs` and `PoolFs`.
-- `src/pool.rs`: the blocking thread pool behind `PoolFs`, and the completion that carries a job's result to a future.
+- `src/pool.rs`: the blocking thread pool behind `PoolFs`, and `pool_calls!`, the macro that declares its calls (the call is the oneshot node of `adaptif-gatotkaca-utils` that carries its reply back to a future).
 - `src/snapshot.rs`: `Snapshot` and `SnapshotOption`, values read without a lock and replaced whole.
 - `src/gate.rs`: `Gate`, what serializes commits and reloads without a lock.
 - `src/maybe.rs`: `io_impl!`, which makes the blocking and the async version of a function from one body.

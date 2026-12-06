@@ -58,7 +58,7 @@ miri:
     group ingest 4
     echo "miri: every group passed inside its box; $((SECONDS - start)) s in all"
 
-# The models: the pool's completion and wake-up handshake, the gate, the close handshake and the flush condition of
+# The models: the pool's wake-up handshake, the gate, the close handshake and the flush condition of
 # the ingest writer, and a stand-in for the chain protocol of the words. Every test binary runs in a time box of 180 s
 # (`scripts/timebox.sh`); the models take seconds, so a binary that passes the box is a FAILURE: a model that does not
 # end. A lost wake-up or a deadlock in a model is reported by loom itself. The models are built before the first box.

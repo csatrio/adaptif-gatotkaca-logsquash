@@ -74,7 +74,7 @@ This is a library. A server or web app calls it; neither is part of this crate.
   inserts go on while it compresses.
 - **Integrity.** `Store::verify` checks every checksum; corrupt data returns `Error::Corrupt`, never a panic.
 - **Safe Rust.** `#![deny(unsafe_code)]`; `unsafe` is confined to three modules: memory mapping in `filebytes.rs`
-  and `mapped.rs` (feature `mmap`) and the job queue of the thread pool in `pool.rs`, each with the rules that make it
+  and `mapped.rs` (feature `mmap`) and the call queue of the thread pool in `pool.rs`, each with the rules that make it
   sound written at its top. The pool and the other lock-free parts are checked with Miri and with loom models.
 
 ## Quick start
@@ -238,7 +238,7 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
   them; only the file calls go to the pool. Give a commit a task of its own, as a blocking program gives it a thread.
 - **Size the pool for your runtime.** A thread that awaits a file call takes one of the pool's `producers` places
   (32 by default) and keeps it until the thread ends. A thread that finds none runs its file calls itself, which
-  blocks that async thread. If more than 32 threads of your program await store calls, raise it once, before the first
+  blocks that async thread. It also keeps about 8 KiB of memory for the calls it has in flight, until it ends. If more than 32 threads of your program await store calls, raise it once, before the first
   store is opened: `PoolFs::configure_default(PoolOptions { threads: 2, producers: 64 })`, or give a store a pool of
   its own with `AsyncStore::open_in(PoolFs::with_options(..), path, options)`.
 - **Do not drop a commit half way.** The future of `commit`, `commit_if_due`, `commit_if_full` or `seal` that is

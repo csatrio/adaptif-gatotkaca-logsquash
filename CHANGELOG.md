@@ -47,6 +47,11 @@ equality searches 0.10 to 0.14, phrase and single-character scans 0.19 to 0.24, 
 
 ### Changed
 
+- The thread pool of `AsyncStore` (`PoolFs`) allocates nothing per file call once a thread is warm: a call is one node
+  that is the queue's job, the request and the reply (the oneshot and the node pool of `adaptif-gatotkaca-utils`
+  0.18), and its own `Completion` is gone (`DESIGN.md` decision 190). A thread that awaits file calls keeps about 8 KiB
+  for the nodes of its calls until it ends. No speed figure is claimed. A call whose worker panicked still gives the
+  I/O error "the I/O worker stopped".
 - **Breaking for code that passes a `&dyn Splitter`:** the crate uses no `dyn` any more (`DESIGN.md` decision 189).
   `Tokenizer::encode`, `Tokenizer::encode_with` and `split_words` are generic in the splitter (`S: Splitter`), so
   `&DefaultSplitter` and `&JsonEscapeSplitter` work as before, and a trait object does not. `ColumnSplitter` is new: the
