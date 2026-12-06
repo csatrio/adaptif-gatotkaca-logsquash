@@ -11,7 +11,10 @@ use serde_json::{Map, Value as Json};
 use std::path::PathBuf;
 use std::time::Instant;
 
-type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+#[path = "common/failure.rs"]
+mod failure;
+
+type Fallible<T> = Result<T, failure::Failure>;
 
 fn read_lines(files: &[PathBuf]) -> Fallible<Vec<Map<String, Json>>> {
     let mut lines = Vec::new();

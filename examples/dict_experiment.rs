@@ -5,13 +5,16 @@
 //! Builds the row heap of the logs (as the store does), cuts it into blocks of several sizes at entry boundaries and
 //! compares: independent blocks, blocks compressed with a dictionary trained on other blocks, and one big block.
 
-use adaptif_gatotkaca_logsquash::{DefaultSplitter, JsonEscapeSplitter, Splitter, Tokenizer, TokenizerOptions, Words};
+use adaptif_gatotkaca_logsquash::{ColumnSplitter, Tokenizer, TokenizerOptions, Words};
 use bytes::BytesMut;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[path = "common/failure.rs"]
+mod failure;
+
+fn main() -> Result<(), failure::Failure> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(args.get(1).ok_or("usage: dict_experiment <dir> <step> [level]")?);
     let step: usize = args.get(2).map_or(Ok(10), |s| s.parse())?;
@@ -22,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let words = Words::new(64 << 20);
     let tokenizer = Tokenizer::new(words, TokenizerOptions::default());
-    let (plain, json): (&dyn Splitter, &dyn Splitter) = (&DefaultSplitter, &JsonEscapeSplitter);
+    let (plain, json) = (ColumnSplitter::Default, ColumnSplitter::JsonEscape);
     let mut entries: Vec<Vec<u8>> = Vec::new();
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut scratch = BytesMut::new();
@@ -36,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => continue,
                 };
                 scratch.clear();
-                tokenizer.encode(&text, splitter, &mut scratch)?;
+                tokenizer.encode(&text, &splitter, &mut scratch)?;
                 if seen.insert(scratch.to_vec()) {
                     entries.push(scratch.to_vec());
                 }

@@ -4119,7 +4119,7 @@ mod tests {
     // ---- search ----------------------------------------------------------------------------------------------------
 
     use crate::query::{OrderBy, Page};
-    use crate::splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter, split_words};
+    use crate::splitter::{ColumnSplitter, split_words};
 
     fn search_schema(indexed: bool) -> Schema {
         let flag = |c: Column, on: bool, f: fn(Column) -> Column| if on { f(c) } else { c };
@@ -4149,63 +4149,68 @@ mod tests {
         frame.push_values(&[Value::I64(i as i64), Value::Str(&level), Value::Str(&msg), Value::Str(&data), n]).unwrap();
     }
 
-    fn has_word(text: &str, word: &str, ci: bool, splitter: &dyn Splitter) -> bool {
+    fn has_word(text: &str, word: &str, ci: bool, splitter: ColumnSplitter) -> bool {
         let fold = |s: &str| caseless::default_case_fold_str(s);
-        split_words(splitter, text).iter().any(|w| if ci { fold(w) == fold(word) } else { *w == word })
+        split_words(&splitter, text).iter().any(|w| if ci { fold(w) == fold(word) } else { *w == word })
     }
 
-    fn has_phrase(text: &str, phrase: &str, splitter: &dyn Splitter) -> bool {
-        let (hay, needle) = (split_words(splitter, text), split_words(splitter, phrase));
+    fn has_phrase(text: &str, phrase: &str, splitter: ColumnSplitter) -> bool {
+        let (hay, needle) = (split_words(&splitter, text), split_words(&splitter, phrase));
         hay.windows(needle.len()).any(|w| w == needle.as_slice())
     }
 
     /// The queries to try and the ids each must return (computed from the generating rules, not from any index).
     fn cases(rows: u64) -> Vec<(String, Query, Vec<u64>)> {
-        let truth = |pred: &dyn Fn(u64) -> bool| (0..rows).filter(|&i| pred(i)).collect::<Vec<_>>();
+        fn truth(rows: u64, pred: impl Fn(u64) -> bool) -> Vec<u64> {
+            (0..rows).filter(|&i| pred(i)).collect()
+        }
         let msg = |i: u64| texts(i).1;
         let data = |i: u64| texts(i).2;
         let n = |i: u64| if i % 10 == 0 { None } else { Some(((i * 7) % 100) as i64) };
-        let d = &DefaultSplitter as &dyn Splitter;
-        let j = &JsonEscapeSplitter as &dyn Splitter;
+        let (d, j) = (ColumnSplitter::Default, ColumnSplitter::JsonEscape);
         vec![
-            ("word request".into(), Query::new().word(2, "request"), truth(&|_| true)),
-            ("word timeout".into(), Query::new().word(2, "timeout"), truth(&|i| i % 4 == 1)),
-            ("word user3".into(), Query::new().word(2, "user3"), truth(&|i| i % 7 == 3)),
+            ("word request".into(), Query::new().word(2, "request"), truth(rows, |_| true)),
+            ("word timeout".into(), Query::new().word(2, "timeout"), truth(rows, |i| i % 4 == 1)),
+            ("word user3".into(), Query::new().word(2, "user3"), truth(rows, |i| i % 7 == 3)),
             ("word missing".into(), Query::new().word(2, "nonexistent"), vec![]),
-            ("word ci ERROR".into(), Query::new().word_ci(2, "ERROR"), truth(&|i| has_word(&msg(i), "error", true, d))),
-            ("word ci error".into(), Query::new().word_ci(2, "error"), truth(&|i| i % 3 == 2)),
+            ("word ci ERROR".into(), Query::new().word_ci(2, "ERROR"), truth(rows, |i| has_word(&msg(i), "error", true, d))),
+            ("word ci error".into(), Query::new().word_ci(2, "error"), truth(rows, |i| i % 3 == 2)),
             ("word cs error".into(), Query::new().word(2, "error"), vec![]),
             ("word ci missing".into(), Query::new().word_ci(2, "NONEXISTENT"), vec![]),
-            ("single char colon".into(), Query::new().word(2, ":"), truth(&|i| has_word(&msg(i), ":", false, d))),
-            ("single char dot".into(), Query::new().word(2, "."), truth(&|i| i % 4 == 3)),
+            ("single char colon".into(), Query::new().word(2, ":"), truth(rows, |i| has_word(&msg(i), ":", false, d))),
+            ("single char dot".into(), Query::new().word(2, "."), truth(rows, |i| i % 4 == 3)),
             ("single char absent".into(), Query::new().word(2, "x"), vec![]),
-            ("phrase failed: timeout".into(), Query::new().phrase(2, "failed: timeout"), truth(&|i| i % 4 == 1)),
-            ("phrase request 3 for".into(), Query::new().phrase(2, "request 3 for"), truth(&|i| has_phrase(&msg(i), "request 3 for", d))),
+            ("phrase failed: timeout".into(), Query::new().phrase(2, "failed: timeout"), truth(rows, |i| i % 4 == 1)),
+            (
+                "phrase request 3 for".into(),
+                Query::new().phrase(2, "request 3 for"),
+                truth(rows, |i| has_phrase(&msg(i), "request 3 for", d)),
+            ),
             ("phrase wrong order".into(), Query::new().phrase(2, "for request"), vec![]),
             (
                 "phrase json escape".into(),
                 Query::new().phrase(3, "line a\\nline b 2"),
-                truth(&|i| has_phrase(&data(i), "line a\\nline b 2", j)),
+                truth(rows, |i| has_phrase(&data(i), "line a\\nline b 2", j)),
             ),
-            ("json word".into(), Query::new().word(3, "text"), truth(&|_| true)),
-            ("equals level".into(), Query::new().equals(1, Value::Str("WARN")), truth(&|i| i % 3 == 1)),
+            ("json word".into(), Query::new().word(3, "text"), truth(rows, |_| true)),
+            ("equals level".into(), Query::new().equals(1, Value::Str("WARN")), truth(rows, |i| i % 3 == 1)),
             ("equals level missing".into(), Query::new().equals(1, Value::Str("nope")), vec![]),
-            ("equals id".into(), Query::new().equals(0, Value::I64(42)), truth(&|i| i == 42)),
-            ("equals null".into(), Query::new().equals(4, Value::Null), truth(&|i| i % 10 == 0)),
-            ("equals n".into(), Query::new().equals(4, Value::I64(49)), truth(&|i| n(i) == Some(49))),
-            ("range id".into(), Query::new().range(0, Some(Value::I64(10)), Some(Value::I64(19))), truth(&|i| (10..=19).contains(&i))),
-            ("range open".into(), Query::new().range(4, Some(Value::I64(90)), None), truth(&|i| n(i).is_some_and(|v| v >= 90))),
+            ("equals id".into(), Query::new().equals(0, Value::I64(42)), truth(rows, |i| i == 42)),
+            ("equals null".into(), Query::new().equals(4, Value::Null), truth(rows, |i| i % 10 == 0)),
+            ("equals n".into(), Query::new().equals(4, Value::I64(49)), truth(rows, |i| n(i) == Some(49))),
+            ("range id".into(), Query::new().range(0, Some(Value::I64(10)), Some(Value::I64(19))), truth(rows, |i| (10..=19).contains(&i))),
+            ("range open".into(), Query::new().range(4, Some(Value::I64(90)), None), truth(rows, |i| n(i).is_some_and(|v| v >= 90))),
             ("range empty".into(), Query::new().range(0, Some(Value::I64(500)), None), vec![]),
-            ("all rows".into(), Query::new(), truth(&|_| true)),
+            ("all rows".into(), Query::new(), truth(rows, |_| true)),
             (
                 "combo".into(),
                 Query::new().word(2, "timeout").equals(1, Value::Str("WARN")).range(0, Some(Value::I64(20)), Some(Value::I64(80))),
-                truth(&|i| i % 4 == 1 && i % 3 == 1 && (20..=80).contains(&i)),
+                truth(rows, |i| i % 4 == 1 && i % 3 == 1 && (20..=80).contains(&i)),
             ),
             (
                 "combo words".into(),
                 Query::new().word(2, "request").word_ci(2, "WARN").phrase(2, "took 3"),
-                truth(&|i| has_word(&msg(i), "warn", true, d) && has_phrase(&msg(i), "took 3", d)),
+                truth(rows, |i| has_word(&msg(i), "warn", true, d) && has_phrase(&msg(i), "took 3", d)),
             ),
         ]
     }
@@ -4691,7 +4696,7 @@ mod tests {
 
     /// Everything the read API returns for a frame, as text: rows, single values, strings, searches, counts and pages.
     /// `check` runs after every read.
-    fn read_everything(frame: &Frame, check: &dyn Fn()) -> Vec<String> {
+    fn read_everything(frame: &Frame, check: impl Fn()) -> Vec<String> {
         let mut out = Vec::new();
         for row in frame.rows() {
             out.push(format!("{:?}", row.unwrap()));
@@ -4759,7 +4764,7 @@ mod tests {
         assert_eq!(frame.len(), SEGMENTS * ROWS);
         #[cfg(target_os = "linux")]
         assert!(seg_fds(dir.path()) <= LIMIT);
-        let written = read_everything(&frame, &|| bounded(&store));
+        let written = read_everything(&frame, || bounded(&store));
         for row in 0..frame.len() {
             assert_eq!(frame.value(row, 0).unwrap(), OwnedValue::U64(row));
         }
@@ -4768,7 +4773,7 @@ mod tests {
         // the reference: a store that keeps every file open
         let wide = Store::open_read_only(dir.path(), options()).unwrap();
         wide.set_max_open_segments(usize::MAX);
-        let expected = read_everything(&wide.frame("events").unwrap(), &|| {});
+        let expected = read_everything(&wide.frame("events").unwrap(), || {});
         assert_eq!(wide.open_segment_files(), SEGMENTS as usize, "nothing was closed");
         #[cfg(target_os = "linux")]
         assert_eq!(seg_fds(dir.path()), SEGMENTS as usize);
@@ -4779,14 +4784,14 @@ mod tests {
         let narrow = Store::open_read_only(dir.path(), options()).unwrap();
         assert!(narrow.open_segment_files() <= 64);
         narrow.set_max_open_segments(LIMIT);
-        let read = read_everything(&narrow.frame("events").unwrap(), &|| bounded(&narrow));
+        let read = read_everything(&narrow.frame("events").unwrap(), || bounded(&narrow));
         assert_eq!(written, expected);
         assert_eq!(read, expected);
         narrow.verify().unwrap();
         bounded(&narrow);
         narrow.set_max_open_segments(1);
         assert!(narrow.open_segment_files() <= 1);
-        assert_eq!(read_everything(&narrow.frame("events").unwrap(), &|| assert!(narrow.open_segment_files() <= 1)), expected);
+        assert_eq!(read_everything(&narrow.frame("events").unwrap(), || assert!(narrow.open_segment_files() <= 1)), expected);
     }
 
     /// Readers on several threads while another thread pushes and commits, with fewer open files allowed than segments:
@@ -5587,28 +5592,30 @@ mod tests {
         drop((frame, store));
         let good = read_manifest(dir.path()).unwrap();
         let (place, pack) = (good.frames[0].segments[0].place.unwrap(), good.pack.unwrap());
-        let refused = |label: &str, change: &dyn Fn(&mut PackPlace, &mut PackMeta)| {
+        let case = (dir.path().to_path_buf(), good.clone(), place, pack);
+        fn refused(case: &(PathBuf, Manifest, PackPlace, PackMeta), label: &str, change: impl Fn(&mut PackPlace, &mut PackMeta)) {
+            let (dir, good, place, pack) = case;
             let mut manifest = good.clone();
-            let (mut place, mut pack) = (place, pack);
+            let (mut place, mut pack) = (*place, *pack);
             change(&mut place, &mut pack);
             manifest.frames[0].segments[0].place = Some(place);
             manifest.pack = Some(pack);
             let decoded = Manifest::decode(&manifest.encode());
             assert!(matches!(decoded, Err(Error::Corrupt("manifest pack range"))), "{label}: {decoded:?}");
-            std::fs::write(dir.path().join("manifest"), manifest.encode()).unwrap();
-            assert!(matches!(Store::open_read_only(dir.path(), options()), Err(Error::Corrupt("manifest pack range"))), "{label}");
-        };
-        refused("a segment past the committed length", &|place, _| place.segment.len += 1);
-        refused("a segment inside the magic", &|place, _| place.segment.offset = 7);
-        refused("a segment of no bytes", &|place, _| place.segment.len = 0);
-        refused("a segment whose end overflows", &|place, _| place.segment = Part { offset: u64::MAX - 3, len: 8 });
-        refused("an index past the committed length", &|place, pack| place.index.len = pack.indexes_bytes);
-        refused("an index of no bytes at an offset", &|place, _| place.index = Part { offset: 9, len: 0 });
-        refused("an index whose end overflows", &|place, _| place.index = Part { offset: 8, len: u64::MAX });
-        refused("a table past the committed length", &|_, pack| pack.table.offset += 1);
-        refused("a table inside the magic", &|_, pack| pack.table = Part { offset: 0, len: 9 });
-        refused("committed lengths that cut the parts off", &|_, pack| pack.segments_bytes -= 1);
-        refused("a committed length below the magic", &|place, pack| {
+            std::fs::write(dir.join("manifest"), manifest.encode()).unwrap();
+            assert!(matches!(Store::open_read_only(dir, options()), Err(Error::Corrupt("manifest pack range"))), "{label}");
+        }
+        refused(&case, "a segment past the committed length", |place, _| place.segment.len += 1);
+        refused(&case, "a segment inside the magic", |place, _| place.segment.offset = 7);
+        refused(&case, "a segment of no bytes", |place, _| place.segment.len = 0);
+        refused(&case, "a segment whose end overflows", |place, _| place.segment = Part { offset: u64::MAX - 3, len: 8 });
+        refused(&case, "an index past the committed length", |place, pack| place.index.len = pack.indexes_bytes);
+        refused(&case, "an index of no bytes at an offset", |place, _| place.index = Part { offset: 9, len: 0 });
+        refused(&case, "an index whose end overflows", |place, _| place.index = Part { offset: 8, len: u64::MAX });
+        refused(&case, "a table past the committed length", |_, pack| pack.table.offset += 1);
+        refused(&case, "a table inside the magic", |_, pack| pack.table = Part { offset: 0, len: 9 });
+        refused(&case, "committed lengths that cut the parts off", |_, pack| pack.segments_bytes -= 1);
+        refused(&case, "a committed length below the magic", |place, pack| {
             (place.index, pack.table, pack.indexes_bytes) = (Part::NONE, Part::NONE, 7)
         });
 

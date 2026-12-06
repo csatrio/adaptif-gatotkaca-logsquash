@@ -86,6 +86,7 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {
+    // dyn-allowed: the signature of `std::error::Error::source`, which this crate does not choose
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),

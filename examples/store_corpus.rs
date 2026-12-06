@@ -13,7 +13,10 @@ use std::time::Instant;
 /// Columns of the transcripts that hold ISO-8601 timestamps with milliseconds.
 const TIMESTAMPS: [&str; 4] = ["ts", "created_at", "started_at", "ended_at"];
 
-type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+#[path = "common/failure.rs"]
+mod failure;
+
+type Fallible<T> = Result<T, failure::Failure>;
 
 fn for_each_line(files: &[PathBuf], mut f: impl FnMut(Map<String, Json>) -> Fallible<()>) -> Fallible<()> {
     for path in files {

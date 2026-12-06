@@ -381,7 +381,7 @@ that fails on demand.
 no CI jobs) and do not plan any. Before a change to the crate is done, run `just verify` locally. It runs
 `cargo fmt --check`, `cargo clippy --all-targets` and `cargo clippy --no-default-features --all-targets` with warnings
 as errors, the shell lint, two source checks (`just locks`: no lock outside the places the design allows;
-`just unsafe-modules`: `unsafe` only in `mapped.rs`, `filebytes.rs` and `pool.rs`), then `cargo test` and
+`just unsafe-modules`: `unsafe` only in `mapped.rs`, `filebytes.rs` and `pool.rs`; `just no-dyn`: no `dyn`), then `cargo test` and
 `cargo test --no-default-features`. When a lock-free module changes (`pool.rs`, `gate.rs`, `snapshot.rs`, `words.rs`,
 `ingest.rs`, the block cache and the file pool in `segment.rs`), also run `just miri` and `just loom`: each runs its
 groups in a time box of 180 s, and a group that passes its box has failed (a deadlock or a lost wake-up).

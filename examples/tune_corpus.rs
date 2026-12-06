@@ -13,7 +13,10 @@ use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+#[path = "common/failure.rs"]
+mod failure;
+
+type Fallible<T> = Result<T, failure::Failure>;
 
 const TIMESTAMPS: [&str; 4] = ["ts", "created_at", "started_at", "ended_at"];
 

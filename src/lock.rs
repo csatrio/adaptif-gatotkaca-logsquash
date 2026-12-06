@@ -157,13 +157,37 @@ fn unlock_file(file: &File) {
     let _ = fs4::FileExt::unlock(file);
 }
 
+/// What a test does at a point of `try_lock`, to act as another process (or a person) would in that moment.
 #[cfg(test)]
-type Hook = Box<dyn FnMut(&str)>;
+enum Hook {
+    /// At `"before open"`: renames `from` to `to`.
+    RenameBeforeOpen { from: PathBuf, to: PathBuf },
+    /// At `"after open"`: deletes `victim`, once.
+    DeleteAfterOpenOnce { victim: PathBuf, deleted: bool },
+    /// At every `"after open"`: deletes `victim`.
+    DeleteAfterOpenAlways { victim: PathBuf },
+}
+
+#[cfg(test)]
+impl Hook {
+    fn run(&mut self, point: &str) {
+        match self {
+            Hook::RenameBeforeOpen { from, to } if point == "before open" => {
+                let _ = std::fs::rename(from, to);
+            }
+            Hook::DeleteAfterOpenOnce { victim, deleted } if point == "after open" && !*deleted => {
+                std::fs::remove_file(victim).unwrap();
+                *deleted = true;
+            }
+            Hook::DeleteAfterOpenAlways { victim } if point == "after open" => std::fs::remove_file(victim).unwrap(),
+            _ => {}
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
-    /// Called with `"before open"` and `"after open"` while a lock file is being locked, to act as another process (or
-    /// a person) would in that moment.
+    /// Called with `"before open"` and `"after open"` while a lock file is being locked.
     static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -171,10 +195,10 @@ thread_local! {
 fn hook(point: &str) {
     // taken out while it runs, so that it may lock files itself
     let taken = HOOK.with(|hook| hook.borrow_mut().take());
-    if let Some(mut f) = taken {
-        f(point);
+    if let Some(mut h) = taken {
+        h.run(point);
         HOOK.with(|hook| {
-            hook.borrow_mut().get_or_insert(f);
+            hook.borrow_mut().get_or_insert(h);
         });
     }
 }
@@ -428,8 +452,8 @@ mod tests {
         assert_eq!(probe.lock().unwrap().ask(), "free");
     }
 
-    fn with_hook<R>(hook: impl FnMut(&str) + 'static, f: impl FnOnce() -> R) -> R {
-        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    fn with_hook<R>(hook: Hook, f: impl FnOnce() -> R) -> R {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
         let result = f();
         HOOK.with(|slot| *slot.borrow_mut() = None);
         result
@@ -446,15 +470,7 @@ mod tests {
         std::fs::hard_link(&path, &link).unwrap();
         std::fs::write(&other, b"").unwrap();
         // `other` becomes the locked file between the check of the table and the open
-        let (from, to) = (link.clone(), other.clone());
-        let refused = with_hook(
-            move |point| {
-                if point == "before open" {
-                    let _ = std::fs::rename(&from, &to);
-                }
-            },
-            || FileLock::try_lock(&other),
-        );
+        let refused = with_hook(Hook::RenameBeforeOpen { from: link.clone(), to: other.clone() }, || FileLock::try_lock(&other));
         assert!(matches!(refused, Err(Error::Locked)));
         assert_eq!(table().as_ref().unwrap()[&lock.key].unused.len(), 1);
         let mut probe = ChildProcess::spawn("probe", &path);
@@ -472,17 +488,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lock");
         std::fs::write(&path, b"").unwrap();
-        let (victim, mut deleted) = (path.clone(), false);
-        let lock = with_hook(
-            move |point| {
-                if point == "after open" && !deleted {
-                    std::fs::remove_file(&victim).unwrap();
-                    deleted = true;
-                }
-            },
-            || FileLock::try_lock(&path),
-        )
-        .unwrap();
+        let lock = with_hook(Hook::DeleteAfterOpenOnce { victim: path.clone(), deleted: false }, || FileLock::try_lock(&path)).unwrap();
         assert_eq!(key_of_path(&path).unwrap(), lock.key, "the lock is on a file the path does not name");
         let mut probe = ChildProcess::spawn("probe", &path);
         assert_eq!(probe.ask(), "held");
@@ -493,15 +499,7 @@ mod tests {
     fn a_lock_file_that_keeps_being_replaced_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lock");
-        let victim = path.clone();
-        let result = with_hook(
-            move |point| {
-                if point == "after open" {
-                    std::fs::remove_file(&victim).unwrap();
-                }
-            },
-            || FileLock::try_lock(&path),
-        );
+        let result = with_hook(Hook::DeleteAfterOpenAlways { victim: path.clone() }, || FileLock::try_lock(&path));
         assert!(matches!(result, Err(Error::Io(_))));
     }
 

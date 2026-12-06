@@ -68,7 +68,7 @@ A design that belongs to the crate goes into `DESIGN.md`.
 | dataframes, segments, column types, search | `DESIGN.md` section 6 |
 | folder layout, manifest, commits | `DESIGN.md` section 7 |
 | pending rows, live readers, recovery | `DESIGN.md` section 14 |
-| memory use, paged words (version 3, planned) | `DESIGN.md` section 15 |
+| memory use, paged words (version 3, planned; manifest format 4) | `DESIGN.md` section 15 |
 | locks and their order, gates, the writer lock, file systems, async, the pool, the ingest writer | `DESIGN.md` section 16 |
 | size or speed numbers | `DESIGN.md` sections 12 and 13, `README.md` "Benchmarks" |
 | a known crash or hang | `docs/GOTCHAS.md` |
@@ -92,7 +92,7 @@ A design that belongs to the crate goes into `DESIGN.md`.
 - `examples/`: `quickstart.rs`, and the harnesses that measure size and speed on a corpus.
 - `benches/store.rs`: criterion benchmarks on synthetic logs.
 - `scratch/`: the local sample corpus, ignored by git. Never commit it or copy its contents into the repository.
-- `skills/`: vendored skill pages (below). `scripts/`: the format hook, the two source checks of `just check`, the
+- `skills/`: vendored skill pages (below). `scripts/`: the format hook, the source checks of `just check`, the
   time box of `just miri` and `just loom`, and `ab.sh`, which runs two builds of an example alternately to compare
   a figure (`DESIGN.md` decision 168).
   `docs/`: the document index and gotchas.
@@ -104,10 +104,11 @@ A design that belongs to the crate goes into `DESIGN.md`.
 |---|---|
 | List the recipes | `just --list` |
 | Format everything | `just fmt` |
-| Format check, clippy (with and without default features), shell lint, `just locks`, `just unsafe-modules`, `just zstd-calls` | `just check` |
+| Format check, clippy (with and without default features), shell lint, `just locks`, `just unsafe-modules`, `just zstd-calls`, `just no-dyn` | `just check` |
 | No lock outside the places `DESIGN.md` section 16.1 lists | `just locks` |
 | `unsafe` allowed in exactly the three modules | `just unsafe-modules` |
 | No one-shot `zstd::bulk::compress` outside `src/codec.rs` (it makes a context per block) | `just zstd-calls` |
+| No `dyn` in the code, `README.md` or `AGENTS.md` (decision 189) | `just no-dyn` |
 | Tests (with and without default features) | `just test` |
 | **Done gate (run before declaring work finished)** | `just verify` |
 | Benchmarks | `cargo bench` (`-- --quick` for a fast pass) |
@@ -223,6 +224,8 @@ line carries a comment saying why.
   came from when you record them. The method is `DESIGN.md` decision 163 (criterion `--save-baseline`, alternating
   runs, kept at 3% better and none 3% worse). Measure on a quiet machine: the 8-reader contention figure spreads 15 to
   40% from run to run when the machine is busy, so nothing else may run during a measurement.
+- **No `dyn`** (decision 189): use a generic, an enum with a `match` or an enum of the cases. `just no-dyn` checks it; the one
+  exception is a signature the standard library chooses (`Error::source`), marked `// dyn-allowed: <reason>`.
 - **Both feature sets must work.** `mmap` is on by default and the crate must also pass without it; the gate runs both.
 - **`unsafe` stays in `mapped.rs`, `filebytes.rs` and `pool.rs`** (`lib.rs` has `#![deny(unsafe_code)]`;
   `just unsafe-modules` checks it). The rules that make it sound are at the top of `mapped.rs` and of `pool.rs`: keep

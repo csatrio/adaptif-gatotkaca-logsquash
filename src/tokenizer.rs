@@ -108,7 +108,7 @@ impl Tokenizer {
 
     /// Encodes `text` and appends its stream to `out`; the new words of `text` are published. If this fails, no word
     /// of `text` stays in the store.
-    pub fn encode(&self, text: &str, splitter: &dyn Splitter, out: &mut BytesMut) -> Result<()> {
+    pub fn encode<S: Splitter>(&self, text: &str, splitter: &S, out: &mut BytesMut) -> Result<()> {
         let mut words = self.words.writer()?;
         // a failure drops the writer, which discards the words staged so far
         self.encode_with(&mut words, text, splitter, out)?;
@@ -118,7 +118,7 @@ impl Tokenizer {
 
     /// Like [`Tokenizer::encode`] with the writer of the store (which must be this tokenizer's store). New words are
     /// staged: the caller publishes them ([`WordsWriter::publish`]), or discards them on a failure.
-    pub fn encode_with(&self, words: &mut WordsWriter<'_>, text: &str, splitter: &dyn Splitter, out: &mut BytesMut) -> Result<()> {
+    pub fn encode_with<S: Splitter>(&self, words: &mut WordsWriter<'_>, text: &str, splitter: &S, out: &mut BytesMut) -> Result<()> {
         debug_assert!(words.belongs_to(&self.words), "the writer of another word store");
         let opts = &self.options;
         let bytes = text.as_bytes();
@@ -409,13 +409,13 @@ fn try_base64(run: &str, min_entropy: f64) -> Option<(u8, Vec<u8>)> {
         (true, true) => V_B64_URL,
         (true, false) => V_B64_URL_NO_PAD,
     };
-    let engine: &dyn Fn(&str) -> Option<Vec<u8>> = match variant {
-        V_B64_STD => &|s| STANDARD.decode(s).ok(),
-        V_B64_STD_NO_PAD => &|s| STANDARD_NO_PAD.decode(s).ok(),
-        V_B64_URL => &|s| URL_SAFE.decode(s).ok(),
-        _ => &|s| URL_SAFE_NO_PAD.decode(s).ok(),
-    };
-    let raw = engine(run)?;
+    let raw = match variant {
+        V_B64_STD => STANDARD.decode(run),
+        V_B64_STD_NO_PAD => STANDARD_NO_PAD.decode(run),
+        V_B64_URL => URL_SAFE.decode(run),
+        _ => URL_SAFE_NO_PAD.decode(run),
+    }
+    .ok()?;
     let mut again = Vec::with_capacity(run.len());
     render(variant, &raw, &mut again).ok()?;
     (again == run.as_bytes()).then_some((variant, raw))
@@ -452,14 +452,14 @@ mod tests {
         assert!(symbols_into(&[2, 1], &mut buffer).is_err());
     }
     use crate::dictionary::ENTRY_COST_BYTES;
-    use crate::splitter::{DefaultSplitter, JsonEscapeSplitter};
+    use crate::splitter::{ColumnSplitter, DefaultSplitter, JsonEscapeSplitter};
     use proptest::prelude::*;
 
     fn tokenizer(max_entries: usize) -> Tokenizer {
         Tokenizer::new(Words::new(max_entries * ENTRY_COST_BYTES), TokenizerOptions::default())
     }
 
-    fn encode(t: &Tokenizer, text: &str, splitter: &dyn Splitter) -> BytesMut {
+    fn encode<S: Splitter>(t: &Tokenizer, text: &str, splitter: &S) -> BytesMut {
         let mut out = BytesMut::new();
         t.encode(text, splitter, &mut out).unwrap();
         out
@@ -594,8 +594,8 @@ mod tests {
     fn json_escape_splitter_keeps_words_clean() {
         let t = tokenizer(100);
         let text = r#"{"text":"line one\nline two\n\"quoted\" é"}"#;
-        for splitter in [&DefaultSplitter as &dyn Splitter, &JsonEscapeSplitter] {
-            assert_eq!(t.decode_string(&encode(&t, text, splitter)).unwrap(), text);
+        for splitter in [ColumnSplitter::Default, ColumnSplitter::JsonEscape] {
+            assert_eq!(t.decode_string(&encode(&t, text, &splitter)).unwrap(), text);
         }
         let t2 = tokenizer(100);
         encode(&t2, text, &JsonEscapeSplitter);
@@ -642,13 +642,13 @@ mod tests {
         #[test]
         fn encode_decode_round_trips(parts in prop::collection::vec(piece(), 0..12)) {
             let text = parts.concat();
-            for splitter in [&DefaultSplitter as &dyn Splitter, &JsonEscapeSplitter] {
+            for splitter in [ColumnSplitter::Default, ColumnSplitter::JsonEscape] {
                 let t = tokenizer(10_000);
-                let stream = encode(&t, &text, splitter);
+                let stream = encode(&t, &text, &splitter);
                 prop_assert_eq!(t.decode_string(&stream).unwrap(), text.clone());
                 // a second encode of the same text adds no words and gives the same stream
                 let count = word_count(&t);
-                prop_assert_eq!(encode(&t, &text, splitter), stream);
+                prop_assert_eq!(encode(&t, &text, &splitter), stream);
                 prop_assert_eq!(word_count(&t), count);
             }
         }

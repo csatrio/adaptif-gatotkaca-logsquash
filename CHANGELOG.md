@@ -47,6 +47,11 @@ equality searches 0.10 to 0.14, phrase and single-character scans 0.19 to 0.24, 
 
 ### Changed
 
+- **Breaking for code that passes a `&dyn Splitter`:** the crate uses no `dyn` any more (`DESIGN.md` decision 189).
+  `Tokenizer::encode`, `Tokenizer::encode_with` and `split_words` are generic in the splitter (`S: Splitter`), so
+  `&DefaultSplitter` and `&JsonEscapeSplitter` work as before, and a trait object does not. `ColumnSplitter` is new: the
+  splitter of a column, chosen at run time. The examples return a small error type of their own in place of
+  `Box<dyn Error>`, and `just check` runs `just no-dyn`.
 - **Breaking for code that writes out every field of `StoreOptions`:** it needs the new fields `cache` and `layout`
   (or `..StoreOptions::default()`).
 - A block that the index of its segment puts outside the segment is refused with `Error::Corrupt` before it is read.
@@ -74,7 +79,7 @@ equality searches 0.10 to 0.14, phrase and single-character scans 0.19 to 0.24, 
 - Benchmarks and examples: `examples/readers.rs` (readers alone on a store), `examples/reader_memory.rs`, and new
   groups in `benches/store.rs` (`scan`, a store in 10 segments, the default zstd level).
 
-- Dependency: `adaptif-gatotkaca-utils` updated from 0.17.0 to 0.17.1.
+- Dependency: `adaptif-gatotkaca-utils` updated from 0.17.0 to 0.18.1 (nothing in this crate had to change: the 0.18 additions, the oneshot, the node pool and `gk_dispatch!`, are not used here).
 - Documentation: `README.md` ("Benchmarks") and `DESIGN.md` section 16.13 give the speed of 0.4.0 against 0.2.2 on
   Linux x86_64: the full criterion suite, the peak memory of a commit and reads beside a writer (3.95 times as many
   with 8 readers). Four internal speed changes were tried and measured, and none showed a gain that held, so none

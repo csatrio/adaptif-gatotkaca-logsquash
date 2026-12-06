@@ -436,16 +436,18 @@ mod tests {
         assert!(index.has(0, KIND_EQUAL) && index.has(1, KIND_WORD) && index.has(1, KIND_FOLD) && index.has(1, KIND_EQUAL));
         assert!(!index.has(2, KIND_WORD) && !index.has(0, KIND_WORD));
 
-        let expect = |pred: &dyn Fn(i64) -> bool| (0..50i64).filter(|&i| pred(i)).map(|i| i as u32).collect::<Vec<_>>();
+        fn expect(pred: impl Fn(i64) -> bool) -> Vec<u32> {
+            (0..50i64).filter(|&i| pred(i)).map(|i| i as u32).collect()
+        }
         let words = &shared;
         let ordinal = |w: &str| u64::from(words.lookup(w).unwrap());
-        assert_eq!(index.postings(1, KIND_WORD, ordinal("Error")).unwrap().unwrap(), expect(&|i| i % 7 != 0));
-        assert_eq!(index.postings(1, KIND_WORD, ordinal("Module2")).unwrap().unwrap(), expect(&|i| i % 7 != 0 && i % 4 == 2));
-        assert_eq!(index.postings(1, KIND_FOLD, fold_hash("module2")).unwrap().unwrap(), expect(&|i| i % 7 != 0 && i % 4 == 2));
-        assert_eq!(index.postings(1, KIND_FOLD, fold_hash("ERROR")).unwrap().unwrap(), expect(&|i| i % 7 != 0));
-        assert_eq!(index.postings(0, KIND_EQUAL, cell::from_signed(3)).unwrap().unwrap(), expect(&|i| i % 5 == 3));
+        assert_eq!(index.postings(1, KIND_WORD, ordinal("Error")).unwrap().unwrap(), expect(|i| i % 7 != 0));
+        assert_eq!(index.postings(1, KIND_WORD, ordinal("Module2")).unwrap().unwrap(), expect(|i| i % 7 != 0 && i % 4 == 2));
+        assert_eq!(index.postings(1, KIND_FOLD, fold_hash("module2")).unwrap().unwrap(), expect(|i| i % 7 != 0 && i % 4 == 2));
+        assert_eq!(index.postings(1, KIND_FOLD, fold_hash("ERROR")).unwrap().unwrap(), expect(|i| i % 7 != 0));
+        assert_eq!(index.postings(0, KIND_EQUAL, cell::from_signed(3)).unwrap().unwrap(), expect(|i| i % 5 == 3));
         let text_hash = xxh3(b"Error code 1 in Module1", 0);
-        assert_eq!(index.postings(1, KIND_EQUAL, text_hash).unwrap().unwrap(), expect(&|i| i % 7 != 0 && i % 3 == 1 && i % 4 == 1));
+        assert_eq!(index.postings(1, KIND_EQUAL, text_hash).unwrap().unwrap(), expect(|i| i % 7 != 0 && i % 3 == 1 && i % 4 == 1));
         assert_eq!(index.postings(1, KIND_WORD, 999_999).unwrap(), None);
         assert_eq!(index.postings(2, KIND_WORD, 0).unwrap(), None);
     }

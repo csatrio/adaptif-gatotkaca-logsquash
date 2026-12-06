@@ -4,7 +4,7 @@ use crate::cell;
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
 use crate::schema::{Column, Schema};
-use crate::splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter};
+use crate::splitter::ColumnSplitter;
 use crate::sync::Unpoison;
 use crate::tokenizer::{Tokenizer, TokenizerOptions, decode_with};
 use crate::types::{ColumnType, OwnedValue, Value};
@@ -151,8 +151,8 @@ impl RowEncoder {
             (ty, _) if !ty.is_variable() => Ok(Prepared::Cell(cell::encode(ty, &column.name, value)?)),
             (_, Value::Null) => Ok(Prepared::Null),
             (ColumnType::String, Value::Str(text)) => {
-                let splitter: &dyn Splitter = if column.flags.json_escapes { &JsonEscapeSplitter } else { &DefaultSplitter };
-                self.tokenizer.encode_with(words, text, splitter, entries)?;
+                let splitter = ColumnSplitter::new(column.flags.json_escapes);
+                self.tokenizer.encode_with(words, text, &splitter, entries)?;
                 Ok(Prepared::Entry { start, end: entries.len(), dedup: true })
             }
             (ColumnType::Blob, Value::Blob(bytes)) => {

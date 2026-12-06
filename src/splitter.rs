@@ -64,8 +64,42 @@ impl Splitter for JsonEscapeSplitter {
     }
 }
 
+/// The splitter of a column, chosen at run time: [`JsonEscapeSplitter`] for a column with `json_escapes()`, else
+/// [`DefaultSplitter`]. A `match` in place of a trait object, so the calls stay static.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnSplitter {
+    /// [`DefaultSplitter`].
+    #[default]
+    Default,
+    /// [`JsonEscapeSplitter`].
+    JsonEscape,
+}
+
+impl ColumnSplitter {
+    /// `JsonEscape` if `json_escapes` is set, else `Default`.
+    pub fn new(json_escapes: bool) -> Self {
+        if json_escapes { Self::JsonEscape } else { Self::Default }
+    }
+}
+
+impl Splitter for ColumnSplitter {
+    fn word_len(&self, rest: &str) -> usize {
+        match self {
+            Self::Default => DefaultSplitter.word_len(rest),
+            Self::JsonEscape => JsonEscapeSplitter.word_len(rest),
+        }
+    }
+
+    fn id(&self) -> u16 {
+        match self {
+            Self::Default => DefaultSplitter.id(),
+            Self::JsonEscape => JsonEscapeSplitter.id(),
+        }
+    }
+}
+
 /// Splits `text` into its words (used by tests and tools).
-pub fn split_words<'a>(splitter: &dyn Splitter, mut text: &'a str) -> Vec<&'a str> {
+pub fn split_words<'a, S: Splitter>(splitter: &S, mut text: &'a str) -> Vec<&'a str> {
     let mut words = Vec::new();
     while !text.is_empty() {
         let n = splitter.word_len(text);
@@ -106,8 +140,8 @@ mod tests {
     proptest! {
         #[test]
         fn splitting_is_lossless(text in ".{0,300}") {
-            for splitter in [&DefaultSplitter as &dyn Splitter, &JsonEscapeSplitter] {
-                let words = split_words(splitter, &text);
+            for splitter in [ColumnSplitter::Default, ColumnSplitter::JsonEscape] {
+                let words = split_words(&splitter, &text);
                 prop_assert!(words.iter().all(|w| !w.is_empty()));
                 prop_assert_eq!(words.concat(), text.clone());
             }
@@ -117,8 +151,8 @@ mod tests {
         fn lossless_with_escapes_and_long_runs(parts in prop::collection::vec(
             prop_oneof!["[a-zA-Z0-9]{1,100}", r"\\[a-z\\\x22]", r"\\u[0-9a-f]{0,5}", " |,|:|\n|é"], 0..20)) {
             let text = parts.concat();
-            for splitter in [&DefaultSplitter as &dyn Splitter, &JsonEscapeSplitter] {
-                prop_assert_eq!(split_words(splitter, &text).concat(), text.clone());
+            for splitter in [ColumnSplitter::Default, ColumnSplitter::JsonEscape] {
+                prop_assert_eq!(split_words(&splitter, &text).concat(), text.clone());
             }
         }
     }

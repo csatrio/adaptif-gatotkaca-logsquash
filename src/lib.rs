@@ -74,7 +74,7 @@ pub use fs::{
 pub use ingest::{IngestOptions, IngestSender, IngestWriter};
 pub use query::{Filter, OrderBy, Page, PageResult, Query};
 pub use schema::{Column, ColumnFlags, Schema};
-pub use splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter};
+pub use splitter::{ColumnSplitter, DefaultSplitter, JsonEscapeSplitter, Splitter};
 pub use store::{
     AsyncFrame, AsyncFrameRows, AsyncRowIds, AsyncStore, CacheOptions, CommitPolicy, CommitTrigger, Frame, FrameRows, IndexCache,
     IndexReport, PendingMode, RecoveryReport, RowIds, Store, StoreLayout, StoreOptions,

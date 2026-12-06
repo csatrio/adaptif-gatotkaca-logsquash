@@ -7,8 +7,7 @@
 //! `zstd(row heap) + zstd(heap) + 8-byte cells`, the layout planned for the first file format.
 
 use adaptif_gatotkaca_logsquash::{
-    DefaultSplitter, ENTRY_COST_BYTES, Error, JsonEscapeSplitter, Splitter, StreamStats, Tokenizer, TokenizerOptions, Words, analyze,
-    varint,
+    ColumnSplitter, ENTRY_COST_BYTES, Error, StreamStats, Tokenizer, TokenizerOptions, Words, analyze, varint,
 };
 use bytes::BytesMut;
 use serde_json::Value;
@@ -28,7 +27,10 @@ fn heap_bytes(words: &Words) -> Vec<u8> {
     out
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[path = "common/failure.rs"]
+mod failure;
+
+fn main() -> Result<(), failure::Failure> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(args.get(1).ok_or("usage: tokenize_corpus <dir> [step] [zstd level] [dictionary MB]")?);
     let step: usize = args.get(2).map_or(Ok(10), |s| s.parse())?;
@@ -42,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let words = Words::new(dictionary_mb << 20);
     let tokenizer = Tokenizer::new(words.clone(), TokenizerOptions::default());
-    let (plain, json): (&dyn Splitter, &dyn Splitter) = (&DefaultSplitter, &JsonEscapeSplitter);
+    let (plain, json) = (ColumnSplitter::Default, ColumnSplitter::JsonEscape);
 
     let started = Instant::now();
     let (mut raw_bytes, mut rows, mut strings, mut string_bytes) = (0u64, 0u64, 0u64, 0u64);
@@ -66,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => continue,
                 };
                 scratch.clear();
-                match tokenizer.encode(&text, splitter, &mut scratch) {
+                match tokenizer.encode(&text, &splitter, &mut scratch) {
                     Ok(()) => row_streams.push((scratch.to_vec(), text.len())),
                     Err(Error::DictionaryFull) => {
                         full = true;

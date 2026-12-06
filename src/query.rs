@@ -11,7 +11,7 @@ use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
 use crate::index::{KIND_EQUAL, KIND_FOLD, KIND_WORD, SegmentIndex, fold_hash};
 use crate::schema::Schema;
-use crate::splitter::{DefaultSplitter, JsonEscapeSplitter, Splitter, split_words};
+use crate::splitter::{ColumnSplitter, split_words};
 use crate::tokenizer::{Symbol, decode_with, symbols_into};
 use crate::types::{ColumnType, OwnedValue, Value};
 use crate::words::Words;
@@ -248,8 +248,8 @@ pub(crate) enum Prepared {
     },
 }
 
-fn splitter_for(schema: &Schema, column: usize) -> &'static dyn Splitter {
-    if schema.columns()[column].flags.json_escapes { &JsonEscapeSplitter } else { &DefaultSplitter }
+fn splitter_for(schema: &Schema, column: usize) -> ColumnSplitter {
+    ColumnSplitter::new(schema.columns()[column].flags.json_escapes)
 }
 
 fn string_column(schema: &Schema, column: usize) -> Result<()> {
@@ -311,7 +311,7 @@ pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<V
                 }
                 let mut syms = Vec::new();
                 let mut missing = false;
-                for w in split_words(splitter_for(schema, *column), text) {
+                for w in split_words(&splitter_for(schema, *column), text) {
                     let mut chars = w.chars();
                     match (chars.next(), chars.next()) {
                         (Some(c), None) => syms.push(QSym::Char(c)),
@@ -705,28 +705,28 @@ mod tests {
     fn scans_agree_with_a_filter_over_the_decoded_rows() {
         // more rows than the trial of a memo, so that both a memo that stays and one that gives up are used
         let (frame, words) = frame(u64::from(VERDICT_TRIAL) * 2 + 500);
-        let has_word =
-            |value: &OwnedValue, word: &str| text(value).is_some_and(|t| t.split(|c: char| !c.is_alphanumeric()).any(|w| w == word));
-        let has_word_ci = |value: &OwnedValue, word: &str| {
+        fn has_word(value: &OwnedValue, word: &str) -> bool {
+            text(value).is_some_and(|t| t.split(|c: char| !c.is_alphanumeric()).any(|w| w == word))
+        }
+        fn has_word_ci(value: &OwnedValue, word: &str) -> bool {
             text(value).is_some_and(|t| t.split(|c: char| !c.is_alphanumeric()).any(|w| w.to_lowercase() == word.to_lowercase()))
-        };
-        type Check = Box<dyn Fn(&[OwnedValue]) -> bool>;
+        }
+        type Check = fn(&[OwnedValue]) -> bool;
         let cases: Vec<(Query, Check)> = vec![
-            (Query::new().equals(1, Value::Str("warn")), Box::new(|r| text(&r[1]) == Some("warn"))),
-            (Query::new().equals(1, Value::Str("WARN")), Box::new(|_| false)),
-            (Query::new().equals(1, Value::Null), Box::new(|r| r[1] == OwnedValue::Null)),
-            (Query::new().word(1, "Error"), Box::new(move |r| has_word(&r[1], "Error"))),
-            (Query::new().word_ci(1, "ERROR"), Box::new(move |r| has_word_ci(&r[1], "error"))),
-            (Query::new().word_ci(2, "DISK"), Box::new(move |r| has_word_ci(&r[2], "disk"))),
-            (Query::new().word(2, "retry"), Box::new(move |r| has_word(&r[2], "retry"))),
-            (Query::new().word(2, ":"), Box::new(|r| text(&r[2]).is_some_and(|t| t.contains(':')))),
-            (Query::new().word_ci(2, "7"), Box::new(move |r| has_word(&r[2], "7"))),
-            (Query::new().phrase(2, "is full"), Box::new(|r| text(&r[2]).is_some_and(|t| t.contains("is full")))),
-            (Query::new().phrase(2, "took 5 ms"), Box::new(|r| text(&r[2]).is_some_and(|t| t.contains("took 5 ms")))),
-            (
-                Query::new().equals(1, Value::Str("INFO")).word(2, "retry").range(0, Some(Value::U64(100)), Some(Value::U64(5000))),
-                Box::new(move |r| text(&r[1]) == Some("INFO") && has_word(&r[2], "retry") && matches!(r[0], OwnedValue::U64(100..=5000))),
-            ),
+            (Query::new().equals(1, Value::Str("warn")), |r| text(&r[1]) == Some("warn")),
+            (Query::new().equals(1, Value::Str("WARN")), |_| false),
+            (Query::new().equals(1, Value::Null), |r| r[1] == OwnedValue::Null),
+            (Query::new().word(1, "Error"), |r| has_word(&r[1], "Error")),
+            (Query::new().word_ci(1, "ERROR"), |r| has_word_ci(&r[1], "error")),
+            (Query::new().word_ci(2, "DISK"), |r| has_word_ci(&r[2], "disk")),
+            (Query::new().word(2, "retry"), |r| has_word(&r[2], "retry")),
+            (Query::new().word(2, ":"), |r| text(&r[2]).is_some_and(|t| t.contains(':'))),
+            (Query::new().word_ci(2, "7"), |r| has_word(&r[2], "7")),
+            (Query::new().phrase(2, "is full"), |r| text(&r[2]).is_some_and(|t| t.contains("is full"))),
+            (Query::new().phrase(2, "took 5 ms"), |r| text(&r[2]).is_some_and(|t| t.contains("took 5 ms"))),
+            (Query::new().equals(1, Value::Str("INFO")).word(2, "retry").range(0, Some(Value::U64(100)), Some(Value::U64(5000))), |r| {
+                text(&r[1]) == Some("INFO") && has_word(&r[2], "retry") && matches!(r[0], OwnedValue::U64(100..=5000))
+            }),
         ];
         for (query, keep) in &cases {
             let prepared = prepare(query, frame.schema(), &words).unwrap();

@@ -2,7 +2,7 @@
 
 use adaptif_gatotkaca_logsquash::{Column, ColumnType, OrderBy, OwnedValue, Page, Query, Schema, Store, StoreOptions, Value};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), adaptif_gatotkaca_logsquash::Error> {
     let dir = std::env::temp_dir().join("logsquash-quickstart");
     let _ = std::fs::remove_dir_all(&dir);
 

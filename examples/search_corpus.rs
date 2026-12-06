@@ -10,7 +10,10 @@ use serde_json::{Map, Value as Json};
 use std::path::PathBuf;
 use std::time::Instant;
 
-type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+#[path = "common/failure.rs"]
+mod failure;
+
+type Fallible<T> = Result<T, failure::Failure>;
 
 fn for_each_line(files: &[PathBuf], mut f: impl FnMut(Map<String, Json>) -> Fallible<()>) -> Fallible<()> {
     for path in files {
