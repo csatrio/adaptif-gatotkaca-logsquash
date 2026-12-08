@@ -1035,7 +1035,7 @@ Known edge, accepted: on a store already sealed, two simultaneous `commit_if_due
 
 **Compatibility.** A 0.2.2 writer locks the whole file, which covers the byte: 0.2.2 and 0.4.0 writers exclude each other (`lock::tests::a_lock_of_the_whole_file_excludes_the_byte_lock`). Writers of 0.2.1 and older use `flock` and are not excluded on Linux, as before (decision 122).
 
-**Windows** (and any system that is not Unix): `LockFileEx` on the whole file through `fs4`, unlocked before the handle is closed; the table is keyed by the canonical path. Type-checked only on the development machine.
+**Windows** (and any system that is not Unix): `LockFileEx` on the whole file through `fs4`, unlocked before the handle is closed; the table is keyed by the volume serial number and the file index of the handle (`winapi-util`), so the check of K3 (the path still names the locked file) holds there too; other systems that are not Unix key it by the canonical path and cannot tell a replaced file apart. Type-checked only on the development machine.
 
 **Async code** calls `try_lock` inline: a handful of system calls that do not wait.
 

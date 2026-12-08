@@ -21,6 +21,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "winapi-util",
  "xxhash-rust",
  "zstd",
 ]

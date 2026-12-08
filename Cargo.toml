@@ -31,6 +31,10 @@ zstd = "0.14.4"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 
+# The identity of a lock file's handle (volume serial number and file index), without `unsafe` in this crate.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 # The loom model of the blocking pool (`tests/loom_pool.rs`, `just loom`). `gk_loom` is the switch of
 # adaptif-gatotkaca-utils, never `loom` (dependencies react to that one).
 [target.'cfg(gk_loom)'.dependencies]

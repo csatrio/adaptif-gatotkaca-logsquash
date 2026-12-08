@@ -50,12 +50,15 @@ pub(crate) const SHARED_SIZE: u64 = 510;
 /// How many times a lock file that was deleted or replaced while it was being locked is tried again.
 const REPLACED_RETRIES: usize = 3;
 
-/// The identity of a file: device and inode on Unix, the canonical path elsewhere.
+/// The identity of a file: device and inode on Unix, volume serial number and file index on Windows, the canonical
+/// path elsewhere (where a file replaced under the same name is not told apart).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
     #[cfg(unix)]
     Inode(u64, u64),
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    FileId(u64, u64),
+    #[cfg(not(any(unix, windows)))]
     Path(PathBuf),
 }
 
@@ -92,12 +95,29 @@ fn key_of_file(file: &File, _path: &Path) -> std::io::Result<Key> {
     Ok(Key::Inode(meta.dev(), meta.ino()))
 }
 
-#[cfg(not(unix))]
+/// The file the path names now, through a handle of its own. On Windows a lock belongs to the handle it was taken
+/// through, so opening and closing another handle releases nothing (unlike POSIX, see K2). The handle asks for no
+/// access, so it conflicts with no other open.
+#[cfg(windows)]
+fn key_of_path(path: &Path) -> std::io::Result<Key> {
+    use std::os::windows::fs::OpenOptionsExt;
+    key_of_file(&OpenOptions::new().access_mode(0).open(path)?, path)
+}
+
+/// The file the handle is open on, whatever the path names now: a file deleted and created again under the same
+/// name has another index (K3).
+#[cfg(windows)]
+fn key_of_file(file: &File, _path: &Path) -> std::io::Result<Key> {
+    let info = winapi_util::file::information(file)?;
+    Ok(Key::FileId(info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn key_of_path(path: &Path) -> std::io::Result<Key> {
     Ok(Key::Path(std::fs::canonicalize(path)?))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn key_of_file(_file: &File, path: &Path) -> std::io::Result<Key> {
     key_of_path(path)
 }
@@ -161,6 +181,8 @@ fn unlock_file(file: &File) {
 #[cfg(test)]
 enum Hook {
     /// At `"before open"`: renames `from` to `to`.
+    // its one test needs a symbolic link, made on Unix only
+    #[cfg_attr(not(unix), allow(dead_code))]
     RenameBeforeOpen { from: PathBuf, to: PathBuf },
     /// At `"after open"`: deletes `victim`, once.
     DeleteAfterOpenOnce { victim: PathBuf, deleted: bool },

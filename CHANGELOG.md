@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AlreadyExists` at every retry until the store was reopened. The retry now writes over the file.
 - `IngestSender::send` without `bounded` spun forever when the memory for rows on the way could not grow. It now
   returns `Error::Io` of kind `OutOfMemory`, and the row is dropped.
+- Windows: a writer lock was keyed by the path, so a lock taken on a lock file that another process had just
+  deleted and created again was returned as the lock of the path, and two writers could take the same pending files.
+  Locks are now keyed by the file's identity (volume serial number and file index). Type-checked, not run.
 - A commit deleted the pending files of an old epoch whose header it could not open for the moment, so a reader on
   that epoch was not moved on. Those files now stay until the next commit.
 
