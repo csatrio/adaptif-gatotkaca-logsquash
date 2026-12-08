@@ -118,7 +118,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn str(&mut self) -> Result<String> {
-        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| Error::Corrupt("text is not UTF-8"))
+        crate::utf8::string_of(self.bytes()?, "text is not UTF-8")
     }
 
     pub(crate) fn is_empty(&self) -> bool {

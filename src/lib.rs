@@ -62,6 +62,7 @@ pub mod store;
 pub(crate) mod sync;
 pub mod tokenizer;
 pub mod types;
+pub(crate) mod utf8;
 pub mod varint;
 pub mod words;
 

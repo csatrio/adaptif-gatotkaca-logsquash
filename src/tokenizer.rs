@@ -180,15 +180,77 @@ impl Tokenizer {
 
     /// Decodes the stream at the start of `stream` into a `String`.
     pub fn decode_string(&self, stream: &[u8]) -> Result<String> {
-        let mut out = Vec::new();
-        self.decode(stream, &mut out)?;
-        String::from_utf8(out).map_err(|_| Error::Corrupt("decoded text is not UTF-8"))
+        let mut out = String::new();
+        decode_string_with(&self.words, stream, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// Where decoded text goes: bytes (a `BufMut`, which takes them as they are) or a `String` (which takes only text).
+trait TextOut {
+    /// Text known to be valid: a word of the word store, a character.
+    fn push_str(&mut self, text: &str);
+    /// One ASCII byte (of a rendered run).
+    fn push_ascii(&mut self, byte: u8);
+    /// The raw bytes of an opaque run: valid UTF-8 when the crate wrote them, but read from a file.
+    fn push_raw(&mut self, bytes: &[u8]) -> Result<()>;
+}
+
+/// A `BufMut` as a [`TextOut`]: it takes the bytes unchecked, as the byte decoders always did.
+struct ByteOut<'a, B>(&'a mut B);
+
+impl<B: BufMut> TextOut for ByteOut<'_, B> {
+    #[inline]
+    fn push_str(&mut self, text: &str) {
+        self.0.put_slice(text.as_bytes());
+    }
+
+    #[inline]
+    fn push_ascii(&mut self, byte: u8) {
+        self.0.put_u8(byte);
+    }
+
+    #[inline]
+    fn push_raw(&mut self, bytes: &[u8]) -> Result<()> {
+        self.0.put_slice(bytes);
+        Ok(())
+    }
+}
+
+/// A `String` is built from pieces that are text already, so the whole is never checked again: only an opaque run,
+/// whose bytes come from the file, is checked (`crate::utf8`, decision 195).
+impl TextOut for String {
+    #[inline]
+    fn push_str(&mut self, text: &str) {
+        String::push_str(self, text);
+    }
+
+    #[inline]
+    fn push_ascii(&mut self, byte: u8) {
+        debug_assert!(byte.is_ascii());
+        self.push(char::from(byte));
+    }
+
+    #[inline]
+    fn push_raw(&mut self, bytes: &[u8]) -> Result<()> {
+        String::push_str(self, crate::utf8::str_of(bytes, "decoded text is not UTF-8")?);
+        Ok(())
     }
 }
 
 /// Decodes the stream at the start of `stream` with the words of `words`, appends the text to `out` and returns the
 /// number of bytes consumed.
 pub fn decode_with(words: &Words, stream: &[u8], out: &mut impl BufMut) -> Result<usize> {
+    decode_into(words, stream, &mut ByteOut(out))
+}
+
+/// [`decode_with`] into a `String`: the words and characters are text already, so only the opaque runs are checked,
+/// not the whole text. Fails with [`Error::Corrupt`] if an opaque run is not valid UTF-8.
+pub fn decode_string_with(words: &Words, stream: &[u8], out: &mut String) -> Result<usize> {
+    decode_into(words, stream, out)
+}
+
+fn decode_into(words: &Words, stream: &[u8], out: &mut impl TextOut) -> Result<usize> {
     let mut pos = 0;
     let count = varint::get(stream, &mut pos)?;
     for _ in 0..count {
@@ -196,14 +258,14 @@ pub fn decode_with(words: &Words, stream: &[u8], out: &mut impl BufMut) -> Resul
         match value & 3 {
             TAG_WORD => {
                 let ordinal = u32::try_from(value >> 2).map_err(|_| Error::Corrupt("word ordinal out of range"))?;
-                out.put_slice(words.get(ordinal).ok_or_else(|| Error::Corrupt("unknown word ordinal"))?.as_bytes());
+                out.push_str(words.get(ordinal).ok_or_else(|| Error::Corrupt("unknown word ordinal"))?);
             }
             TAG_CHAR => {
                 let code = u32::try_from(value >> 2).ok().and_then(char::from_u32);
                 let c = code.ok_or_else(|| Error::Corrupt("invalid character"))?;
-                out.put_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                out.push_str(c.encode_utf8(&mut [0; 4]));
             }
-            TAG_OPAQUE => out.put_slice(take(stream, &mut pos, value >> 2)?),
+            TAG_OPAQUE => out.push_raw(take(stream, &mut pos, value >> 2)?)?,
             _ => {
                 let variant = ((value >> 2) & 7) as u8;
                 render(variant, take(stream, &mut pos, value >> 5)?, out)?;
@@ -302,19 +364,19 @@ fn take<'a>(stream: &'a [u8], pos: &mut usize, len: u64) -> Result<&'a [u8]> {
 }
 
 /// Writes the original text of a decoded inline run.
-fn render(variant: u8, raw: &[u8], out: &mut impl BufMut) -> Result<()> {
+fn render(variant: u8, raw: &[u8], out: &mut impl TextOut) -> Result<()> {
     match variant {
-        V_B64_STD => out.put_slice(STANDARD.encode(raw).as_bytes()),
-        V_B64_STD_NO_PAD => out.put_slice(STANDARD_NO_PAD.encode(raw).as_bytes()),
-        V_B64_URL => out.put_slice(URL_SAFE.encode(raw).as_bytes()),
-        V_B64_URL_NO_PAD => out.put_slice(URL_SAFE_NO_PAD.encode(raw).as_bytes()),
+        V_B64_STD => out.push_str(&STANDARD.encode(raw)),
+        V_B64_STD_NO_PAD => out.push_str(&STANDARD_NO_PAD.encode(raw)),
+        V_B64_URL => out.push_str(&URL_SAFE.encode(raw)),
+        V_B64_URL_NO_PAD => out.push_str(&URL_SAFE_NO_PAD.encode(raw)),
         V_UUID_LOWER | V_UUID_UPPER => {
             if raw.len() != 16 {
                 return Err(Error::Corrupt("UUID run is not 16 bytes"));
             }
             for (i, byte) in raw.iter().enumerate() {
                 if matches!(i, 4 | 6 | 8 | 10) {
-                    out.put_u8(b'-');
+                    out.push_ascii(b'-');
                 }
                 push_hex(out, *byte, variant == V_UUID_UPPER);
             }
@@ -324,10 +386,10 @@ fn render(variant: u8, raw: &[u8], out: &mut impl BufMut) -> Result<()> {
     Ok(())
 }
 
-fn push_hex(out: &mut impl BufMut, byte: u8, upper: bool) {
+fn push_hex(out: &mut impl TextOut, byte: u8, upper: bool) {
     let digits: &[u8; 16] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
-    out.put_u8(digits[(byte >> 4) as usize]);
-    out.put_u8(digits[(byte & 15) as usize]);
+    out.push_ascii(digits[(byte >> 4) as usize]);
+    out.push_ascii(digits[(byte & 15) as usize]);
 }
 
 fn hex_value(b: u8) -> u8 {
@@ -417,7 +479,7 @@ fn try_base64(run: &str, min_entropy: f64) -> Option<(u8, Vec<u8>)> {
     }
     .ok()?;
     let mut again = Vec::with_capacity(run.len());
-    render(variant, &raw, &mut again).ok()?;
+    render(variant, &raw, &mut ByteOut(&mut again)).ok()?;
     (again == run.as_bytes()).then_some((variant, raw))
 }
 
@@ -622,6 +684,29 @@ mod tests {
         let mut unknown = vec![1];
         varint::put(&mut unknown, 99 << 2); // word ordinal 99 does not exist
         assert!(t.decode_string(&unknown).is_err());
+    }
+
+    /// A `String` is built from checked pieces: an opaque run that is not UTF-8 (damage) fails it, short or long,
+    /// while the byte decoder copies the run as it is. Long text round-trips through both paths alike.
+    #[test]
+    fn a_damaged_opaque_run_fails_the_string_decoder_only() {
+        let t = tokenizer(100);
+        for len in [2usize, 63, 64, 200] {
+            let mut run = vec![b'a'; len];
+            run[len / 2] = 0xff;
+            let mut stream = vec![1];
+            varint::put(&mut stream, (len as u64) << 2 | TAG_OPAQUE);
+            stream.extend_from_slice(&run);
+            assert!(matches!(t.decode_string(&stream), Err(Error::Corrupt(_))), "{len}");
+            let mut bytes = Vec::new();
+            t.decode(&stream, &mut bytes).unwrap();
+            assert_eq!(bytes, run);
+        }
+        let long = format!("{} {} 日本語 {}", "x".repeat(300), "8f14e45fceea167a5a36dedd4bea2543", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let stream = encode(&t, &long, &DefaultSplitter);
+        let mut bytes = Vec::new();
+        t.decode(&stream, &mut bytes).unwrap();
+        assert_eq!((t.decode_string(&stream).unwrap(), bytes), (long.clone(), long.into_bytes()));
     }
 
     fn piece() -> impl Strategy<Value = String> {

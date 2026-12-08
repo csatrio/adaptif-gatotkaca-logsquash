@@ -336,7 +336,7 @@ impl Epoch {
                 let mut pos = 0;
                 let n = varint::get(slice, &mut pos)? as usize;
                 let bytes = pos.checked_add(n).and_then(|end| slice.get(pos..end)).ok_or_else(|| Error::Corrupt("pending word length"))?;
-                let word = std::str::from_utf8(bytes).map_err(|_| Error::Corrupt("pending word is not UTF-8"))?;
+                let word = crate::utf8::str_of(bytes, "pending word is not UTF-8")?;
                 if words.intern(word)? != self.base_words + loaded_words {
                     return Err(Error::Corrupt("pending word ordinal"));
                 }

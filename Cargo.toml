@@ -25,6 +25,7 @@ fs4 = "1.1.0"
 memmap2 = { version = "0.9.12", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
+simdutf8 = "0.1.5"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zstd = "0.14.4"
 

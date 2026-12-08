@@ -83,6 +83,8 @@ A design that belongs to the crate goes into `DESIGN.md`.
 - `src/snapshot.rs`: `Snapshot` and `SnapshotOption`, values read without a lock and replaced whole.
 - `src/gate.rs`: `Gate`, what serializes commits and reloads without a lock.
 - `src/maybe.rs`: `io_impl!`, which makes the blocking and the async version of a function from one body.
+- `src/utf8.rs`: the UTF-8 check of text read from a file (`simdutf8` for long inputs, `std` for short ones); use it,
+  not `std::str::from_utf8`, for bytes from disk (decision 195).
 - `src/words.rs`: `Words`, the word store that is read without a lock, and its one writer.
 - `src/ingest.rs`: `IngestWriter`, a thread that pushes the rows other threads send it.
 - `src/store/async_store.rs`: `AsyncStore` and `AsyncFrame`, the async face of `store.rs`.

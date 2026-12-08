@@ -563,7 +563,7 @@ fn decode_heap_records(records: &[u8], first: u32, committed_words: u32, mut eac
             if ordinal >= committed_words {
                 return Err(Error::Corrupt("heap word count"));
             }
-            each(ordinal, std::str::from_utf8(word).map_err(|_| Error::Corrupt("word is not UTF-8"))?)?;
+            each(ordinal, crate::utf8::str_of(word, "word is not UTF-8")?)?;
             ordinal += 1;
             pos += len;
         }

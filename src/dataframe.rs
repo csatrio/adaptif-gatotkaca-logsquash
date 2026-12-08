@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::schema::{Column, Schema};
 use crate::splitter::ColumnSplitter;
 use crate::sync::Unpoison;
-use crate::tokenizer::{Tokenizer, TokenizerOptions, decode_with};
+use crate::tokenizer::{Tokenizer, TokenizerOptions, decode_string_with, decode_with};
 use crate::types::{ColumnType, OwnedValue, Value};
 use crate::varint;
 use crate::words::{Words, WordsWriter};
@@ -357,9 +357,9 @@ pub(crate) fn decode_value(ty: ColumnType, null: bool, cell: u64, heap_tail: &[u
     }
     match ty {
         ColumnType::String => {
-            let mut text = Vec::new();
-            decode_with(words, heap_tail, &mut text)?;
-            String::from_utf8(text).map(OwnedValue::Str).map_err(|_| Error::Corrupt("string is not UTF-8"))
+            let mut text = String::new();
+            decode_string_with(words, heap_tail, &mut text)?;
+            Ok(OwnedValue::Str(text))
         }
         ColumnType::Blob => {
             let mut pos = 0;

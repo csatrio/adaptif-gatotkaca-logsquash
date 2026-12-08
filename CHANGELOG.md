@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   match each other. The default, `Hash`, answers from the index as before; the check made `word_ci` 55 times and
   `equals` on a text 6 times as slow on the benchmark corpus (`DESIGN.md` decision 193).
 
+- `tokenizer::decode_string_with`: decodes a symbol stream into a `String` without checking the whole text again
+  (only opaque runs, read from the file, are checked, with `simdutf8` when they are long). Reading a row of strings
+  is 3 to 7% faster on the benchmark corpus (`DESIGN.md` decision 195).
+
 ### Changed (breaking)
 
 - `Frame::len`, `is_empty` and `pending_rows`, `Store::pending_rows`, `frame_names`, `lookup_word` and
