@@ -21,6 +21,22 @@ pub(crate) fn str_of<'a>(bytes: &'a [u8], what: &'static str) -> Result<&'a str>
     checked.map_err(|()| Error::Corrupt(what))
 }
 
+/// The most bytes a stored word can take: the splitter ends a word at [`MAX_WORD_CHARS`] characters of at most 4 bytes.
+/// A longer one in a file is damage, and bounding it bounds how far a short symbol stream expands when decoded (each
+/// word symbol of one byte at most this many bytes of text).
+///
+/// [`MAX_WORD_CHARS`]: crate::splitter::MAX_WORD_CHARS
+pub(crate) const MAX_WORD_BYTES: usize = 4 * crate::splitter::MAX_WORD_CHARS;
+
+/// `bytes` as a stored word: text of at most [`MAX_WORD_BYTES`] bytes, or `Error::Corrupt(what)`.
+#[inline]
+pub(crate) fn word_of<'a>(bytes: &'a [u8], what: &'static str) -> Result<&'a str> {
+    if bytes.len() > MAX_WORD_BYTES {
+        return Err(Error::Corrupt(what));
+    }
+    str_of(bytes, what)
+}
+
 /// A copy of `bytes` as a `String`, or `Error::Corrupt(what)` if they are not valid UTF-8. Checked before the copy, so
 /// damaged bytes are not copied.
 #[inline]
@@ -49,5 +65,13 @@ mod tests {
             bad.insert(0, 0xc0); // an overlong start
             assert!(str_of(&bad, "bad").is_err());
         }
+    }
+
+    #[test]
+    fn a_word_is_at_most_the_longest_the_splitter_makes() {
+        let longest = "日".repeat(crate::splitter::MAX_WORD_CHARS); // 3 bytes each
+        assert_eq!(word_of(longest.as_bytes(), "w").unwrap(), longest);
+        assert_eq!(word_of(&[b'a'; MAX_WORD_BYTES], "w").unwrap().len(), MAX_WORD_BYTES);
+        assert!(matches!(word_of(&[b'a'; MAX_WORD_BYTES + 1], "w"), Err(Error::Corrupt("w"))));
     }
 }

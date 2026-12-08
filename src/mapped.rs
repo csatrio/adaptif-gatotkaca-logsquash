@@ -379,7 +379,14 @@ impl Region {
         }
         let mut chunks: Vec<Arc<Chunk>> = current.to_vec();
         while chunks.len() < count {
-            let chunk = self.map_chunk(chunks.len())?;
+            let chunk = match self.map_chunk(chunks.len()) {
+                Ok(chunk) => chunk,
+                // A chunk counted but gone, when the chunks mapped already hold every published byte: the one a writer
+                // reopening after a cut `publish` deletes (see `open`), or one a rollback deleted. It holds nothing
+                // published, so the length is readable without it; a later refresh maps whatever takes its name.
+                Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound && chunks.last().map_or(len == 0, |last| last.end() >= len) => break,
+                Err(e) => return Err(e),
+            };
             let ordered = match chunks.last() {
                 Some(previous) => chunk.start > previous.start && chunk.start <= previous.end(),
                 None => chunk.start == 0,
@@ -818,6 +825,13 @@ mod tests {
         // a reader in the window does not map the chunk that holds nothing published
         let other = reader(dir.path(), SMALL);
         assert_eq!((other.refresh().unwrap(), other.chunk_count()), (published, 1));
+        // nor fails when the reopening writer has deleted it while the count still names it
+        let base = dir.path().join("r");
+        std::fs::copy(chunk_path(&base, 1), dir.path().join("kept")).unwrap();
+        std::fs::remove_file(chunk_path(&base, 1)).unwrap();
+        let late = reader(dir.path(), SMALL);
+        assert_eq!((late.refresh().unwrap(), late.chunk_count()), (published, 1));
+        std::fs::rename(dir.path().join("kept"), chunk_path(&base, 1)).unwrap();
 
         let (region, mut w) = open_writer(&dir.path().join("r"), counters.clone());
         assert_eq!((region.chunk_count(), counters.load(1), w.written_len()), (1, 1, published));

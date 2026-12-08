@@ -204,8 +204,13 @@ impl Epoch {
         Ok((epoch, writer.ok_or_else(|| Error::ReadOnly)?))
     }
 
-    /// Opens epoch `number`; `None` if its header does not exist (never created, or lost with a tmpfs directory). A
-    /// writable open returns the epoch's writer too.
+    /// Opens epoch `number`; `None` if its header does not exist (never created, or lost with a tmpfs directory), or
+    /// if its header or its words are damaged. A writable open returns the epoch's writer too.
+    ///
+    /// The files of an epoch appear whole (each by a rename), so a process that is killed never leaves them damaged. A
+    /// power loss can: they are not synced, while the manifest that names them is. Such an epoch is taken as missing,
+    /// as after a reboot with a tmpfs `pending_dir` (its rows are lost, `RecoveryReport::pending_files_missing`), rather
+    /// than leave a folder that no store can open. A writable open then starts the epoch again, which deletes its files.
     pub(crate) fn open(
         dir: &Path,
         store_id: u128,
@@ -218,12 +223,17 @@ impl Epoch {
         let header = match CounterFile::open(&dir.join(format!("{prefix}.hdr")), writable) {
             Ok(header) => Arc::new(header),
             Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(Error::Corrupt(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
         if header.slots() < HEADER_SLOTS {
-            return Err(Error::Corrupt("epoch header slot count"));
+            return Ok(None);
         }
-        Self::with_header(dir, prefix, number, header, base_words, sizes, writable).map(Some)
+        match Self::with_header(dir, prefix, number, header, base_words, sizes, writable) {
+            Ok(opened) => Ok(Some(opened)),
+            Err(Error::Corrupt(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn with_header(
@@ -336,7 +346,7 @@ impl Epoch {
                 let mut pos = 0;
                 let n = varint::get(slice, &mut pos)? as usize;
                 let bytes = pos.checked_add(n).and_then(|end| slice.get(pos..end)).ok_or_else(|| Error::Corrupt("pending word length"))?;
-                let word = crate::utf8::str_of(bytes, "pending word is not UTF-8")?;
+                let word = crate::utf8::word_of(bytes, "pending word is too long or not UTF-8")?;
                 if words.intern(word)? != self.base_words + loaded_words {
                     return Err(Error::Corrupt("pending word ordinal"));
                 }

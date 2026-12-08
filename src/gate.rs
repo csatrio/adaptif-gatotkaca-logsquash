@@ -53,12 +53,20 @@ impl Waiter {
     }
 }
 
+/// Those that found the gate busy, and how often the list was drained (by a release). A task that polls again while it
+/// is still on the list (no drain since it was put there, and the same waker) is not put there again.
+#[derive(Default)]
+struct Waiters {
+    list: Vec<Waiter>,
+    drains: u64,
+}
+
 /// See the [module documentation](self).
 pub struct Gate {
     busy: AtomicBool,
     /// Those that found the gate busy. Touched only when it is: an uncontended enter and release never push here (the
     /// release still locks the empty list once).
-    waiters: Mutex<Vec<Waiter>>,
+    waiters: Mutex<Waiters>,
     /// A holder left by a panic, or left its work half-done ([`Gate::poison`]). Never cleared.
     panicked: AtomicBool,
 }
@@ -75,14 +83,22 @@ pub struct GateGuard<'a> {
 impl Gate {
     #[cfg(not(gk_loom))]
     pub const fn new() -> Self {
-        Self { busy: AtomicBool::new(false), waiters: Mutex::new(Vec::new()), panicked: AtomicBool::new(false) }
+        Self {
+            busy: AtomicBool::new(false),
+            waiters: Mutex::new(Waiters { list: Vec::new(), drains: 0 }),
+            panicked: AtomicBool::new(false),
+        }
     }
 
     /// Not `const`: loom's types are not made in a constant.
     #[cfg(gk_loom)]
     #[allow(clippy::new_without_default)] // a gate is made by name, as in the build without loom
     pub fn new() -> Self {
-        Self { busy: AtomicBool::new(false), waiters: Mutex::new(Vec::new()), panicked: AtomicBool::new(false) }
+        Self {
+            busy: AtomicBool::new(false),
+            waiters: Mutex::new(Waiters { list: Vec::new(), drains: 0 }),
+            panicked: AtomicBool::new(false),
+        }
     }
 
     /// Whether a thread ever left the gate by a panic: what the gate guards may then be half-changed.
@@ -106,7 +122,11 @@ impl Gate {
     /// either it sees the `false` a release stored (and enters), or it fails and the waiter is on the list before
     /// that release can lock the list to drain it. A panic cannot leave the list half-changed (a `Vec::push`), so a
     /// poisoned list lock is used as it is.
-    fn enter_or_wait(&self, waiter: impl FnOnce() -> Waiter) -> Option<GateGuard<'_>> {
+    ///
+    /// `registered` is where a task is on the list, if it was put there before: the drain count then and its waker. A
+    /// task polled again with no release since (a `select!` that polls all its branches) is still there and is not
+    /// put there again, so the list does not grow with the polls of one waiting task.
+    fn enter_or_wait(&self, waiter: impl FnOnce() -> Waiter, registered: Option<&mut Option<(u64, Waker)>>) -> Option<GateGuard<'_>> {
         if let Some(guard) = self.try_enter() {
             return Some(guard);
         }
@@ -114,14 +134,23 @@ impl Gate {
         if let Some(guard) = self.try_enter() {
             return Some(guard);
         }
-        waiters.push(waiter());
+        let waiter = waiter();
+        if let (Some(registered), Waiter::Task(waker)) = (registered, &waiter) {
+            if let Some((drains, known)) = registered {
+                if *drains == waiters.drains && known.will_wake(waker) {
+                    return None;
+                }
+            }
+            *registered = Some((waiters.drains, waker.clone()));
+        }
+        waiters.list.push(waiter);
         None
     }
 
     /// Enters, parking the thread while another thread or task is inside.
     pub fn enter(&self) -> GateGuard<'_> {
         loop {
-            if let Some(guard) = self.enter_or_wait(|| Waiter::Thread(model::current())) {
+            if let Some(guard) = self.enter_or_wait(|| Waiter::Thread(model::current()), None) {
                 return guard;
             }
             // A wake-up that came before this park leaves its token, so the park returns at once; one that has nothing
@@ -133,19 +162,22 @@ impl Gate {
     /// Enters, waiting as a task while another thread or task is inside. The future holds nothing while it waits:
     /// dropping it is safe (a later release wakes its stale waker once, which is harmless).
     pub fn enter_async(&self) -> impl Future<Output = GateGuard<'_>> {
-        Enter { gate: self }
+        Enter { gate: self, registered: None }
     }
 }
 
 struct Enter<'a> {
     gate: &'a Gate,
+    /// Where this task is on the list of waiters (see `Gate::enter_or_wait`).
+    registered: Option<(u64, Waker)>,
 }
 
 impl<'a> Future for Enter<'a> {
     type Output = GateGuard<'a>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.gate.enter_or_wait(|| Waiter::Task(cx.waker().clone())) {
+        let this = self.get_mut();
+        match this.gate.enter_or_wait(|| Waiter::Task(cx.waker().clone()), Some(&mut this.registered)) {
             Some(guard) => Poll::Ready(guard),
             None => Poll::Pending,
         }
@@ -160,7 +192,11 @@ impl Drop for GateGuard<'_> {
         }
         // `false` first, then the list: see `Gate::enter_or_wait`.
         self.gate.busy.store(false, Ordering::Release);
-        let waiters = std::mem::take(&mut *self.gate.waiters.lock().ignore_poison());
+        let waiters = {
+            let mut waiters = self.gate.waiters.lock().ignore_poison();
+            waiters.drains += 1;
+            std::mem::take(&mut waiters.list)
+        };
         // All of them, outside the list lock: each tries again, one enters and the others wait again.
         waiters.into_iter().for_each(Waiter::wake);
     }
@@ -479,7 +515,7 @@ pub(crate) mod tests {
             };
             join_all(vec![trier, enterer]);
             assert!((8..=16).contains(&entered.load(Ordering::Relaxed)));
-            assert!(gate.waiters.lock().unwrap().is_empty(), "nobody waits at a gate that everyone left");
+            assert!(gate.waiters.lock().unwrap().list.is_empty(), "nobody waits at a gate that everyone left");
         }
     }
 
@@ -511,6 +547,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// A task woken by a release that finds the gate taken again is put back on the list: the drain took it off, and
+    /// staying off would lose its wake-up.
+    #[test]
+    fn a_task_is_put_back_on_the_list_after_each_drain() {
+        let gate = Gate::new();
+        let state = Arc::new(ThreadWaker { thread: std::thread::current(), woken: AtomicBool::new(false) });
+        let waker = Waker::from(state.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut enter = std::pin::pin!(gate.enter_async());
+        let first = gate.try_enter().unwrap();
+        assert!(enter.as_mut().poll(&mut cx).is_pending());
+        drop(first);
+        assert!(state.woken.swap(false, Ordering::AcqRel));
+        let second = gate.try_enter().unwrap(); // someone else got in first
+        assert!(enter.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(gate.waiters.lock().unwrap().list.len(), 1, "back on the list");
+        drop(second);
+        assert!(state.woken.load(Ordering::Acquire), "and woken by the next release");
+        assert!(matches!(enter.as_mut().poll(&mut cx), Poll::Ready(_)));
+    }
+
     #[test]
     fn a_dropped_enter_future_leaves_a_waker_that_harms_nobody() {
         let gate = Gate::new();
@@ -522,13 +579,19 @@ pub(crate) mod tests {
             let enter = gate.enter_async();
             let mut enter = std::pin::pin!(enter);
             assert!(enter.as_mut().poll(&mut cx).is_pending());
-            // polled again while it waits: a second waker of the same task on the list
-            assert!(enter.as_mut().poll(&mut cx).is_pending());
+            // polled again and again while it waits (a `select!`): the task is on the list once
+            for _ in 0..100 {
+                assert!(enter.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(gate.waiters.lock().unwrap().list.len(), 1);
+            // polled with another waker (the task moved): that one is put there too
+            let other = Waker::from(Arc::new(ThreadWaker { thread: std::thread::current(), woken: AtomicBool::new(false) }));
+            assert!(enter.as_mut().poll(&mut Context::from_waker(&other)).is_pending());
         }
-        assert_eq!(gate.waiters.lock().unwrap().len(), 2);
+        assert_eq!(gate.waiters.lock().unwrap().list.len(), 2);
         drop(guard);
         assert!(state.woken.load(Ordering::Acquire), "the release wakes whoever is on the list");
-        assert!(gate.waiters.lock().unwrap().is_empty());
+        assert!(gate.waiters.lock().unwrap().list.is_empty());
         assert!(gate.try_enter().is_some(), "a waiter that went away does not hold the gate");
     }
 

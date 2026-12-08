@@ -563,7 +563,7 @@ fn decode_heap_records(records: &[u8], first: u32, committed_words: u32, mut eac
             if ordinal >= committed_words {
                 return Err(Error::Corrupt("heap word count"));
             }
-            each(ordinal, crate::utf8::str_of(word, "word is not UTF-8")?)?;
+            each(ordinal, crate::utf8::word_of(word, "heap word is too long or not UTF-8")?)?;
             ordinal += 1;
             pos += len;
         }
@@ -1409,8 +1409,11 @@ impl<F> FrameRows<'_, F>, async trait FrameRowsAsync {
                 return None;
             }
         }
+        // The cursor moves after the read: an async `next` dropped while it reads must not lose the row (read futures
+        // may be dropped). A read that fails still moves it on, as before.
+        let item = aw!(self.frame.row(self.next));
         self.next += 1;
-        Some(aw!(self.frame.row(self.next - 1)))
+        Some(item)
     }
 }
 }
@@ -1575,14 +1578,15 @@ fn open_epochs(pdir: &Path, manifest: &Manifest, options: &StoreOptions, words: 
     }
     let sizes = options.chunk_sizes();
     let id = manifest.store_id;
-    let Some((base, base_writer)) = Epoch::open(pdir, id, manifest.epoch, manifest.heap_words, sizes, writable)? else {
+    let open = |number, base_words| Epoch::open(pdir, id, number, base_words, sizes, writable);
+    let Some((base, base_writer)) = open(manifest.epoch, manifest.heap_words)? else {
         return Ok(OpenedEpochs { missing: true, ..OpenedEpochs::default() });
     };
     base.load_words(&mut words.writer()?)?;
     let next = base.next();
     if next != 0 && base.superseded_by() == 0 {
         let split = (words.word_count(), words.byte_len());
-        let live = match Epoch::open(pdir, id, next, split.0, sizes, writable)? {
+        let live = match open(next, split.0)? {
             Some(live) => Some(live),
             // deleted by hand: the frozen epoch must not take rows again
             None if writable => Some(Epoch::create(pdir, id, next, split.0, sizes).map(|(epoch, writer)| (epoch, Some(writer)))?),
@@ -1760,7 +1764,10 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
     fn load_heap(&self, path: &Path, committed_bytes: u64, committed_words: u32, words: &Words) -> Result<()> {
         let bytes = aw!(self.read_heap(path, committed_bytes))?;
         let mut words = words.writer()?;
-        words.reserve(committed_words);
+        // Room up front, so the table is not rebuilt on the way; bounded by the bytes read, since `committed_words`
+        // comes from the manifest and is checked only as the words are decoded (a damaged count would reserve
+        // gigabytes first). Words that compress below a byte each just grow the table as they come.
+        words.reserve(committed_words.min(u32::try_from(bytes.len()).unwrap_or(u32::MAX)));
         decode_heap(&bytes, committed_words, |ordinal, word| {
             // a word that is in the file twice gets its first ordinal back
             if words.intern(word)? != ordinal {
@@ -2169,6 +2176,15 @@ impl<F> Store<F>, async trait StoreAsync {
         let mut manifest = manifest;
         let writable = lock.is_some();
         if writable && manifest.sealed {
+            // A seal killed after its manifest, or one whose deletions failed (Windows, while a reader mapped the
+            // files), leaves the epoch of its last pending rows: no commit and no writable open comes after a seal to
+            // remove it, and a reader still on it would never move on. This open holds the writer lock, so it marks
+            // the epoch sealed and removes it. Only from the folder itself: a shared `pending_dir` may hold the files of
+            // a copy with the same store id, which only a claim of the directory tells apart.
+            if manifest.store_id != 0 && manifest.pending_dir.is_empty() {
+                // best effort: what cannot be removed now (a reader maps it) is tried at the next such open
+                let _ = remove_other_epochs(dir, manifest.store_id, &[], SEALED);
+            }
             return Err(Error::ReadOnly);
         }
         if writable {
@@ -7547,6 +7563,98 @@ mod tests {
         assert_eq!(frame.all_rows()[..50], expected[..]);
         block_on(reopened.commit()).0.unwrap();
         block_on(reopened.verify()).0.unwrap();
+    }
+
+    /// A power loss can leave an epoch's files damaged while the synced manifest names them (they are not synced). The
+    /// folder still opens, for writing and reading: the epoch counts as missing, its pending rows are lost and reported,
+    /// and the committed rows are all there.
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn a_damaged_epoch_header_counts_as_missing_pending_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..10).for_each(|id| _ = push(&frame, id));
+        store.commit().unwrap();
+        (10..15).for_each(|id| _ = push(&frame, id));
+        drop((frame, store));
+        let headers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "hdr"))
+            .collect();
+        assert_eq!(headers.len(), 1, "{headers:?}");
+        // what delayed allocation can leave after a power loss: the page, zeroed
+        std::fs::write(&headers[0], vec![0u8; 4096]).unwrap();
+
+        let reader = Store::open_read_only(dir.path(), options()).unwrap();
+        assert_eq!(reader.frame("logs").unwrap().len().unwrap(), 10);
+        drop(reader);
+        let store = Store::open(dir.path(), options()).unwrap();
+        assert!(store.recovery().pending_files_missing);
+        let frame = store.frame("logs").unwrap();
+        assert_eq!(frame.len().unwrap(), 10, "the committed rows, not the lost pending ones");
+        assert_eq!(push(&frame, 10), 10);
+        store.commit().unwrap();
+        store.verify().unwrap();
+    }
+
+    /// A seal that was killed after its manifest leaves the epoch of its last pending rows. A writable open of the
+    /// sealed folder still refuses with `ReadOnly`, and removes those files on the way.
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn opening_a_sealed_folder_for_writing_removes_a_leftover_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = |dir: &Path| -> Vec<PathBuf> {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("p-"))
+                .collect();
+            files.sort();
+            files
+        };
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..5).for_each(|id| _ = push(&frame, id));
+        let aside = tempfile::tempdir().unwrap();
+        let before = pending(dir.path());
+        assert!(!before.is_empty());
+        for file in &before {
+            std::fs::copy(file, aside.path().join(file.file_name().unwrap())).unwrap();
+        }
+        store.seal().unwrap();
+        drop((frame, store));
+        assert!(pending(dir.path()).is_empty(), "the seal removed them");
+        // as if the seal had been killed between its manifest and the removal
+        for file in &before {
+            std::fs::copy(aside.path().join(file.file_name().unwrap()), file).unwrap();
+        }
+        assert!(matches!(Store::open(dir.path(), options()), Err(Error::ReadOnly)));
+        assert!(pending(dir.path()).is_empty(), "{:?}", pending(dir.path()));
+        assert_eq!(Store::open_read_only(dir.path(), options()).unwrap().frame("logs").unwrap().len().unwrap(), 5);
+    }
+
+    /// Read futures may be dropped: a `next` of the rows dropped while it reads a block loses no row.
+    #[test]
+    fn a_dropped_next_of_the_rows_loses_no_row() {
+        use std::task::{Context, Waker};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let writer = store.create_frame("logs", schema()).unwrap();
+        (0..5).for_each(|id| _ = push(&writer, id));
+        store.commit().unwrap();
+        drop((writer, store));
+        // a pool of its own and a fresh reader: the first row's block is not cached, so `next` awaits a file call
+        let reader = block_on(AsyncStore::open_read_only_in(PoolFs::with_threads(1), dir.path(), options())).0.unwrap();
+        let frame = block_on(reader.frame("logs")).0.unwrap();
+        let mut rows = frame.rows();
+        {
+            let mut next = std::pin::pin!(rows.next());
+            assert!(next.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending(), "the block is read on the pool");
+        }
+        let ids: Vec<OwnedValue> = std::iter::from_fn(|| block_on(rows.next()).0).map(|row| row.unwrap()[0].clone()).collect();
+        assert_eq!(ids, (0..5).map(OwnedValue::U64).collect::<Vec<_>>());
     }
 
     /// A `create_frame` whose future is dropped while it writes the manifest may leave the dataframe on disk and not in

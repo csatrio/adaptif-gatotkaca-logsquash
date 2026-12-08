@@ -244,7 +244,8 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
 - **Do not drop a commit half way.** The future of `commit`, `commit_if_due`, `commit_if_full`, `seal` or
   `create_frame` that is dropped while it writes (a timeout, a `select`) leaves the store unable to commit: later
   commits, seals and `create_frame` fail with `Error::Corrupt` until the store is opened again, which finishes the commit. Rows stay
-  readable and `push_row` goes on meanwhile, and with `PendingMode::Mapped` no row is lost. Futures of reads can be
+  readable and `push_row` goes on meanwhile, and with `PendingMode::Mapped` no row is lost. A file call the dropped
+  future had handed to the pool still runs, and a reopen at once can race it: a known limit. Futures of reads can be
   dropped at any time.
 - **An async scan is not bounded by `cache_bytes`.** A query keeps every block it reads of one segment in memory
   while it evaluates that segment.

@@ -107,8 +107,21 @@ impl Index {
             heap_blocks.push((start, read_block_ref(&mut r)?));
         }
         let blocks = rows.div_ceil(u64::from(block_rows.max(1)));
-        if !r.is_empty() || block_rows == 0 || column_blocks.len() as u64 != blocks * u64::from(columns) {
+        // Row numbers inside a segment are `u32` (posting lists, query results), and the block count must not wrap:
+        // a wrapped product could match a short block table and send later lookups past its end.
+        let expected = blocks.checked_mul(u64::from(columns));
+        if !r.is_empty() || block_rows == 0 || rows > u64::from(u32::MAX) || expected != Some(column_blocks.len() as u64) {
             return Err(Error::Corrupt("segment index"));
+        }
+        // The size of a column block follows from its rows (`decode_column`): a header that states another one, even
+        // with a frame that really expands to it, must not make a reader decompress gigabytes first.
+        for (at, column) in column_blocks.iter().enumerate() {
+            let block = at as u64 / u64::from(columns);
+            let rows = (rows - block * u64::from(block_rows)).min(u64::from(block_rows));
+            let raw = u64::from(column.block.raw_len);
+            if raw != 1 + 8 * rows && raw != 1 + rows.div_ceil(8) + 8 * rows {
+                return Err(Error::Corrupt("column block size"));
+            }
         }
         Ok(Self { rows, block_rows, columns, column_blocks, heap_blocks })
     }
@@ -471,7 +484,9 @@ impl StoreCache {
         cells.columns.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
         cells.heap.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
         drop(cells.index.take());
-        let freed = cells.bytes.swap(0, Ordering::Relaxed);
+        // Acquire, with the Release of `count`: the add to `total` of every count taken here happens before this
+        // subtraction, so `total` never wraps below zero (Relaxed allows the subtraction to come first on ARM)
+        let freed = cells.bytes.swap(0, Ordering::Acquire);
         self.total.fetch_sub(freed, Ordering::Relaxed);
     }
 
@@ -484,7 +499,8 @@ impl StoreCache {
         // the sum first: it must never be below the counts it is the sum of (an emptying in between would take from
         // it what it has not got yet)
         self.total.fetch_add(size, Ordering::Relaxed);
-        cells.bytes.fetch_add(size, Ordering::Relaxed);
+        // Release: publishes the add to `total` above to the emptying that takes these bytes (see `empty`)
+        cells.bytes.fetch_add(size, Ordering::Release);
         cells.filled.store(self.tick.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
 
@@ -1414,6 +1430,22 @@ mod tests {
 
     fn words() -> Arc<Words> {
         Words::new(1 << 20)
+    }
+
+    /// A crafted index whose block count wraps (`rows` x `columns` past `u64`) or whose rows do not fit a `u32` is
+    /// `Corrupt`: a wrapped product once matched a short block table, and later lookups ran past its end.
+    #[test]
+    fn an_index_whose_block_count_wraps_is_corrupt() {
+        let block = || BlockRef { offset: 0, comp_len: 0, raw_len: 9, checksum: 0 }; // one row, no nulls
+        let column = || ColumnBlock { block: block(), min: 0, max: 0, non_null: 0 };
+        let index = |rows: u64| Index { rows, block_rows: 1, columns: 2, column_blocks: vec![column(), column()], heap_blocks: Vec::new() };
+        assert!(Index::decode(&index(1).encode()).is_ok());
+        let mut bomb = index(1);
+        bomb.column_blocks[1].block.raw_len = u32::MAX; // a frame that really expands to 4 GiB would pass zstd
+        assert!(matches!(Index::decode(&bomb.encode()), Err(Error::Corrupt("column block size"))));
+        for rows in [(1 << 63) + 1, u64::from(u32::MAX) + 1, u64::MAX] {
+            assert!(matches!(Index::decode(&index(rows).encode()), Err(Error::Corrupt(_))), "{rows}");
+        }
     }
 
     fn schema() -> Schema {

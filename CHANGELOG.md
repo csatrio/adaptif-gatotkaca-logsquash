@@ -47,6 +47,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A relative `pending_dir` is resolved once, when the store is opened: a later change of the current directory no
   longer makes every commit fail with "the pending settings changed after open".
 - `CommitPolicy::max_age` of more than 2^64 ms no longer wraps to a short age.
+- `AsyncFrameRows::next` dropped while it read a block (a timeout, a `select`) skipped that row; the cursor now moves
+  only when the read is done.
+- A segment index whose row count made the block count wrap passed its check: a debug build panicked, a release build
+  panicked later on a read or a range query. It is now `Error::Corrupt`, as is a segment of more than 2^32 rows, a
+  column block whose stated size does not follow from its rows (checked before anything is decompressed), and a heap
+  or pending word longer than the splitter ever makes (256 bytes), which bounds how far a short damaged text expands.
+- A damaged `heap_words` in the manifest made the open reserve memory for that many words (up to 32 GiB) before any
+  word was checked.
+- After a power loss, the pending files of an epoch can be damaged while the manifest that names them is intact: the
+  folder could then not be opened. Such an epoch now counts as missing (`RecoveryReport::pending_files_missing`, its
+  pending rows lost, as documented for a power loss).
+- A seal killed after its manifest (or whose deletions failed on Windows) left the epoch of its last pending rows in
+  the folder for good, and a reader on it never moved on. `Store::open` of the sealed folder still returns `ReadOnly`
+  and now removes them.
+- A reader that refreshed while a writer reopened after a cut publish could fail with `NotFound` for a chunk that held
+  nothing published.
+- A task that waits for a commit, a seal or a reload and is polled many times (a `select!`) put its waker on the list
+  of the gate at every poll; it is now there once.
+- The sum of the bytes a store's cache keeps could wrap below zero for a moment on ARM, and a reader then emptied every
+  other segment.
 - A leftover `.tmp` file that cannot be removed is reported as such, not as `AlreadyExists`.
 - A compressed block, segment index or heap block whose stated length was damaged made zstd allocate up to 4 GiB
   before it failed (an abort where the allocation fails). The length is now checked against the frame first.

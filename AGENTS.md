@@ -67,6 +67,8 @@ Changing this crate itself? Also read `CLAUDE.md` in the repository: it holds th
     `commit_if_full`, `seal` or `create_frame` of an `AsyncStore` in a timeout or a `select` that can drop it: a commit future dropped while it writes
     makes every later commit, seal and `create_frame` fail with `Error::Corrupt` until the store is opened again
     (rows stay readable, `push_row` goes on, and the reopen finishes the commit). Futures of reads may be dropped.
+    A known limit: a file call that the dropped future had handed to the pool still runs, and a reopen at once can
+    race it (an old rename of `manifest.tmp` landing on the reopen's own). Not dropping these futures avoids it.
 12. **`push_row` is synchronous, also on an `AsyncFrame`.** It usually takes microseconds and can take milliseconds
     (a new chunk file of the pending buffer). With many producing tasks or threads, use the ingest writer (recipe
     below) instead of calling it from each.
