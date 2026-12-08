@@ -51,7 +51,8 @@ Changing this crate itself? Also read `CLAUDE.md` in the repository: it holds th
 5. **Put separate log sources into separate columns**, one wide frame is fine; nulls cost almost nothing. Use real types
    (`TimestampMs`, `U16`, ...) for timestamps and numbers, not strings: they compress better and support range and sort.
 6. **Search is by word, phrase, equality and range, not substring.** Words are runs of letters and digits; every other
-   character is a separate symbol. Find ids, UUIDs and long base64/hex values with `equals`, not `word`.
+   character is a separate symbol. A long id, hash or number made of letters and digits is one word, found by
+   scanning (slower than an indexed word); find UUIDs and base64 values with `equals`, not `word`.
 7. **Handle `Error::DictionaryFull` and `Error::HeapFull`:** the row was not stored; `commit`, `seal`, create a new folder
    (for example `<root>/2026-11-21-b`) and retry the row there.
 8. **Do not mix `Value` types with the schema.** `push_row` takes one `Value` per column in column order and fails with

@@ -1005,6 +1005,8 @@ pub struct Frame<F: FsBase = StdFs> {
     follows: Arc<AtomicBool>,
     /// [`StoreOptions::text_match`] of the store.
     text_match: TextMatch,
+    /// [`StoreOptions::tokenizer`] of the store: which words a search looks for in inline runs too.
+    tokenizer: TokenizerOptions,
 }
 
 impl<F: FsBase> Frame<F> {
@@ -1079,7 +1081,7 @@ impl<F: FsBase> Frame<F> {
     }
 
     fn search_in(&self, view: View<F>, query: &Query) -> Result<RowIds<'_, F>> {
-        let prepared = query::prepare(query, &self.schema, &self.words)?;
+        let prepared = query::prepare(query, &self.schema, &self.words, &self.tokenizer)?;
         Ok(RowIds { frame: self, view, prepared, unit: 0, pending: Vec::new().into_iter(), done: false })
     }
 }
@@ -1197,7 +1199,7 @@ impl<F> Frame<F>, async trait FrameAsync {
     /// The number of rows that match `query`.
     pub fn count(&self, query: &Query) -> Result<u64> {
         let view = aw!(self.view())?;
-        let prepared = query::prepare(query, &self.schema, &self.words)?;
+        let prepared = query::prepare(query, &self.schema, &self.words, &self.tokenizer)?;
         let (mut n, mut unit) = (0, 0);
         while let Some((_, rows)) = aw!(self.evaluate_unit(&view, &prepared, unit))? {
             n += rows.len() as u64;
@@ -1209,7 +1211,7 @@ impl<F> Frame<F>, async trait FrameAsync {
     /// One page of the rows that match `query`, optionally sorted by a fixed-size column (nulls last).
     pub fn search_page(&self, query: &Query, page: &Page) -> Result<PageResult> {
         let view = aw!(self.view())?;
-        let prepared = query::prepare(query, &self.schema, &self.words)?;
+        let prepared = query::prepare(query, &self.schema, &self.words, &self.tokenizer)?;
         let (mut rows, mut unit): (Vec<u64>, usize) = (Vec::new(), 0);
         while let Some(found) = aw!(self.search_unit(&view, &prepared, unit))? {
             rows.extend(found);
@@ -2296,6 +2298,7 @@ impl<F> Store<F>, async trait StoreAsync {
                     shared: OnceLock::new(),
                     follows: follows.clone(),
                     text_match: options.text_match,
+                    tokenizer: options.tokenizer.clone(),
                 })
             })
             .collect();
@@ -2405,6 +2408,7 @@ impl<F> Store<F>, async trait StoreAsync {
             shared: OnceLock::new(),
             follows: s.follows.clone(),
             text_match: s.options.text_match,
+            tokenizer: s.options.tokenizer.clone(),
         });
         let _ = frame.shared.set(Arc::downgrade(s));
         let mut all: Vec<Arc<Frame<F>>> = frames.to_vec();
@@ -3486,6 +3490,7 @@ impl<F> Shared<F>, async trait SharedAsync {
                 shared: OnceLock::new(),
                 follows: self.follows.clone(),
                 text_match: self.options.text_match,
+                tokenizer: self.options.tokenizer.clone(),
             });
             if let Some(me) = self.me.get() {
                 let _ = frame.shared.set(me.clone());
@@ -4206,9 +4211,23 @@ mod tests {
     const LEVELS: [&str; 3] = ["INFO", "WARN", "ERROR"];
     const TAILS: [&str; 4] = ["ok", "failed: timeout", "retry later", "Done."];
 
+    /// Words the tokenizer stores inline (DESIGN.md 6.5): an opaque run, a hex run of digits, a hex run of letters.
+    const CAMEL: &str = "AbstractSingletonProxyFactoryBean";
+    const SHA: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
+
+    fn order_number(i: u64) -> String {
+        (100_000_000_000_000_000 + i % 3).to_string()
+    }
+
     fn texts(i: u64) -> (String, String, String) {
         let level = LEVELS[(i % 3) as usize];
-        let msg = format!("{level} request {} for user{} took {}ms {}", i % 13, i % 7, i % 50, TAILS[(i % 4) as usize]);
+        let mut msg = format!("{level} request {} for user{} took {}ms {}", i % 13, i % 7, i % 50, TAILS[(i % 4) as usize]);
+        match i % 5 {
+            0 => msg += &format!(" caller {CAMEL}"),
+            1 => msg += &format!(" order {}", order_number(i)),
+            2 => msg += &format!(" commit {SHA}"),
+            _ => {}
+        }
         let data = format!(r#"{{"k":{i},"text":"line a\nline b {}"}}"#, i % 5);
         (level.to_owned(), msg, data)
     }
@@ -4243,6 +4262,20 @@ mod tests {
             ("word timeout".into(), Query::new().word(2, "timeout"), truth(rows, |i| i % 4 == 1)),
             ("word user3".into(), Query::new().word(2, "user3"), truth(rows, |i| i % 7 == 3)),
             ("word missing".into(), Query::new().word(2, "nonexistent"), vec![]),
+            ("word inline opaque".into(), Query::new().word(2, CAMEL), truth(rows, |i| i % 5 == 0)),
+            ("word inline opaque ci".into(), Query::new().word_ci(2, &CAMEL.to_lowercase()), truth(rows, |i| i % 5 == 0)),
+            ("word inline opaque wrong case".into(), Query::new().word(2, &CAMEL.to_uppercase()), vec![]),
+            ("word inline prefix".into(), Query::new().word(2, "Abstract"), vec![]),
+            ("word inline number".into(), Query::new().word(2, &order_number(3)), truth(rows, |i| i % 5 == 1 && i % 3 == 0)),
+            ("word inline hex ci".into(), Query::new().word_ci(2, &SHA.to_uppercase()), truth(rows, |i| i % 5 == 2)),
+            ("word inline hex wrong case".into(), Query::new().word(2, &SHA.to_uppercase()), vec![]),
+            ("phrase inline".into(), Query::new().phrase(2, &format!("Done. caller {CAMEL}")), truth(rows, |i| i % 5 == 0 && i % 4 == 3)),
+            (
+                "phrase inline number".into(),
+                Query::new().phrase(2, &format!("order {}", order_number(1))),
+                truth(rows, |i| i % 5 == 1 && i % 3 == 1),
+            ),
+            ("inline and index".into(), Query::new().word(2, SHA).equals(1, Value::Str("WARN")), truth(rows, |i| i % 5 == 2 && i % 3 == 1)),
             ("word ci ERROR".into(), Query::new().word_ci(2, "ERROR"), truth(rows, |i| has_word(&msg(i), "error", true, d))),
             ("word ci error".into(), Query::new().word_ci(2, "error"), truth(rows, |i| i % 3 == 2)),
             ("word cs error".into(), Query::new().word(2, "error"), vec![]),
@@ -4469,7 +4502,7 @@ mod tests {
     }
 
     both_stores! {
-        fn inline_runs_are_not_words_but_are_found_by_equality() {
+        fn an_inline_run_of_letters_and_digits_is_a_word_and_a_uuid_is_found_by_equality() {
             let dir = tempfile::tempdir().unwrap();
             let store = run!(S::create(dir.path(), options())).unwrap();
             let schema = Schema::new(vec![
@@ -4485,7 +4518,11 @@ mod tests {
             run!(store.commit()).unwrap();
             assert_eq!(frame.matches(&Query::new().word(1, "session")), 2);
             assert_eq!(frame.matches(&Query::new().word(1, "28cb7d12")), 0); // part of an inline UUID
-            assert_eq!(frame.matches(&Query::new().word(1, "01UAgYH3kvbEkEaocV5KPN7N")), 0); // inline opaque run
+            // an inline opaque run is one word, whole (DESIGN.md 6.5)
+            assert_eq!(frame.matches(&Query::new().word(1, "01UAgYH3kvbEkEaocV5KPN7N")), 1);
+            assert_eq!(frame.matches(&Query::new().word_ci(1, "01uagyh3kvbekeaocv5kpn7n")), 1);
+            assert_eq!(frame.matches(&Query::new().phrase(1, "toolu_01UAgYH3kvbEkEaocV5KPN7N")), 1);
+            assert_eq!(frame.matches(&Query::new().word(1, "01UAgYH3kvbEkEaocV5KPN7")), 0);
             assert_eq!(frame.matches(&Query::new().equals(0, Value::Str(uuid))), 1);
             assert_eq!(frame.matches(&Query::new().equals(0, Value::Str(tool))), 1);
     }

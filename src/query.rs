@@ -1,9 +1,11 @@
 //! Queries (DESIGN.md 6.5): word, phrase, equality and range filters over a dataframe, combined with AND.
 //!
 //! **What a word is.** Search works on the symbol streams, so a *word* is a word the tokenizer stored in the heap (two or
-//! more characters) or a single character. Inline runs (UUIDs, hex, base64 and long random-looking ids) are not words and
-//! never match a word or phrase filter; find them with an equality filter on the whole value. Words are matched with
-//! the column's splitter, so a phrase is split into words the same way the text was when it was stored.
+//! more characters), a single character, or an inline run that holds one run of letters and digits (a long id, a hash,
+//! a long number), whole, by its text. A word that the store's [`TokenizerOptions`] may have stored that way is looked
+//! for by scanning the rows. Other inline runs (UUIDs, base64 with punctuation) are not words and never match a word or
+//! phrase filter; find them with an equality filter on the whole value. Words are matched with the column's splitter,
+//! so a phrase is split into words the same way the text was when it was stored.
 
 use crate::cell;
 use crate::dataframe::Inner;
@@ -11,8 +13,8 @@ use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
 use crate::index::{KIND_EQUAL, KIND_FOLD, KIND_WORD, SegmentIndex, fold_hash};
 use crate::schema::Schema;
-use crate::splitter::{ColumnSplitter, split_words};
-use crate::tokenizer::{Symbol, decode_with, symbols_into};
+use crate::splitter::{ColumnSplitter, Splitter};
+use crate::tokenizer::{Runs, Sym, TokenizerOptions, decode_with, search_symbols_into};
 use crate::types::{ColumnType, OwnedValue, Value};
 use crate::words::Words;
 use adaptif_gatotkaca_utils::FastU64Map;
@@ -229,10 +231,16 @@ impl RowSource for BufferSource<'_> {
 }
 
 /// A query symbol of a phrase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QSym {
     Word(u32),
     Char(char),
+    /// A run of letters and digits that the tokenizer may have stored inline: it matches that inline run by its text,
+    /// or the word of the heap if the run is one.
+    Run {
+        text: String,
+        ordinal: Option<u32>,
+    },
 }
 
 #[derive(Debug)]
@@ -256,6 +264,11 @@ pub(crate) enum Prepared {
         /// Case-insensitive, and some single character folds to `folded` too (`ß` to `ss`): such a character is a
         /// character symbol, not a word, so the fold index does not list its rows and the rows are scanned.
         char_fold: bool,
+        /// The word, as given.
+        word: String,
+        /// The tokenizer may have stored the word inline (`TokenizerOptions::may_store_inline`): such a run is in no
+        /// index, so the rows are scanned.
+        inline: bool,
     },
     WordSingle {
         column: usize,
@@ -326,8 +339,37 @@ fn char_folds_to(folded: &str) -> bool {
         .contains(folded)
 }
 
-/// Resolves the words and values of `query`. Fails on bad columns, types and bounds.
-pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<Vec<Prepared>> {
+/// The words of a phrase, as `tokenizer` would store `text` (`Tokenizer::encode_with`): a run of letters and digits
+/// that it may store inline is one word, whole; the others are cut by the splitter. A run of the heap is cut into
+/// words of at most 64 characters, an inline one is not.
+fn phrase_words<'a>(splitter: &ColumnSplitter, tokenizer: &TokenizerOptions, text: &'a str) -> Vec<(&'a str, bool)> {
+    let (mut out, mut pos) = (Vec::new(), 0);
+    while pos < text.len() {
+        let rest = &text[pos..];
+        if rest.chars().next().is_some_and(char::is_alphanumeric) {
+            let end = pos + rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len());
+            if tokenizer.may_store_inline(&text[pos..end]) {
+                out.push((&text[pos..end], true));
+                pos = end;
+                continue;
+            }
+            while pos < end {
+                let n = splitter.word_len(&text[pos..end]);
+                out.push((&text[pos..pos + n], false));
+                pos += n;
+            }
+        } else {
+            let n = splitter.word_len(rest);
+            out.push((&rest[..n], false));
+            pos += n;
+        }
+    }
+    out
+}
+
+/// Resolves the words and values of `query`. Fails on bad columns, types and bounds. `tokenizer` are the options of
+/// the store, which say what words it may have stored inline.
+pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words, tokenizer: &TokenizerOptions) -> Result<Vec<Prepared>> {
     let mut out = Vec::new();
     for filter in &query.filters {
         out.push(match filter {
@@ -340,10 +382,11 @@ pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<V
                     (Some(c), None) => Prepared::WordSingle { column, c, folded: caseless::default_case_fold_str(word), ci },
                     _ => {
                         let ordinal = words.lookup(word);
-                        if ordinal.is_none() && !ci {
+                        let folded = caseless::default_case_fold_str(word);
+                        let inline = if ci { tokenizer.may_store_inline_folded(&folded) } else { tokenizer.may_store_inline(word) };
+                        if ordinal.is_none() && !ci && !inline {
                             Prepared::Nothing
                         } else {
-                            let folded = caseless::default_case_fold_str(word);
                             Prepared::WordMulti {
                                 column,
                                 ordinal,
@@ -351,6 +394,8 @@ pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<V
                                 char_fold: ci && char_folds_to(&folded),
                                 folded,
                                 ci,
+                                word: word.clone(),
+                                inline,
                             }
                         }
                     }
@@ -363,10 +408,11 @@ pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<V
                 }
                 let mut syms = Vec::new();
                 let mut missing = false;
-                for w in split_words(&splitter_for(schema, *column), text) {
+                for (w, inline) in phrase_words(&splitter_for(schema, *column), tokenizer, text) {
                     let mut chars = w.chars();
                     match (chars.next(), chars.next()) {
                         (Some(c), None) => syms.push(QSym::Char(c)),
+                        _ if inline => syms.push(QSym::Run { text: w.to_owned(), ordinal: words.lookup(w) }),
                         _ => match words.lookup(w) {
                             Some(o) => syms.push(QSym::Word(o)),
                             None => missing = true,
@@ -444,7 +490,9 @@ const VERDICT_MIN_HIT_DIVISOR: u32 = 8;
 #[derive(Default)]
 struct Scratch {
     /// The symbols of the entry being looked at.
-    symbols: Vec<Symbol>,
+    symbols: Vec<Sym>,
+    /// The text of its inline runs that a filter compares.
+    runs: Runs,
     /// The decoded text of the entry being looked at (`Equals` on text).
     text: Vec<u8>,
 }
@@ -572,43 +620,73 @@ fn decide(
         return Ok(read && scratch.text == text.as_bytes());
     }
     let mut read = false;
+    let max_run_len = run_len_limit(filter);
     src.with_entry(cell, |tail| {
         read = true;
-        symbols_into(tail, &mut scratch.symbols)
+        search_symbols_into(tail, &mut scratch.symbols, &mut scratch.runs, max_run_len)
     })?;
     if !read {
         return Ok(false);
     }
-    let symbols = &scratch.symbols;
+    let (symbols, runs) = (&scratch.symbols, &scratch.runs);
     Ok(match filter {
-        Prepared::WordMulti { ordinal, folded, ci, char_fold, .. } => symbols.iter().any(|s| match s {
-            Symbol::Word(o) if !ci => Some(*o) == *ordinal,
-            Symbol::Word(o) => verdicts.fold_equals(u64::from(*o), folded, || words.get(*o)),
-            // `ß` for "ss": a character whose fold is the word's
-            Symbol::Char(x) if *char_fold => verdicts.fold_equals(1 << 32 | u64::from(*x), folded, || Some(x.to_string())),
-            _ => false,
-        }),
+        Prepared::WordMulti { ordinal, folded, ci, char_fold, word, .. } => {
+            let mut found = false;
+            for s in symbols {
+                found = match s {
+                    Sym::Word(o) if !ci => Some(*o) == *ordinal,
+                    Sym::Word(o) => verdicts.fold_equals(u64::from(*o), folded, || words.get(*o)),
+                    // `ß` for "ss": a character whose fold is the word's
+                    Sym::Char(x) if *char_fold => verdicts.fold_equals(1 << 32 | u64::from(*x), folded, || Some(x.to_string())),
+                    // a run is kept only for a filter that may find one (`run_len_limit`)
+                    Sym::Run(n) if !ci => runs.text(*n) == word.as_bytes(),
+                    Sym::Run(n) => {
+                        caseless::default_case_fold_str(crate::utf8::str_of(runs.text(*n), "inline run is not UTF-8")?) == *folded
+                    }
+                    _ => false,
+                };
+                if found {
+                    break;
+                }
+            }
+            found
+        }
         Prepared::WordSingle { c, folded, ci, .. } => {
             // "ss" for `ß`: a word whose fold is the character's, possible only when that fold is longer than one
             let long_fold = *ci && folded.chars().nth(1).is_some();
             symbols.iter().any(|s| match s {
                 // the same character has the same fold, so it needs none
-                Symbol::Char(x) if !ci || x == c => x == c,
-                Symbol::Char(x) => verdicts.fold_equals(1 << 32 | u64::from(*x), folded, || Some(x.to_string())),
-                Symbol::Word(o) if long_fold => verdicts.fold_equals(u64::from(*o), folded, || words.get(*o)),
+                Sym::Char(x) if !ci || x == c => x == c,
+                Sym::Char(x) => verdicts.fold_equals(1 << 32 | u64::from(*x), folded, || Some(x.to_string())),
+                Sym::Word(o) if long_fold => verdicts.fold_equals(u64::from(*o), folded, || words.get(*o)),
                 _ => false,
             })
         }
         Prepared::Phrase { syms, .. } => symbols.windows(syms.len()).any(|window| {
             window.iter().zip(syms).all(|(have, want)| match (have, want) {
-                (Symbol::Word(a), QSym::Word(b)) => a == b,
-                (Symbol::Char(a), QSym::Char(b)) => a == b,
+                (Sym::Word(a), QSym::Word(b)) => a == b,
+                (Sym::Char(a), QSym::Char(b)) => a == b,
+                (Sym::Word(a), QSym::Run { ordinal, .. }) => Some(*a) == *ordinal,
+                (Sym::Run(n), QSym::Run { text, .. }) => runs.text(*n) == text.as_bytes(),
                 _ => false,
             })
         }),
         // the filters that look at no entry were answered by the caller
         Prepared::Nothing | Prepared::Equals { .. } | Prepared::Range { .. } => false,
     })
+}
+
+/// The longest inline run whose text `filter` compares, in bytes: 0 unless it may find a word stored inline. A case
+/// fold changes the length of a text by at most a factor of 3 (`K`, the Kelvin sign, is 3 bytes and folds to `k`).
+fn run_len_limit(filter: &Prepared) -> usize {
+    match filter {
+        Prepared::WordMulti { inline: true, ci: false, word, .. } => word.len(),
+        Prepared::WordMulti { inline: true, ci: true, folded, .. } => folded.len().saturating_mul(3),
+        Prepared::Phrase { syms, .. } => {
+            syms.iter().map(|s| if let QSym::Run { text, .. } = s { text.len() } else { 0 }).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
 }
 
 /// The ascending row numbers of `src` that match every filter. `index` is the index of these rows, if there is one;
@@ -647,8 +725,8 @@ pub(crate) fn evaluate(
     for filter in filters {
         match filter {
             Prepared::Nothing => return Ok(Vec::new()),
-            // a fold that a single character has too: its rows are not all in the fold index
-            Prepared::WordMulti { char_fold: true, .. } => scans.push(filter),
+            // a fold that a single character has too, or a word stored inline: its rows are not all in an index
+            Prepared::WordMulti { char_fold: true, .. } | Prepared::WordMulti { inline: true, .. } => scans.push(filter),
             Prepared::WordMulti { column, ordinal, fold_hash, ci, .. } => {
                 let list = if *ci {
                     usable(*column, KIND_FOLD).map(|i| i.postings(*column, KIND_FOLD, *fold_hash))
@@ -826,7 +904,7 @@ mod tests {
             }),
         ];
         for (query, keep) in &cases {
-            let prepared = prepare(query, frame.schema(), &words).unwrap();
+            let prepared = prepare(query, frame.schema(), &words, &TokenizerOptions::default()).unwrap();
             let found =
                 frame.with_inner(|inner| evaluate(&BufferSource::all(inner), None, &words, &prepared, TextMatch::default())).unwrap();
             assert_eq!(found, filtered(&frame, keep), "{query:?}");
@@ -901,7 +979,7 @@ mod tests {
     #[test]
     fn a_verdict_is_not_remembered_for_a_skipped_entry() {
         let (frame, words) = frame(60);
-        let prepared = prepare(&Query::new().equals(1, Value::Str("warn")), frame.schema(), &words).unwrap();
+        let prepared = prepare(&Query::new().equals(1, Value::Str("warn")), frame.schema(), &words, &TokenizerOptions::default()).unwrap();
         frame
             .with_inner(|inner| {
                 let source = Skipping { rows: BufferSource::all(inner), skipped: Cell::new(0), seen: Default::default() };
@@ -980,12 +1058,14 @@ mod tests {
             folded: "disk".into(),
             ci: true,
             char_fold: false,
+            word: "disk".into(),
+            inline: false,
         }];
         assert_eq!(run(&word, TextMatch::Hash), timeout_rows);
         assert!(run(&word, TextMatch::HashAndBytes).is_empty());
 
         for query in [Query::new().equals(1, Value::Str("warn")), Query::new().word_ci(2, "TIMEOUT"), Query::new().word_ci(2, "absent")] {
-            let prepared = prepare(&query, &schema, &words).unwrap();
+            let prepared = prepare(&query, &schema, &words, &TokenizerOptions::default()).unwrap();
             let (hash, bytes) = (run(&prepared, TextMatch::Hash), run(&prepared, TextMatch::HashAndBytes));
             assert_eq!(hash, bytes, "{query:?}");
             assert_eq!(
@@ -1008,7 +1088,7 @@ mod tests {
         let index = frame.with_inner(|inner| crate::index::build_index(&BufferSource::all(inner), &schema, &words)).unwrap();
         let index = SegmentIndex::from_vec(index).unwrap();
         let run = |query: &Query, may_match: bool| {
-            let prepared = prepare(query, &schema, &words).unwrap();
+            let prepared = prepare(query, &schema, &words, &TokenizerOptions::default()).unwrap();
             frame.with_inner(|inner| {
                 let source = Counting { rows: BufferSource::all(inner), cells: Cell::new(0), ranges: Cell::new(0), may_match };
                 let found = evaluate(&source, Some(&index), &words, &prepared, TextMatch::default()).unwrap();

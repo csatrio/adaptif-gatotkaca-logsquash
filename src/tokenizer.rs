@@ -49,6 +49,48 @@ impl Default for TokenizerOptions {
     }
 }
 
+impl TokenizerOptions {
+    /// Whether these options may have stored `word`, an alphanumeric run, as an inline run of its own (a hex run, an
+    /// opaque run, or a base64 run of letters and digits only) rather than as heap words. A search scans the inline
+    /// runs for a word only when this holds (DESIGN.md 6.5), so it must hold for every run the tokenizer stores inline;
+    /// it may hold for more (a scan that finds nothing).
+    pub(crate) fn may_store_inline(&self, word: &str) -> bool {
+        if word.is_empty() || !word.chars().all(char::is_alphanumeric) {
+            return false;
+        }
+        if try_hex(word, self.hex_min_len).is_some() {
+            return true;
+        }
+        let (opaque, base64) = (word.len() >= self.opaque_min_len, word.is_ascii() && word.len() >= self.base64_min_len);
+        if !opaque && !base64 {
+            return false; // the usual word: no entropy to count
+        }
+        let bits = entropy_bits(word.as_bytes());
+        (opaque && bits >= self.opaque_entropy_bits) || (base64 && bits >= self.base64_entropy_bits)
+    }
+
+    /// [`TokenizerOptions::may_store_inline`] for some run whose case fold is `folded`. Exact for runs of ASCII
+    /// characters: their fold has their length and their hex digits in lower case, and a fold merges at most two bytes
+    /// into one, which lowers the entropy by at most one bit. A run with characters outside ASCII may be missed.
+    pub(crate) fn may_store_inline_folded(&self, folded: &str) -> bool {
+        if folded.is_empty() || !folded.chars().all(|c| c.is_alphanumeric() || !c.is_ascii()) {
+            return false;
+        }
+        let hex = folded.len() >= self.hex_min_len
+            && folded.len() % 2 == 0
+            && folded.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if hex {
+            return true;
+        }
+        let (opaque, base64) = (folded.len() >= self.opaque_min_len, folded.is_ascii() && folded.len() >= self.base64_min_len);
+        if !opaque && !base64 {
+            return false;
+        }
+        let bits = entropy_bits(folded.as_bytes()) + 1.0;
+        (opaque && bits >= self.opaque_entropy_bits) || (base64 && bits >= self.base64_entropy_bits)
+    }
+}
+
 /// Converts text to symbol streams and back, using a shared [`Words`] store.
 pub struct Tokenizer {
     words: Arc<Words>,
@@ -134,7 +176,10 @@ impl Tokenizer {
             }
             if pos >= base64_failed_until && is_base64_byte(bytes[pos]) {
                 let end = base64_run_end(bytes, pos);
-                if end - pos >= opts.base64_min_len {
+                // A run that a letter or digit outside ASCII goes on from is part of a longer word: a search looks for
+                // the whole word (DESIGN.md 6.5), so the run is not cut out of it.
+                let word_goes_on = text[end..].chars().next().is_some_and(char::is_alphanumeric);
+                if end - pos >= opts.base64_min_len && !word_goes_on {
                     if let Some((variant, raw)) = try_base64(&text[pos..end], opts.base64_entropy_bits) {
                         symbols.decoded(variant, &raw);
                         pos = end;
@@ -314,42 +359,125 @@ pub fn analyze(stream: &[u8]) -> Result<StreamStats> {
     Ok(stats)
 }
 
-/// A symbol of a stream at word level (inline runs are not words and never match a search).
+/// A symbol of a stream at word level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Symbol {
     /// A word of the heap, by ordinal.
     Word(u32),
     /// A single character.
     Char(char),
-    /// An inline run (opaque, base64, UUID or hex).
+    /// An inline run (opaque, base64, UUID or hex). A search finds the one that holds a single run of letters and
+    /// digits as that word (DESIGN.md 6.5).
     Inline,
 }
 
 /// Parses the stream at the start of `stream` into word-level symbols.
 pub fn symbols(stream: &[u8]) -> Result<Vec<Symbol>> {
     let mut out = Vec::new();
-    symbols_into(stream, &mut out)?;
-    Ok(out)
+    search_symbols_into(stream, &mut out, &mut Runs::default(), 0)?;
+    Ok(out
+        .into_iter()
+        .map(|sym| match sym {
+            Sym::Word(o) => Symbol::Word(o),
+            Sym::Char(c) => Symbol::Char(c),
+            Sym::Run(_) | Sym::Other => Symbol::Inline,
+        })
+        .collect())
 }
 
-/// [`symbols`] into a buffer the caller reuses: `out` is cleared first. On an error it holds the symbols before it.
-pub(crate) fn symbols_into(stream: &[u8], out: &mut Vec<Symbol>) -> Result<()> {
+/// A symbol of a stream as a search sees it (DESIGN.md 6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sym {
+    /// A word of the heap, by ordinal.
+    Word(u32),
+    /// A single character.
+    Char(char),
+    /// An inline run that holds one run of letters and digits (an opaque run, a hex run, a base64 run without `+`,
+    /// `/`, `-`, `_` or `=`): a word, whose text is [`Runs::text`] of this number.
+    Run(u32),
+    /// Any other inline run (a UUID, base64 with punctuation), or one longer than the search looks for.
+    Other,
+}
+
+/// The text of the [`Sym::Run`]s of one stream. Reused from stream to stream.
+#[derive(Debug, Default)]
+pub(crate) struct Runs {
+    text: Vec<u8>,
+    /// Where each run's text ends in `text`; it starts where the previous one ends.
+    ends: Vec<usize>,
+}
+
+impl Runs {
+    /// The text of run `n`: the bytes of the stream for an opaque run (UTF-8 when the crate wrote it, but read from a
+    /// file), the rendered digits for the others.
+    pub(crate) fn text(&self, n: u32) -> &[u8] {
+        let n = n as usize;
+        let start = if n == 0 { 0 } else { self.ends[n - 1] };
+        &self.text[start..self.ends[n]]
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.ends.clear();
+    }
+
+    /// Ends the run whose text was appended since the last one, as a [`Sym::Run`], or drops that text and gives
+    /// [`Sym::Other`] if it is not one run of letters and digits.
+    fn close(&mut self, start: usize, alphanumeric: bool) -> Result<Sym> {
+        if !alphanumeric {
+            self.text.truncate(start);
+            return Ok(Sym::Other);
+        }
+        let n = u32::try_from(self.ends.len()).map_err(|_| Error::Corrupt("too many inline runs in one string"))?;
+        self.ends.push(self.text.len());
+        Ok(Sym::Run(n))
+    }
+}
+
+/// Parses the stream at the start of `stream` into search symbols, into buffers the caller reuses (cleared first). The
+/// text of an inline run is kept, as a [`Sym::Run`], only when it is at most `max_len` bytes long: a search passes the
+/// longest text it compares with, so that a long run (a base64 image) is neither copied nor rendered. On an error
+/// `out` holds the symbols before it.
+pub(crate) fn search_symbols_into(stream: &[u8], out: &mut Vec<Sym>, runs: &mut Runs, max_len: usize) -> Result<()> {
     out.clear();
+    runs.clear();
     let mut pos = 0;
     for _ in 0..varint::get(stream, &mut pos)? {
         let value = varint::get(stream, &mut pos)?;
         out.push(match value & 3 {
-            TAG_WORD => Symbol::Word(u32::try_from(value >> 2).map_err(|_| Error::Corrupt("word ordinal out of range"))?),
+            TAG_WORD => Sym::Word(u32::try_from(value >> 2).map_err(|_| Error::Corrupt("word ordinal out of range"))?),
             TAG_CHAR => {
-                Symbol::Char(u32::try_from(value >> 2).ok().and_then(char::from_u32).ok_or_else(|| Error::Corrupt("invalid character"))?)
+                Sym::Char(u32::try_from(value >> 2).ok().and_then(char::from_u32).ok_or_else(|| Error::Corrupt("invalid character"))?)
             }
             TAG_OPAQUE => {
-                take(stream, &mut pos, value >> 2)?;
-                Symbol::Inline
+                let raw = take(stream, &mut pos, value >> 2)?;
+                if raw.len() > max_len {
+                    Sym::Other
+                } else {
+                    let start = runs.text.len();
+                    runs.text.extend_from_slice(raw);
+                    // the tokenizer writes an opaque run for a run of letters and digits only; the bytes are compared as
+                    // they are, and a search that folds them checks that they are text
+                    runs.close(start, true)?
+                }
             }
             _ => {
-                take(stream, &mut pos, value >> 5)?;
-                Symbol::Inline
+                let variant = ((value >> 2) & 7) as u8;
+                let raw = take(stream, &mut pos, value >> 5)?;
+                let rendered_len = match variant {
+                    V_UUID_LOWER | V_UUID_UPPER => None,
+                    V_HEX_LOWER | V_HEX_UPPER => raw.len().checked_mul(2),
+                    V_B64_STD | V_B64_URL => base64::encoded_len(raw.len(), true),
+                    _ => base64::encoded_len(raw.len(), false),
+                };
+                if rendered_len.is_none_or(|len| len > max_len) {
+                    Sym::Other
+                } else {
+                    let start = runs.text.len();
+                    render(variant, raw, &mut ByteOut(&mut runs.text))?;
+                    let alphanumeric = runs.text[start..].iter().all(u8::is_ascii_alphanumeric);
+                    runs.close(start, alphanumeric)?
+                }
             }
         });
     }
@@ -500,18 +628,78 @@ fn entropy_bits(bytes: &[u8]) -> f64 {
 mod tests {
     use super::*;
 
+    /// A base64 run of letters and digits only (64 characters, no padding needed).
+    const B64_WORD: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789AB";
+
     #[test]
-    fn symbols_into_clears_and_matches_symbols() {
+    fn search_symbols_give_the_text_of_runs_that_are_one_word() {
         let tokenizer = Tokenizer::new(Words::new(1 << 20), TokenizerOptions::default());
-        let mut buffer = vec![Symbol::Inline; 3];
-        for text in ["", "one", "two words, and 0123456789abcdef0123456789abcdef", "x y"] {
+        let (camel, number, sha) = ("AbstractSingletonProxyFactoryBean", "12345678901234567890", "0123456789abcdef0123456789ABCDEF");
+        let uuid = "123e4567-e89b-12d3-a456-426614174000";
+        let slashed = format!("{}/{}", &B64_WORD[..39], &B64_WORD[..40]); // 80 characters: base64 that decodes
+        let text = format!("at {camel} id {number} sha {sha} uuid {uuid} img {B64_WORD} path {slashed}.");
+        let mut stream = BytesMut::new();
+        tokenizer.encode(&text, &DefaultSplitter, &mut stream).unwrap();
+        let (mut syms, mut runs) = (vec![Sym::Other; 3], Runs::default());
+        search_symbols_into(&stream, &mut syms, &mut runs, usize::MAX).unwrap();
+        let texts: Vec<&[u8]> = syms.iter().filter_map(|s| if let Sym::Run(n) = s { Some(runs.text(*n)) } else { None }).collect();
+        // the mixed-case hex is no hex run: an opaque one, so its text is as written
+        assert_eq!(texts, [camel.as_bytes(), number.as_bytes(), sha.as_bytes(), B64_WORD.as_bytes()]);
+        assert_eq!(syms.iter().filter(|s| **s == Sym::Other).count(), 2, "the UUID and the base64 run with a slash");
+
+        // a limit keeps the runs that are longer out, and a second stream starts from nothing
+        search_symbols_into(&stream, &mut syms, &mut runs, number.len()).unwrap();
+        let texts: Vec<&[u8]> = syms.iter().filter_map(|s| if let Sym::Run(n) = s { Some(runs.text(*n)) } else { None }).collect();
+        assert_eq!(texts, [number.as_bytes()]);
+        // the public symbols are the same, with every run as `Inline`
+        let public = symbols(&stream).unwrap();
+        assert_eq!(public.len(), syms.len());
+        assert!(public.iter().zip(&syms).all(|(p, s)| matches!((p, s), (Symbol::Inline, Sym::Run(_) | Sym::Other))
+            || matches!((p, s), (Symbol::Word(a), Sym::Word(b)) if a == b)
+            || matches!((p, s), (Symbol::Char(a), Sym::Char(b)) if a == b)));
+        // a stream that is cut off: an error
+        assert!(search_symbols_into(&[2, 1], &mut syms, &mut runs, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn a_base64_run_is_not_cut_out_of_a_longer_word() {
+        let tokenizer = tokenizer(1 << 12);
+        let mut stream = BytesMut::new();
+        tokenizer.encode(&format!("{B64_WORD}é."), &DefaultSplitter, &mut stream).unwrap();
+        let stats = analyze(&stream).unwrap();
+        assert_eq!(stats.decoded_runs, 0, "{stats:?}");
+        assert_eq!(tokenizer.decode_string(&stream).unwrap(), format!("{B64_WORD}é."));
+    }
+
+    proptest! {
+        /// Every run the tokenizer stores inline as one word is one that a search scans for, in its case and folded.
+        #[test]
+        fn may_store_inline_holds_for_every_run_stored_inline(
+            run in prop_oneof![
+                "[0-9]{14,40}",
+                "[0-9a-f]{14,40}",
+                "[0-9A-F]{14,40}",
+                "[A-Za-z0-9]{20,90}",
+                "[A-Z][a-z]{3,8}([A-Z][a-z]{3,8}){2,6}",
+                "[A-Za-z0-9ßéK]{20,40}",
+            ]
+        ) {
+            let tokenizer = tokenizer(1 << 12);
             let mut stream = BytesMut::new();
-            tokenizer.encode(text, &crate::splitter::DefaultSplitter, &mut stream).unwrap();
-            symbols_into(&stream, &mut buffer).unwrap();
-            assert_eq!(buffer, symbols(&stream).unwrap(), "{text:?}");
+            tokenizer.encode(&run, &DefaultSplitter, &mut stream).unwrap();
+            let (mut syms, mut runs) = (Vec::new(), Runs::default());
+            search_symbols_into(&stream, &mut syms, &mut runs, usize::MAX).unwrap();
+            if syms == [Sym::Run(0)] {
+                let options = TokenizerOptions::default();
+                prop_assert_eq!(runs.text(0), run.as_bytes());
+                prop_assert!(options.may_store_inline(&run));
+                if run.is_ascii() {
+                    prop_assert!(options.may_store_inline_folded(&caseless::default_case_fold_str(&run)));
+                }
+            } else {
+                prop_assert!(syms.iter().all(|s| !matches!(s, Sym::Run(_) | Sym::Other)), "{:?}", syms);
+            }
         }
-        // a stream that is cut off: an error, and nothing of the stream before it is left out
-        assert!(symbols_into(&[2, 1], &mut buffer).is_err());
     }
     use crate::dictionary::ENTRY_COST_BYTES;
     use crate::splitter::{ColumnSplitter, DefaultSplitter, JsonEscapeSplitter};

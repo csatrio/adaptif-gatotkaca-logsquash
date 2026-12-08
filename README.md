@@ -455,6 +455,10 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   in, not IEEE `<=`: `-0.0` is below `0.0` (a `min` of `0.0` leaves it out; give `-0.0`), and NaNs lie beyond the
   infinities (a range from `-inf` to `+inf` holds none; an unbounded side holds them).
 - Search is on symbols, not substrings. Use `word`, `phrase` and `equals`; there is no substring or regex search.
+- A long id, hash or number that the tokenizer stores inline (a high-entropy run of letters and digits, a hex run of 16
+  or more digits) is one word, whole: `word`, `word_ci` and `phrase` find it by scanning the rows, as it is in no
+  index; a part of it is not a word. UUIDs and base64 with `+`, `/`, `-`, `_` or `=` are not words: use `equals`.
+  Open readers with the writer's `tokenizer` options (`DESIGN.md` 6.5).
 - Index files are not noticed by stores that are already open; reopen after `build_indexes`.
 - Open segment files are bounded per store (64 by default, see `Store::set_max_open_segments`), so a long-lived store
   that commits often does not run out of file descriptors. Segment files must stay in place while a store uses them:

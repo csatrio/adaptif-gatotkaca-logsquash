@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (only opaque runs, read from the file, are checked, with `simdutf8` when they are long). Reading a row of strings
   is 3 to 7% faster on the benchmark corpus (`DESIGN.md` decision 195).
 
+### Changed
+
+- `word`, `word_ci` and `phrase` find long ids, hashes and numbers that the tokenizer stores inline (a high-entropy
+  run of letters and digits such as `AbstractSingletonProxyFactoryBean`, a git SHA, a number of 16 or more digits):
+  such a run is one word, whole, found by scanning the rows. Before, it matched nothing, while a shorter or plainer
+  word was found. Other queries do the same work as before. UUIDs and base64 with punctuation still need `equals`
+  (`DESIGN.md` decision 196, which replaces 95).
+- The tokenizer no longer stores a base64 run that a letter or digit outside ASCII goes on from as base64 (it was cut
+  out of a longer word). Folders written before read as they did.
+
 ### Changed (breaking)
 
 - `Frame::len`, `is_empty` and `pending_rows`, `Store::pending_rows`, `frame_names`, `lookup_word` and
