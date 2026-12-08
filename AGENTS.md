@@ -6,7 +6,7 @@ Instructions for coding agents (and the rules this repository holds them to). Tw
 - **Section 4:** you change this repository.
 
 Facts for people (what the crate is, how to use it, its recipes, options, column types, benchmarks, the layout and the
-commands) are in [README.md](README.md). This guide describes 0.6.0 and the changes since (`CHANGELOG.md`, "Unreleased").
+commands) are in [README.md](README.md). This guide describes 0.6.1 and the changes since (`CHANGELOG.md`, "Unreleased").
 
 ## 1. Golden rules
 

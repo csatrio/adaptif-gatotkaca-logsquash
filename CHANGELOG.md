@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-09
+
+A documentation release: the code and the on-disk format are those of 0.6.0.
+
 ### Changed
 
 - `AGENTS.md` holds the instructions for coding agents only: the rules for writing code with the crate, and (merged from
