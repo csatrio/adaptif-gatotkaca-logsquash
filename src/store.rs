@@ -7705,6 +7705,56 @@ mod tests {
         assert!(matches!(shared.reload_from(&manifest), Err(Error::Corrupt(_))));
     }
 
+    /// `word_ci` folds fully, also where the fold changes the length: `ß` matches "ss" and "SS" and back, `ﬁ` matches
+    /// "fi". A single character is a character symbol and not in the fold index, so such a query scans.
+    #[test]
+    fn word_ci_matches_folds_of_another_length() {
+        for indexed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::create(dir.path(), options()).unwrap();
+            let column = Column::new("msg", ColumnType::String);
+            let column = if indexed { column.index_words().case_insensitive() } else { column };
+            let frame = store.create_frame("t", Schema::new(vec![column]).unwrap()).unwrap();
+            for text in ["ß", "ss", "SS", "Straße", "ﬁ x", "fi y", "FI", "s", "nothing"] {
+                frame.push_row(&[Value::Str(text)]).unwrap();
+            }
+            let rows = |word: &str| -> Vec<u64> { frame.search(&Query::new().word_ci(0, word)).unwrap().map(Result::unwrap).collect() };
+            for _ in ["pending", "committed"] {
+                assert_eq!(rows("ss"), [0, 1, 2], "indexed {indexed}");
+                assert_eq!(rows("ß"), [0, 1, 2], "indexed {indexed}");
+                assert_eq!(rows("ẞ"), [0, 1, 2], "indexed {indexed}");
+                assert_eq!(rows("fi"), [4, 5, 6], "indexed {indexed}");
+                assert_eq!(rows("ﬁ"), [4, 5, 6], "indexed {indexed}");
+                assert_eq!(rows("straße"), [3], "indexed {indexed}");
+                assert_eq!(rows("s"), [7], "a fold of one character is not a word's");
+                store.commit().unwrap();
+            }
+        }
+    }
+
+    /// A range on a `TimestampTz` column is by instant: the rows at an end of the range are in it whatever their offset
+    /// (the cell holds the offset too, below the instant). `equals` compares the instant and the offset.
+    #[test]
+    fn a_timestamp_tz_range_is_by_instant() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("t", Schema::new(vec![Column::new("ts", ColumnType::TimestampTz)]).unwrap()).unwrap();
+        const T: i64 = 1_795_256_130_000;
+        for (millis, offset_minutes) in [(T - 1, 0), (T, 0), (T, 420), (T, -300), (T + 1, -300)] {
+            frame.push_row(&[Value::TimestampTz { millis, offset_minutes }]).unwrap();
+        }
+        let at = |offset_minutes| Some(Value::TimestampTz { millis: T, offset_minutes });
+        let count = |query: Query| frame.count(&query).unwrap();
+        for _ in ["pending", "committed"] {
+            assert_eq!(count(Query::new().range(0, at(0), at(0))), 3, "the instant T at any offset");
+            assert_eq!(count(Query::new().range(0, at(420), at(-300))), 3, "the offsets of the bounds do not matter");
+            assert_eq!(count(Query::new().range(0, at(0), None)), 4);
+            assert_eq!(count(Query::new().range(0, None, at(0))), 4);
+            assert_eq!(count(Query::new().equals(0, Value::TimestampTz { millis: T, offset_minutes: 420 })), 1, "exact");
+            store.commit().unwrap();
+        }
+    }
+
     /// A float range is in IEEE 754 total order, pending and committed alike (`DESIGN.md` decision 191).
     #[test]
     fn a_float_range_follows_the_total_order() {

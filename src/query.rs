@@ -253,6 +253,9 @@ pub(crate) enum Prepared {
         fold_hash: u64,
         folded: String,
         ci: bool,
+        /// Case-insensitive, and some single character folds to `folded` too (`ß` to `ss`): such a character is a
+        /// character symbol, not a word, so the fold index does not list its rows and the rows are scanned.
+        char_fold: bool,
     },
     WordSingle {
         column: usize,
@@ -304,6 +307,25 @@ fn encode_bound(col: &crate::schema::Column, ty: ColumnType, value: &OwnedValue)
     cell::encode(ty, &col.name, &value.as_value())?.ok_or_else(|| Error::TypeMismatch { column: col.name.clone() })
 }
 
+/// Whether a single character's full case fold is `folded` (`ß` and `ẞ` to "ss", `ﬁ` to "fi"). Only a fold of more
+/// than one character can be one of another length than its character; Unicode's (the `F` entries of
+/// `CaseFolding.txt`) all come from characters between U+00DF and U+FB17, so those are the ones collected, once.
+fn char_folds_to(folded: &str) -> bool {
+    static LONG_FOLDS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    if folded.chars().nth(1).is_none() {
+        return false;
+    }
+    LONG_FOLDS
+        .get_or_init(|| {
+            (0xDFu32..=0xFB17)
+                .filter_map(char::from_u32)
+                .map(|c| caseless::default_case_fold_str(c.encode_utf8(&mut [0; 4])))
+                .filter(|fold| fold.chars().nth(1).is_some())
+                .collect()
+        })
+        .contains(folded)
+}
+
 /// Resolves the words and values of `query`. Fails on bad columns, types and bounds.
 pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<Vec<Prepared>> {
     let mut out = Vec::new();
@@ -321,11 +343,13 @@ pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<V
                         if ordinal.is_none() && !ci {
                             Prepared::Nothing
                         } else {
+                            let folded = caseless::default_case_fold_str(word);
                             Prepared::WordMulti {
                                 column,
                                 ordinal,
                                 fold_hash: fold_hash(word),
-                                folded: caseless::default_case_fold_str(word),
+                                char_fold: ci && char_folds_to(&folded),
+                                folded,
                                 ci,
                             }
                         }
@@ -375,7 +399,14 @@ pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words) -> Result<V
                     None => Ok(default),
                     Some(v) => encode_bound(col, col.ty, v),
                 };
-                Prepared::Range { column: *column, lo: bound(min, 0)?, hi: bound(max, u64::MAX)? }
+                let (mut lo, mut hi) = (bound(min, 0)?, bound(max, u64::MAX)?);
+                if col.ty == ColumnType::TimestampTz {
+                    // A cell is the instant, then the offset in its low 16 bits (`cell::from_tz`). A range is by instant:
+                    // every offset of the instants at its ends is inside, whatever offset the bounds were given in.
+                    lo &= !0xffff;
+                    hi |= 0xffff;
+                }
+                Prepared::Range { column: *column, lo, hi }
             }
         });
     }
@@ -550,17 +581,24 @@ fn decide(
     }
     let symbols = &scratch.symbols;
     Ok(match filter {
-        Prepared::WordMulti { ordinal, folded, ci, .. } => symbols.iter().any(|s| match s {
+        Prepared::WordMulti { ordinal, folded, ci, char_fold, .. } => symbols.iter().any(|s| match s {
             Symbol::Word(o) if !ci => Some(*o) == *ordinal,
             Symbol::Word(o) => verdicts.fold_equals(u64::from(*o), folded, || words.get(*o)),
+            // `ß` for "ss": a character whose fold is the word's
+            Symbol::Char(x) if *char_fold => verdicts.fold_equals(1 << 32 | u64::from(*x), folded, || Some(x.to_string())),
             _ => false,
         }),
-        Prepared::WordSingle { c, folded, ci, .. } => symbols.iter().any(|s| match s {
-            // the same character has the same fold, so it needs none
-            Symbol::Char(x) if !ci || x == c => x == c,
-            Symbol::Char(x) => verdicts.fold_equals(1 << 32 | u64::from(*x), folded, || Some(x.to_string())),
-            _ => false,
-        }),
+        Prepared::WordSingle { c, folded, ci, .. } => {
+            // "ss" for `ß`: a word whose fold is the character's, possible only when that fold is longer than one
+            let long_fold = *ci && folded.chars().nth(1).is_some();
+            symbols.iter().any(|s| match s {
+                // the same character has the same fold, so it needs none
+                Symbol::Char(x) if !ci || x == c => x == c,
+                Symbol::Char(x) => verdicts.fold_equals(1 << 32 | u64::from(*x), folded, || Some(x.to_string())),
+                Symbol::Word(o) if long_fold => verdicts.fold_equals(u64::from(*o), folded, || words.get(*o)),
+                _ => false,
+            })
+        }
         Prepared::Phrase { syms, .. } => symbols.windows(syms.len()).any(|window| {
             window.iter().zip(syms).all(|(have, want)| match (have, want) {
                 (Symbol::Word(a), QSym::Word(b)) => a == b,
@@ -609,6 +647,8 @@ pub(crate) fn evaluate(
     for filter in filters {
         match filter {
             Prepared::Nothing => return Ok(Vec::new()),
+            // a fold that a single character has too: its rows are not all in the fold index
+            Prepared::WordMulti { char_fold: true, .. } => scans.push(filter),
             Prepared::WordMulti { column, ordinal, fold_hash, ci, .. } => {
                 let list = if *ci {
                     usable(*column, KIND_FOLD).map(|i| i.postings(*column, KIND_FOLD, *fold_hash))
@@ -939,6 +979,7 @@ mod tests {
             fold_hash: fold_hash("timeout"),
             folded: "disk".into(),
             ci: true,
+            char_fold: false,
         }];
         assert_eq!(run(&word, TextMatch::Hash), timeout_rows);
         assert!(run(&word, TextMatch::HashAndBytes).is_empty());

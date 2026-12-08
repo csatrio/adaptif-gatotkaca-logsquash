@@ -47,6 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A relative `pending_dir` is resolved once, when the store is opened: a later change of the current directory no
   longer makes every commit fail with "the pending settings changed after open".
 - `CommitPolicy::max_age` of more than 2^64 ms no longer wraps to a short age.
+- A range on a `TimestampTz` column compared the offsets of the rows with that of the bounds: rows exactly at the
+  lower end with a negative offset, or at the upper end with a positive one, were left out. A range is now by instant.
+- `word_ci` missed matches where the case fold changes the length: `word_ci("ss")` did not find `ß`, `word_ci("fi")`
+  did not find `ﬁ`, `word_ci("ß")` did not find "SS". Such queries now scan, and match.
 - `AsyncFrameRows::next` dropped while it read a block (a timeout, a `select`) skipped that row; the cursor now moves
   only when the read is done.
 - A segment index whose row count made the block count wrap passed its check: a debug build panicked, a release build

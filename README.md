@@ -449,6 +449,8 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
 - Local file systems only (or tmpfs): not NFS or other network file systems, for the folder and the `pending_dir`.
 - The dictionary is bounded (64 MiB, about 2 million words). When full, `push_row` fails with `Error::DictionaryFull`
   and no row is half-written: seal this folder and create a new one.
+- A range on a `TimestampTz` column is by instant: a row at an end of the range is in it whatever its offset. `equals`
+  on such a column compares the instant and the offset; `range(c, Some(t), Some(t))` finds an instant at any offset.
 - A range on a float column follows IEEE 754 total order (`f64::total_cmp`), the order floats are stored and sorted
   in, not IEEE `<=`: `-0.0` is below `0.0` (a `min` of `0.0` leaves it out; give `-0.0`), and NaNs lie beyond the
   infinities (a range from `-inf` to `+inf` holds none; an unbounded side holds them).

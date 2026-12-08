@@ -156,7 +156,7 @@ The viewer needs: word/phrase search, equality filters, a time range, sorting an
 **What a word is.** Search works on the symbol streams, so a *word* is a word the tokenizer stored in the heap (two or more characters) or a single character. **Inline runs (UUIDs, hex, base64 and long random-looking ids) are not words** and never match a word or phrase filter; find them with an equality filter on the whole value. Words and phrases are split with the column's splitter, so a phrase is split the way the text was when it was stored. This definition is the same whether a query is answered from an index or by scanning, so results never depend on which indexes exist.
 
 **Filters** (a `Query` is a list of filters combined with AND):
-- `Word { column, word, case_insensitive }`: the string column contains the word (case-insensitive with full Unicode case folding via the `caseless` crate).
+- `Word { column, word, case_insensitive }`: the string column contains the word (case-insensitive with full Unicode case folding via the `caseless` crate). A fold may change the length: `ß` folds to "ss", so `word_ci("ss")` matches the character `ß` and `word_ci("ß")` the word "SS". A character is a character symbol and not in the fold index, so a case-insensitive word that some single character folds to (all such folds come from U+00DF to U+FB17) is checked by scanning.
 - `Phrase { column, text }`: the words of `text` appear next to each other, in order. Candidates come from the intersection of the words' posting lists and are then verified against the symbol streams.
 - `Equals { column, value }`: whole-value equality (`Null` matches null cells). Strings are compared by their decoded text; fixed-size columns by their cell value.
 - `Range { column, min, max }`: inclusive bounds on a fixed-size column; blocks are skipped by their stored minimum and maximum; nulls never match.
@@ -279,7 +279,7 @@ A store is a **folder** covering one day or other time period. All its dataframe
 | 60 | Heap placement in the file? | Chunked `HeapChunk` records plus an in-memory chunk table; words never cross a chunk; one file, incremental saves. |
 | 61 | Edition / MSRV? | Keep edition 2024; `rust-version = "1.85"`. |
 | 62 | Memory bounds? | Dictionary limited to 64 MB, shared across the files of a store folder; when full, a new folder is started for the next set of dataframes. `DictionaryFull` is atomic. (Replaces the earlier 3 GB heap / 1M entry idea.) Whole-string map capped at 1M entries. |
-| 63 | Case-insensitive search? | Per-column schema flag; full Unicode case folding via the `caseless` crate. |
+| 63 | Case-insensitive search? | Per-column schema flag; full Unicode case folding via the `caseless` crate (folds of another length too, since the correctness run of 2026-12-08: see section 6). |
 | 64 | Throughput vs write lock? | Superseded by 149 (0.4.0). Was: simple single-`RwLock`; insert throughput is not a goal. |
 | 65 | HeapChunk size? | Variable: one chunk per commit with all new words. |
 | 66 | Commits? | Explicit `commit()` plus optional automatic commit after N new bytes (default off). |
