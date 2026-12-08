@@ -27,7 +27,7 @@ use crate::maybe::io_impl;
 use crate::pending::{
     ChunkSizes, Epoch, EpochWriter, FrameWriter, MappedFrame, MappedSource, SEALED, now_unix_ms, remove_epoch, remove_other_epochs,
 };
-use crate::query::{self, BufferSource, Page, PageResult, Prepared, Query, RowSource};
+use crate::query::{self, BufferSource, Page, PageResult, Prepared, Query, RowSource, TextMatch};
 use crate::schema::{Column, ColumnFlags, Schema};
 use crate::segment::{
     DEFAULT_MAX_OPEN_SEGMENTS, FilePool, PackFile, Prefetch, SegmentInput, SegmentReader, SegmentReaderAsync, SegmentReaderPinned,
@@ -219,6 +219,10 @@ pub struct StoreOptions {
     pub pending_chunk_max_bytes: u64,
     /// When [`Store::commit_if_due`] commits.
     pub commit_policy: CommitPolicy,
+    /// Whether a search checks the text of the rows an index finds by hash, for `equals` on a text column and
+    /// `word_ci` (default [`TextMatch::Hash`]: it answers from the index alone). [`TextMatch::HashAndBytes`] compares
+    /// the text byte for byte, at a cost: see there.
+    pub text_match: TextMatch,
 }
 
 impl Default for StoreOptions {
@@ -242,6 +246,7 @@ impl Default for StoreOptions {
             pending_chunk_min_bytes: 1 << 20,
             pending_chunk_max_bytes: 64 << 20,
             commit_policy: CommitPolicy::default(),
+            text_match: TextMatch::default(),
         }
     }
 }
@@ -998,6 +1003,8 @@ pub struct Frame<F: FsBase = StdFs> {
     shared: OnceLock<Weak<Shared<F>>>,
     /// `Shared::follows` of the store: whether a read has to look for news of a writer first.
     follows: Arc<AtomicBool>,
+    /// [`StoreOptions::text_match`] of the store.
+    text_match: TextMatch,
 }
 
 impl<F: FsBase> Frame<F> {
@@ -1287,7 +1294,7 @@ impl<F> Frame<F>, async trait FrameAsync {
             // before the evaluation, which does no I/O
             let index = segment.index()?;
             let index = index.as_deref();
-            let rows = aw!(segment.reader.with_blocks(Prefetch::Column, |blocks| query::evaluate(blocks, index, &self.words, prepared)))?;
+            let rows = aw!(segment.reader.with_blocks(Prefetch::Column, |blocks| query::evaluate(blocks, index, &self.words, prepared, self.text_match)))?;
             return Ok(Some((segment.start, rows)));
         }
         let (buffer, rows, base) = match unit - view.segments().len() {
@@ -1303,7 +1310,7 @@ impl<F> Frame<F>, async trait FrameAsync {
         }
         let found = buffer.with_source(rows, |source| {
             let index = buffer.index(source, &self.schema, &self.words)?;
-            query::evaluate(source, index.as_deref(), &self.words, prepared)
+            query::evaluate(source, index.as_deref(), &self.words, prepared, self.text_match)
         })?;
         Ok(Some((base, found)))
     }
@@ -2272,6 +2279,7 @@ impl<F> Store<F>, async trait StoreAsync {
                     state: Snapshot::new(state),
                     shared: OnceLock::new(),
                     follows: follows.clone(),
+                    text_match: options.text_match,
                 })
             })
             .collect();
@@ -2380,6 +2388,7 @@ impl<F> Store<F>, async trait StoreAsync {
             state: Snapshot::new(FrameState::new(Vec::new(), 0, 0, pending)),
             shared: OnceLock::new(),
             follows: s.follows.clone(),
+            text_match: s.options.text_match,
         });
         let _ = frame.shared.set(Arc::downgrade(s));
         let mut all: Vec<Arc<Frame<F>>> = frames.to_vec();
@@ -3460,6 +3469,7 @@ impl<F> Shared<F>, async trait SharedAsync {
                 state: Snapshot::new(state),
                 shared: OnceLock::new(),
                 follows: self.follows.clone(),
+                text_match: self.options.text_match,
             });
             if let Some(me) = self.me.get() {
                 let _ = frame.shared.set(me.clone());

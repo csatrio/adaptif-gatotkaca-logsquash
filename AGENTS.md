@@ -319,6 +319,7 @@ folder size.
 | Pending rows off the disk | `pending_dir: Some("/dev/shm/logs".into())` (no disk writeback; pending rows lost on reboot; a copy of a folder does not take its original's pending rows) |
 | 0.1 behaviour, fastest push | `pending: PendingMode::Memory` (pending rows lost on exit; readers see commits only) |
 | Commit by age or size | `commit_policy: CommitPolicy { max_bytes, max_age: Some(Duration::from_secs(600)) }` |
+| Searches that log text from other people cannot steer | `text_match: TextMatch::HashAndBytes` (an `equals` on a text and a `word_ci` check the text of what the index finds by hash; `word_ci` about 55 times and `equals` 6 times as slow) |
 | Many producing threads or tasks | `frame.ingest(IngestOptions::default())`, one `sender()` per producer |
 | An async runtime with more than 32 threads | `PoolFs::configure_default(PoolOptions { threads: 2, producers: <runtime threads> })` before the first store |
 

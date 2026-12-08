@@ -72,7 +72,7 @@ pub use fs::{
     AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode, PoolFile, PoolFs, PoolOptions, StdFile, StdFs,
 };
 pub use ingest::{IngestOptions, IngestSender, IngestWriter};
-pub use query::{Filter, OrderBy, Page, PageResult, Query};
+pub use query::{Filter, OrderBy, Page, PageResult, Query, TextMatch};
 pub use schema::{Column, ColumnFlags, Schema};
 pub use splitter::{ColumnSplitter, DefaultSplitter, JsonEscapeSplitter, Splitter};
 pub use store::{

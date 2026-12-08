@@ -104,6 +104,28 @@ impl Query {
     }
 }
 
+/// How a search with an index finds the rows of an `equals` on a text and of a case-insensitive word
+/// ([`StoreOptions::text_match`](crate::StoreOptions::text_match)).
+///
+/// Their indexes are keyed by a 64-bit hash of the text, or of the folded word: two texts with the same hash share a
+/// posting list. A search without an index always compares the text itself, as do a case-sensitive word (keyed by
+/// the word's ordinal), a phrase and an `equals` on a value that is not text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextMatch {
+    /// The posting list is the answer, read from the index alone. A row whose text has the same hash as the one asked
+    /// for is returned too. Texts that collide by chance are rare (for 2 million distinct texts in a column, about one
+    /// store in ten million has a pair), but texts can be made to collide on purpose (xxh3 is not built to resist it),
+    /// for example log lines written by a user to show up in someone else's search. The default, as before 0.6.
+    #[default]
+    Hash,
+    /// The rows of the posting list are checked: the text is decoded and compared byte for byte (the folded words for
+    /// `word_ci`), so a row is returned only when it matches. Choose it when the logged text comes from people who
+    /// should not be able to put rows into another search. It reads the row heap of every candidate row, as a phrase
+    /// does: on the benchmark corpus a `word_ci` took 55 times as long (15 µs to 830 µs), an `equals` on a text 6 times
+    /// (28 µs to 174 µs), a page of 50 by `equals` 1.8 times (`DESIGN.md` decision 193).
+    HashAndBytes,
+}
+
 /// Sort order of a page of results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrderBy {
@@ -551,8 +573,16 @@ fn decide(
     })
 }
 
-/// The ascending row numbers of `src` that match every filter. `index` is the index of these rows, if there is one.
-pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words: &Words, filters: &[Prepared]) -> Result<Vec<u32>> {
+/// The ascending row numbers of `src` that match every filter. `index` is the index of these rows, if there is one;
+/// `text_match` says whether the rows of its hashed posting lists are checked.
+pub(crate) fn evaluate(
+    src: &impl RowSource,
+    index: Option<&SegmentIndex>,
+    words: &Words,
+    filters: &[Prepared],
+    text_match: TextMatch,
+) -> Result<Vec<u32>> {
+    let check_hashed = text_match == TextMatch::HashAndBytes;
     let mut exact: Vec<Vec<u32>> = Vec::new();
     let mut scans: Vec<&Prepared> = Vec::new();
     let mut ranges: Vec<(usize, u64, u64)> = Vec::new();
@@ -586,7 +616,13 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
                     usable(*column, KIND_WORD).map(|i| i.postings(*column, KIND_WORD, u64::from(ordinal.unwrap_or(u32::MAX))))
                 };
                 match list {
-                    Some(postings) => exact.push(in_range(postings?)?),
+                    Some(postings) => {
+                        exact.push(in_range(postings?)?);
+                        // a fold hash may be shared by another fold; an ordinal is exact
+                        if *ci && check_hashed {
+                            scans.push(filter);
+                        }
+                    }
                     None => scans.push(filter),
                 }
             }
@@ -606,7 +642,13 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
                     Target::Null => None,
                 };
                 match (usable(*column, KIND_EQUAL), key) {
-                    (Some(i), Some(key)) => exact.push(in_range(i.postings(*column, KIND_EQUAL, key)?)?),
+                    (Some(i), Some(key)) => {
+                        exact.push(in_range(i.postings(*column, KIND_EQUAL, key)?)?);
+                        // a text is keyed by its hash, which another text may share; a cell is exact
+                        if matches!(target, Target::Text { .. }) && check_hashed {
+                            scans.push(filter);
+                        }
+                    }
                     _ => scans.push(filter),
                 }
             }
@@ -745,7 +787,8 @@ mod tests {
         ];
         for (query, keep) in &cases {
             let prepared = prepare(query, frame.schema(), &words).unwrap();
-            let found = frame.with_inner(|inner| evaluate(&BufferSource::all(inner), None, &words, &prepared)).unwrap();
+            let found =
+                frame.with_inner(|inner| evaluate(&BufferSource::all(inner), None, &words, &prepared, TextMatch::default())).unwrap();
             assert_eq!(found, filtered(&frame, keep), "{query:?}");
         }
     }
@@ -823,7 +866,7 @@ mod tests {
             .with_inner(|inner| {
                 let source = Skipping { rows: BufferSource::all(inner), skipped: Cell::new(0), seen: Default::default() };
                 // the first row of each level is skipped and kept as "not decided"; the later ones are decided by their entry
-                let found = evaluate(&source, None, &words, &prepared)?;
+                let found = evaluate(&source, None, &words, &prepared, TextMatch::default())?;
                 let expected: Vec<u32> = (0..60).filter(|id| id % 3 == 1 || [0, 2].contains(id)).filter(|id| id % 50 != 7).collect();
                 assert_eq!(found, expected);
                 assert_eq!(source.skipped(), 3);
@@ -864,6 +907,53 @@ mod tests {
         }
     }
 
+    /// A collision of the hashes the text indexes are keyed by, simulated: the filter asks for one text with the hash
+    /// of another, so the index's list holds rows of the other text. `Hash` returns them; `HashAndBytes` compares the
+    /// text and returns none. Without a collision both give the same rows.
+    #[test]
+    fn hashed_lists_are_checked_byte_for_byte_unless_hash_only() {
+        let (frame, words) = frame(1000);
+        let schema = Schema::new(vec![
+            Column::new("id", ColumnType::U64),
+            Column::new("level", ColumnType::String).index_equality(),
+            Column::new("msg", ColumnType::String).index_words().case_insensitive(),
+        ])
+        .unwrap();
+        let index = frame.with_inner(|inner| crate::index::build_index(&BufferSource::all(inner), &schema, &words)).unwrap();
+        let index = SegmentIndex::from_vec(index).unwrap();
+        let run = |prepared: &[Prepared], text_match| {
+            frame.with_inner(|inner| evaluate(&BufferSource::all(inner), Some(&index), &words, prepared, text_match)).unwrap()
+        };
+        let warn_rows = filtered(&frame, |r| text(&r[1]) == Some("warn"));
+        let timeout_rows = filtered(&frame, |r| text(&r[2]).is_some_and(|t| t.contains("timeout")));
+        assert!(!warn_rows.is_empty() && !timeout_rows.is_empty());
+
+        // "INFO" with the hash of "warn"
+        let equals = [Prepared::Equals { column: 1, target: Target::Text { text: "INFO".into(), hash: xxh3(b"warn", 0) } }];
+        assert_eq!(run(&equals, TextMatch::Hash), warn_rows, "hash only: the rows of the other text");
+        assert!(run(&equals, TextMatch::HashAndBytes).is_empty(), "checked: none of them is INFO");
+        // "disk", case-insensitive, with the fold hash of "timeout"
+        let word = [Prepared::WordMulti {
+            column: 2,
+            ordinal: words.lookup("disk"),
+            fold_hash: fold_hash("timeout"),
+            folded: "disk".into(),
+            ci: true,
+        }];
+        assert_eq!(run(&word, TextMatch::Hash), timeout_rows);
+        assert!(run(&word, TextMatch::HashAndBytes).is_empty());
+
+        for query in [Query::new().equals(1, Value::Str("warn")), Query::new().word_ci(2, "TIMEOUT"), Query::new().word_ci(2, "absent")] {
+            let prepared = prepare(&query, &schema, &words).unwrap();
+            let (hash, bytes) = (run(&prepared, TextMatch::Hash), run(&prepared, TextMatch::HashAndBytes));
+            assert_eq!(hash, bytes, "{query:?}");
+            assert_eq!(
+                bytes,
+                frame.with_inner(|inner| evaluate(&BufferSource::all(inner), None, &words, &prepared, TextMatch::Hash)).unwrap()
+            );
+        }
+    }
+
     #[test]
     fn a_short_list_checks_the_range_row_by_row_and_a_range_nothing_holds_reads_nothing() {
         let (frame, words) = frame(4000);
@@ -880,7 +970,7 @@ mod tests {
             let prepared = prepare(query, &schema, &words).unwrap();
             frame.with_inner(|inner| {
                 let source = Counting { rows: BufferSource::all(inner), cells: Cell::new(0), ranges: Cell::new(0), may_match };
-                let found = evaluate(&source, Some(&index), &words, &prepared).unwrap();
+                let found = evaluate(&source, Some(&index), &words, &prepared, TextMatch::default()).unwrap();
                 (found, source.cells.get(), source.ranges.get())
             })
         };
