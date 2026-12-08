@@ -81,7 +81,7 @@ This is a library. A server or web app calls it; neither is part of this crate.
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-logsquash = "0.5"
+adaptif-gatotkaca-logsquash = "0.6"
 ```
 
 ```rust

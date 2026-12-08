@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+Correctness fixes found by review, search fixes for long ids and case folds, and a breaking change: the counts and the
+word lookups of a read-only store return a `Result`, so a failed read is no longer reported as 0 rows or no word. Add
+`?` at each call (`DESIGN.md` decision 192). Folders written by 0.5.0 open as they are: the on-disk formats are unchanged.
+
 ### Added
 
 - `StoreOptions::text_match` (`TextMatch`): `HashAndBytes` makes a search check, byte for byte, the rows that the
