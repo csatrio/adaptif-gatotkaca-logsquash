@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer makes every commit fail with "the pending settings changed after open".
 - `CommitPolicy::max_age` of more than 2^64 ms no longer wraps to a short age.
 - A leftover `.tmp` file that cannot be removed is reported as such, not as `AlreadyExists`.
+- A compressed block, segment index or heap block whose stated length was damaged made zstd allocate up to 4 GiB
+  before it failed (an abort where the allocation fails). The length is now checked against the frame first.
+- A commit that failed after it had begun writing a segment file, and could not remove it, failed again with
+  `AlreadyExists` at every retry until the store was reopened. The retry now writes over the file.
+- `IngestSender::send` without `bounded` spun forever when the memory for rows on the way could not grow. It now
+  returns `Error::Io` of kind `OutOfMemory`, and the row is dropped.
+- A commit deleted the pending files of an old epoch whose header it could not open for the moment, so a reader on
+  that epoch was not moved on. Those files now stay until the next commit.
 
 ## [0.5.0] - 2026-12-07
 

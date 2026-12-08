@@ -211,7 +211,7 @@ impl SegmentIndex {
                 .get(8..12)
                 .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
                 .ok_or_else(|| Error::Corrupt("segment index file"))?;
-            let raw = zstd::bulk::decompress(&bytes[12..], raw_len).map_err(|_| Error::Corrupt("segment index does not decompress"))?;
+            let raw = crate::codec::decompress_exact(&bytes[12..], raw_len as u64, "segment index does not decompress")?;
             return Self::from_vec(raw);
         }
         Self::from_bytes(bytes)

@@ -41,7 +41,7 @@
 use crate::error::{Error, Result};
 use crate::snapshot::{Snapshot, SnapshotOption};
 use crate::types::{OwnedValue, Value};
-use adaptif_gatotkaca_utils::{GkReceiver, GkSender, GkTreiberChannel, GkTreiberChannelConfig, GkTreiberChannelError};
+use adaptif_gatotkaca_utils::{GkReceiver, GkSender, GkTreiberChannel, GkTreiberChannelConfig, GkTreiberChannelError, GkTrySendError};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -206,6 +206,8 @@ struct Shared {
     closed: model::AtomicBool,
     /// Cleared when the ingest thread ends, however it ends.
     alive: AtomicBool,
+    /// [`IngestOptions::bounded`]: a full channel is a wait, not out of memory.
+    bounded: bool,
     pushed: AtomicU64,
     failed: AtomicU64,
     /// The first error since the last flush. Only the ingest thread fills it, and only when it is empty; a flush
@@ -330,6 +332,7 @@ pub(crate) fn start(
         writable,
         closed: model::AtomicBool::new(false),
         alive: AtomicBool::new(true),
+        bounded: options.bounded,
         pushed: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         first_error: SnapshotOption::empty(),
@@ -512,19 +515,43 @@ impl IngestSender {
     /// With [`IngestOptions::bounded`] it waits while this sender has 4,096 rows on the way; otherwise it never waits.
     /// Fails with [`Error::ReadOnly`] if the writer was closed or dropped or the store was sealed or dropped: the row
     /// is dropped and not counted as failed. A wait for room ends with that error too when the writer is closed.
+    /// Without `bounded`, fails with [`Error::Io`] of kind [`std::io::ErrorKind::OutOfMemory`] when the memory for rows
+    /// on the way cannot grow: the row is dropped, and a later row may go through.
     pub fn send(&mut self, row: Vec<OwnedValue>) -> Result<()> {
         if self.refused || !self.shared.writable.load(Ordering::Acquire) {
             return Err(Error::ReadOnly);
         }
         // The handshake with a close is in `Lane::offer`.
-        if !self.lane.offer(&self.shared.closed) || self.rows.send(Message::Row { lane: self.lane.clone(), values: row }).is_err() {
-            // The row goes nowhere (the channel hands it back when the thread is gone): take it off `sent`, or a flush
-            // would wait for it.
-            self.lane.take_back();
-            self.refused = true;
-            return Err(Error::ReadOnly);
+        if !self.lane.offer(&self.shared.closed) {
+            return Err(self.refuse());
         }
-        Ok(())
+        let message = Message::Row { lane: self.lane.clone(), values: row };
+        // An unbounded channel is full only when it cannot allocate: `send` would wait for memory forever.
+        let sent = if self.shared.bounded {
+            self.rows.send(message).map_err(|_| Error::ReadOnly)
+        } else {
+            self.rows.try_send(message).map_err(|e| match e {
+                GkTrySendError::Closed(_) => Error::ReadOnly,
+                GkTrySendError::Full(_) => Error::Io(std::io::ErrorKind::OutOfMemory.into()),
+            })
+        };
+        match sent {
+            Ok(()) => Ok(()),
+            Err(Error::ReadOnly) => Err(self.refuse()),
+            Err(e) => {
+                // the row goes nowhere: take it off `sent`, or a flush would wait for it
+                self.lane.take_back();
+                Err(e)
+            }
+        }
+    }
+
+    /// The row goes nowhere, and no later one will (the channel hands it back when the thread is gone): takes it off
+    /// `sent`, or a flush would wait for it.
+    fn refuse(&mut self) -> Error {
+        self.lane.take_back();
+        self.refused = true;
+        Error::ReadOnly
     }
 }
 

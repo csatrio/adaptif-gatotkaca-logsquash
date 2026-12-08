@@ -22,6 +22,25 @@ impl Compressor {
     }
 }
 
+/// Decompresses the zstd frame `comp`, whose content is `raw_len` bytes as a file says, or fails with
+/// `Error::Corrupt(what)`.
+///
+/// `raw_len` comes from a header that no checksum may cover, and zstd allocates it before it decompresses: so it is
+/// compared first with the size the frame states (every frame the crate writes states it), and a damaged length fails
+/// without the allocation, which could abort the process.
+pub(crate) fn decompress_exact(comp: &[u8], raw_len: u64, what: &'static str) -> Result<Vec<u8>> {
+    match zstd::zstd_safe::get_frame_content_size(comp) {
+        Ok(Some(stated)) if stated == raw_len => {}
+        _ => return Err(Error::Corrupt(what)),
+    }
+    let raw_len = usize::try_from(raw_len).map_err(|_| Error::Corrupt(what))?;
+    let raw = zstd::bulk::decompress(comp, raw_len).map_err(|_| Error::Corrupt(what))?;
+    if raw.len() != raw_len {
+        return Err(Error::Corrupt(what));
+    }
+    Ok(raw)
+}
+
 /// Appends binary values to a buffer.
 #[derive(Default)]
 pub(crate) struct Writer {
@@ -110,6 +129,21 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "zstd is foreign code")]
+    fn a_damaged_raw_length_is_corrupt_before_any_allocation() {
+        let raw: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let comp = Compressor::new(3).unwrap().compress(&raw).unwrap();
+        assert_eq!(decompress_exact(&comp, raw.len() as u64, "x").unwrap(), raw);
+        // a high bit flipped in a header no checksum covers: would ask zstd for 4 GiB
+        for wrong in [raw.len() as u64 | 0x8000_0000, raw.len() as u64 - 1, raw.len() as u64 + 1, 0, u64::MAX] {
+            assert!(matches!(decompress_exact(&comp, wrong, "x"), Err(Error::Corrupt("x"))), "{wrong}");
+        }
+        assert!(matches!(decompress_exact(b"not zstd", 8, "x"), Err(Error::Corrupt("x"))));
+        let empty = Compressor::new(3).unwrap().compress(&[]).unwrap();
+        assert_eq!(decompress_exact(&empty, 0, "x").unwrap(), Vec::<u8>::new());
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "zstd is foreign code")]

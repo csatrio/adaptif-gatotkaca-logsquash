@@ -267,7 +267,8 @@ assert_eq!(logs.len(), 200);
   next folder on `DictionaryFull`/`HeapFull` (golden rule 7) calls `push_row` itself, which returns the error of its row.
 - `flush` and `close` block the calling thread: from async code call them in `spawn_blocking`.
 - `IngestOptions { bounded: true }` makes `send` wait while that sender has 4,096 rows on the way (backpressure);
-  by default it never waits and a slow store shows as growing memory.
+  by default it never waits and a slow store shows as growing memory (`send` fails with `Error::Io` of kind
+  `OutOfMemory` if that memory cannot grow).
 - After `close`, a seal or the drop of the store, `send` fails with `Error::ReadOnly`. Close the writer before you
   seal.
 

@@ -583,6 +583,15 @@ impl<F> F, pub(crate) trait FsExt, async trait AsyncFsExt {
         Ok(())
     }
 
+    /// Writes `bytes` to the file `path`, created or truncated, and syncs it. For a file that no manifest names yet, whose
+    /// leftover from a failed attempt is to be written over.
+    fn write_whole_file(&self, path: &Path, bytes: Vec<u8>) -> Result<()> {
+        let file = aw!(self.open(path, OpenMode::Create))?;
+        aw!(file.write_all_at(0, bytes))?;
+        aw!(file.sync_all())?;
+        Ok(())
+    }
+
     /// Writes `bytes` to `<path>.tmp`, syncs it and renames it to `path`, so a crash never leaves a half-written `path`.
     fn write_file_atomically(&self, path: &Path, bytes: Vec<u8>) -> Result<()> {
         let mut tmp = path.as_os_str().to_owned();

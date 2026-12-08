@@ -108,9 +108,20 @@ pub(crate) fn remove_other_epochs(dir: &Path, store_id: u128, keep: &[u64], supe
         }
         let prefix = epoch_prefix(store_id, epoch);
         if oldest_kept.is_some_and(|kept| epoch < kept) {
-            if let Ok(header) = CounterFile::open(&dir.join(format!("{prefix}.hdr")), true) {
-                if header.load(SUPERSEDED) == 0 {
-                    header.store(SUPERSEDED, superseded);
+            match CounterFile::open(&dir.join(format!("{prefix}.hdr")), true) {
+                Ok(header) => {
+                    if header.load(SUPERSEDED) == 0 {
+                        header.store(SUPERSEDED, superseded);
+                    }
+                }
+                // No header, or one nobody can read: no reader follows it, so there is nobody to move on.
+                Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => {}
+                Err(Error::Corrupt(_) | Error::UnsupportedVersion) => {}
+                // A header that could not be opened now (no file handle left, permissions): a reader on the epoch
+                // would not be moved on if its files went. They stay, and the next call tries again.
+                Err(_) => {
+                    complete = false;
+                    continue;
                 }
             }
         }

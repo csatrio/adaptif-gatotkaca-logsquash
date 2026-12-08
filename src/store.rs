@@ -548,7 +548,7 @@ fn decode_heap_records(records: &[u8], first: u32, committed_words: u32, mut eac
         if xxh3(comp, 0) != checksum {
             return Err(Error::Corrupt("heap block checksum"));
         }
-        let raw = zstd::bulk::decompress(comp, raw_len as usize).map_err(|_| Error::Corrupt("heap block does not decompress"))?;
+        let raw = crate::codec::decompress_exact(comp, u64::from(raw_len), "heap block does not decompress")?;
         let mut pos = 0;
         for _ in 0..words {
             let len = varint::get(&raw, &mut pos)? as usize;
@@ -3147,7 +3147,10 @@ impl<F> Shared<F>, async trait SharedAsync {
 
     /// Writes the bytes of the segment `file` and of its index (`.seg` -> `.idx`) into the folder.
     fn write_segment_files(&self, file: &str, segment: Vec<u8>, index: Option<Vec<u8>>) -> Result<()> {
-        aw!(self.fs.write_new_file(&self.dir.join(file), segment))?;
+        // Not `write_new_file`: a commit that failed may have left this file (a write that failed half way, or a
+        // removal that failed), and its retry, under the same name, would fail with `AlreadyExists` until a reopen.
+        // No manifest names the file yet, so nobody reads it.
+        aw!(self.fs.write_whole_file(&self.dir.join(file), segment))?;
         if let Some(index) = index {
             aw!(self.fs.write_file_atomically(&self.dir.join(file.replace(".seg", ".idx")), index))?;
         }
@@ -3155,8 +3158,9 @@ impl<F> Shared<F>, async trait SharedAsync {
     }
 
     /// Removes what a commit that failed wrote of the segment `file` and its index. A failure is not reported: the
-    /// commit already returns its own error, files that were never written are the usual case, and whatever stays is
-    /// removed when the store is next opened for writing (`Store::open_from`).
+    /// commit already returns its own error, files that were never written are the usual case, the retry of the
+    /// commit writes over what stays (`write_segment_files`), and the next open for writing removes it
+    /// (`Store::open_from`).
     fn remove_segment_files(&self, file: &str) {
         let _ = aw!(self.fs.remove_file(&self.dir.join(file)));
         let _ = aw!(self.fs.remove_file(&self.dir.join(file.replace(".seg", ".idx"))));

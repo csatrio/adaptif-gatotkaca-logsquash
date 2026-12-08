@@ -677,7 +677,7 @@ impl<F: FsBase> SegmentReader<F> {
         if xxh3(comp, 0) != block.checksum {
             return Err(Error::Corrupt("block checksum"));
         }
-        zstd::bulk::decompress(comp, block.raw_len as usize).map_err(|_| Error::Corrupt("block does not decompress"))
+        crate::codec::decompress_exact(comp, u64::from(block.raw_len), "block does not decompress")
     }
 
     /// Keeps a decoded block for reuse, under the limits of the cache (see [`StoreCache`]).
@@ -768,7 +768,7 @@ impl<F> SegmentReader<F>, async pub(crate) trait SegmentReaderAsync {
         if xxh3(&comp, 0) != checksum {
             return Err(Error::Corrupt("segment index checksum"));
         }
-        let index = Index::decode(&zstd::bulk::decompress(&comp, raw_len as usize).map_err(|_| Error::Corrupt("segment index"))?)?;
+        let index = Index::decode(&crate::codec::decompress_exact(&comp, u64::from(raw_len), "segment index")?)?;
         if index.columns as usize != columns {
             return Err(Error::Corrupt("segment column count"));
         }
