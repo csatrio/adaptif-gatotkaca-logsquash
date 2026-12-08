@@ -551,6 +551,15 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
     let mut scans: Vec<&Prepared> = Vec::new();
     let mut ranges: Vec<(usize, u64, u64)> = Vec::new();
     let usable = |column: usize, kind: u8| index.filter(|i| i.has(column, kind));
+    // A posting list is ascending (checked by `postings`), so its last row bounds it: a damaged index must not name a
+    // row of the next segment, or one past the end.
+    let in_range = |list: Option<Vec<u32>>| -> Result<Vec<u32>> {
+        let list = list.unwrap_or_default();
+        match list.last() {
+            Some(&last) if u64::from(last) >= src.row_count() => Err(Error::Corrupt("posting list row")),
+            _ => Ok(list),
+        }
+    };
     // Before anything is read: a filter that nothing can match, and a range that the source knows it does not hold
     // (a segment by the smallest and largest cell of its blocks). A query for one hour then costs nothing in the
     // segments of the other hours.
@@ -571,7 +580,7 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
                     usable(*column, KIND_WORD).map(|i| i.postings(*column, KIND_WORD, u64::from(ordinal.unwrap_or(u32::MAX))))
                 };
                 match list {
-                    Some(postings) => exact.push(postings?.unwrap_or_default()),
+                    Some(postings) => exact.push(in_range(postings?)?),
                     None => scans.push(filter),
                 }
             }
@@ -579,7 +588,7 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
             Prepared::Phrase { column, ordinals, .. } => {
                 if let Some(i) = usable(*column, KIND_WORD) {
                     for o in ordinals {
-                        exact.push(i.postings(*column, KIND_WORD, u64::from(*o))?.unwrap_or_default());
+                        exact.push(in_range(i.postings(*column, KIND_WORD, u64::from(*o))?)?);
                     }
                 }
                 scans.push(filter); // the phrase itself is always verified against the symbols
@@ -591,7 +600,7 @@ pub(crate) fn evaluate(src: &impl RowSource, index: Option<&SegmentIndex>, words
                     Target::Null => None,
                 };
                 match (usable(*column, KIND_EQUAL), key) {
-                    (Some(i), Some(key)) => exact.push(i.postings(*column, KIND_EQUAL, key)?.unwrap_or_default()),
+                    (Some(i), Some(key)) => exact.push(in_range(i.postings(*column, KIND_EQUAL, key)?)?),
                     _ => scans.push(filter),
                 }
             }

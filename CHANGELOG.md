@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A writer process killed between the two stores that publish its pending rows left a chunk that the next
+  `Store::open` mis-handled: the next push panicked (debug build) or wrote outside its chunk and served stale bytes
+  (release build). The reopened writer now drops that chunk, and readers never map it.
+- A panic of an async runtime's waker, when a pool worker sent a reply, ended that worker for good; with every worker
+  gone, every `AsyncStore` file call in the process waited forever. The worker now survives it.
+- `Column::format_value` panicked on a `builtin:rfc2822` column whose value is outside the years 0 to 9999; it now
+  returns `Error::DateParse`.
+- A damaged index file (its checksum is checked only by `verify`) could make a query allocate gigabytes and abort,
+  count a row twice, or return rows of the next segment. Such posting lists are now `Error::Corrupt`.
+- A store with the same id as another one in a shared `pending_dir` (a copy) took over the other's pending rows when
+  the other's manifest could not be read for a reason other than "not found" (permissions, I/O). It now leaves them.
+- A relative `pending_dir` is resolved once, when the store is opened: a later change of the current directory no
+  longer makes every commit fail with "the pending settings changed after open".
+- `CommitPolicy::max_age` of more than 2^64 ms no longer wraps to a short age.
+- A leftover `.tmp` file that cannot be removed is reported as such, not as `AlreadyExists`.
+
 ## [0.5.0] - 2026-12-07
 
 Faster reads, scans and commits, a choice of what a store keeps in memory, and a folder layout of five files. The

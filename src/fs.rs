@@ -588,8 +588,12 @@ impl<F> F, pub(crate) trait FsExt, async trait AsyncFsExt {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
-        // left by a write that failed: a file that is not there is the usual case
-        let _ = aw!(self.remove_file(&tmp));
+        // left by a write that failed: a file that is not there is the usual case. Any other failure is returned, since
+        // the create below would fail with a misleading `AlreadyExists`.
+        match aw!(self.remove_file(&tmp)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         aw!(self.write_new_file(&tmp, bytes))?;
         aw!(self.rename(&tmp, path))?;
         Ok(())

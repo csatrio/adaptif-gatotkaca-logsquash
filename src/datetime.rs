@@ -204,6 +204,8 @@ fn split(count: i64, per_second: i64) -> (i64, u32) {
 fn format_instant(format: &TextFormat, dt: &DateTime<FixedOffset>, utc: bool, digits: SecondsFormat) -> Result<String> {
     Ok(match format {
         TextFormat::Iso8601 => dt.to_rfc3339_opts(digits, utc),
+        // `to_rfc2822` panics on a year outside 0 to 9999, which any i64 timestamp column can hold
+        TextFormat::Rfc2822 if !(0..=9999).contains(&dt.year()) => return Err(fail("the year cannot be written in RFC 2822")),
         TextFormat::Rfc2822 => dt.to_rfc2822(),
         TextFormat::Clf => write_with(dt.format(CLF))?,
         TextFormat::Strftime(pattern) => write_with(dt.format(pattern))?,
@@ -353,6 +355,16 @@ mod tests {
         }
         assert!(validate(Date, "builtin:rfc2822").is_err() && validate(TimeOfDay, "builtin:clf").is_err());
         assert!(validate(Date, "strftime:%d.%m.%Y").is_ok() && validate(Date, "builtin:iso8601").is_ok());
+    }
+
+    #[test]
+    fn rfc2822_of_a_year_it_cannot_write_is_an_error_not_a_panic() {
+        // milliseconds pushed into a seconds column by mistake: year 55840
+        assert!(format(ColumnType::TimestampSec, "builtin:rfc2822", &OwnedValue::TimestampSec(1_700_000_000_000)).is_err());
+        assert!(format(ColumnType::TimestampSec, "builtin:rfc2822", &OwnedValue::TimestampSec(-70_000_000_000)).is_err());
+        // the edges of the years it can write
+        assert!(format(ColumnType::TimestampSec, "builtin:rfc2822", &OwnedValue::TimestampSec(253_402_300_799)).is_ok());
+        assert!(format(ColumnType::TimestampSec, "builtin:rfc2822", &OwnedValue::TimestampSec(-62_167_219_200)).is_ok());
     }
 
     #[test]

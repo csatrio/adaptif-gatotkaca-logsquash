@@ -269,6 +269,15 @@ impl StoreOptions {
         }
     }
 
+    /// The options with `pending_dir` made absolute against the current directory of now, so that the commits of a
+    /// store opened with a relative one compare it with the manifest the same way after the process changes directory.
+    fn resolved(mut self) -> Result<Self> {
+        if let Some(path) = &self.pending_dir {
+            self.pending_dir = Some(std::path::absolute(path)?);
+        }
+        Ok(self)
+    }
+
     /// The pending directory as recorded in the manifest: empty for the store folder, else an absolute path.
     fn pending_dir_text(&self) -> Result<String> {
         match &self.pending_dir {
@@ -1795,7 +1804,14 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
         let mut file = lock.file();
         file.read_to_string(&mut owner)?;
         if !owner.is_empty() && owner != me {
-            let still_there = aw!(self.read_manifest(Path::new(&owner))).is_ok_and(|m| m.store_id == store_id);
+            // Only a manifest that is not there (the store was moved or deleted) or names another store frees the files. Any
+            // other failure to read it (permissions, I/O, damage) leaves the owner possibly alive: take nothing, since
+            // taking its pending rows would lose them for it when it opens again.
+            let still_there = match aw!(self.read_manifest(Path::new(&owner))) {
+                Ok(m) => m.store_id == store_id,
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            };
             if still_there {
                 return Ok(Claim::Copy);
             }
@@ -2009,6 +2025,7 @@ io_impl! {
 impl<F> Store<F>, async trait StoreAsync {
     /// [`Store::create`] through the file system `fs`.
     pub fn create_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
+        let options = options.resolved()?;
         let dir = path.as_ref().to_path_buf();
         aw!(fs.create_dir_all(&dir))?;
         let manifest_path = dir.join("manifest");
@@ -2116,6 +2133,7 @@ impl<F> Store<F>, async trait StoreAsync {
     }
 
     fn open_with(fs: &F, dir: &Path, options: StoreOptions, writable: bool) -> Result<Self> {
+        let options = options.resolved()?;
         let mut lock = if writable { Some(acquire_writer_lock(dir)?) } else { None };
         // A reader may read a manifest whose pending files the writer deletes right after, because it committed again:
         // it starts over from the new manifest (DESIGN.md decision 128). The writer lock keeps the manifest of a writer.
@@ -2456,7 +2474,7 @@ impl<F> Store<F>, async trait StoreAsync {
         }
         let max_age = policy.max_age?;
         let oldest = frames.iter().map(|f| f.first_push_ms()).filter(|&ms| ms > 0).min()?;
-        (now_unix_ms().saturating_sub(oldest) >= max_age.as_millis() as u64).then_some(CommitTrigger::Age)
+        (u128::from(now_unix_ms().saturating_sub(oldest)) >= max_age.as_millis()).then_some(CommitTrigger::Age)
     }
 
     /// Writes everything pending to disk: new words, one segment per dataframe with new rows, then the manifest. Rows

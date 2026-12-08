@@ -293,12 +293,22 @@ impl SegmentIndex {
         let mut r = Reader::new(entry(lo));
         let (_, offset, count) = (r.u64()?, r.u64()? as usize, r.u32()? as usize);
         let section = &self.bytes[term.post_offset..term.post_offset + term.post_len];
+        // The index file is checked against its checksum only by `verify`: every varint is at least one byte, so a
+        // damaged count above the bytes left must not size the allocation (it could abort the process).
+        if count > section.len().saturating_sub(offset) {
+            return Err(Error::Corrupt("posting list"));
+        }
         let mut pos = offset;
         let mut rows = Vec::with_capacity(count);
         let mut previous = 0u32;
         for i in 0..count {
             let delta = u32::try_from(varint::get(section, &mut pos)?).map_err(|_| Error::Corrupt("posting list"))?;
-            previous = if i == 0 { delta } else { previous.checked_add(delta).ok_or_else(|| Error::Corrupt("posting list"))? };
+            // rows are strictly ascending: a delta of 0 would count a row twice
+            previous = match i {
+                0 => delta,
+                _ if delta == 0 => return Err(Error::Corrupt("posting list")),
+                _ => previous.checked_add(delta).ok_or_else(|| Error::Corrupt("posting list"))?,
+            };
             rows.push(previous);
         }
         Ok(Some(rows))
@@ -479,6 +489,30 @@ mod tests {
         wrong_magic[0] = b'X';
         std::fs::write(&path, &wrong_magic).unwrap();
         assert!(SegmentIndex::open(&path).is_err());
+    }
+
+    /// Damage that only `verify` would see: the open does not check the checksum, so a lookup meets it.
+    #[test]
+    fn a_damaged_posting_list_is_corrupt_not_a_huge_allocation_or_a_duplicate_row() {
+        let shared = shared();
+        let frame = frame(&shared);
+        let bytes = frame.with_inner(|i| build_index(&BufferSource::all(i), frame.schema(), &shared)).unwrap();
+        let term = *SegmentIndex::from_vec(bytes.clone()).unwrap().term(0, KIND_EQUAL).unwrap();
+        // the first key of the term: n = 0, rows 0, 5, 10, ... (deltas 0, 5, 5, ...)
+        let key = u64::from_le_bytes(bytes[term.dir_offset..term.dir_offset + 8].try_into().unwrap());
+        let (offset_at, count_at) = (term.dir_offset + 8, term.dir_offset + 16);
+        let offset = u64::from_le_bytes(bytes[offset_at..offset_at + 8].try_into().unwrap()) as usize;
+
+        let mut huge_count = bytes.clone();
+        huge_count[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let index = SegmentIndex::from_vec(huge_count).unwrap();
+        assert!(matches!(index.postings(0, KIND_EQUAL, key), Err(Error::Corrupt(_))));
+
+        let mut zero_delta = bytes.clone();
+        assert_eq!(zero_delta[term.post_offset + offset + 1], 5, "the second delta");
+        zero_delta[term.post_offset + offset + 1] = 0;
+        let index = SegmentIndex::from_vec(zero_delta).unwrap();
+        assert!(matches!(index.postings(0, KIND_EQUAL, key), Err(Error::Corrupt(_))));
     }
 
     #[test]

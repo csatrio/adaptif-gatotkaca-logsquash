@@ -247,14 +247,21 @@ fn new_call<C: PoolCall>(call: C) -> Ends<C> {
 
 /// Runs the call that `sender` carries and sends its reply. A panic ends here (the panic hook has reported it): the
 /// unwinding drops the sender, which closes the call, and the caller is told [`Stopped`]; the thread goes on.
-fn serve<C: PoolCall>(mut sender: Sender<C>) {
-    // Put there by `new_call` and taken once, here.
-    let Some(call) = sender.payload_mut().take() else { return };
-    // `AssertUnwindSafe`: the call is consumed, so nothing of it can be seen half-changed afterwards.
-    if let Ok(reply) = catch_unwind(AssertUnwindSafe(|| call.run())) {
-        // `Err(reply)`: the caller gave up, so nobody takes the reply; it is dropped here.
-        let _ = sender.send(reply);
-    }
+fn serve<C: PoolCall>(sender: Sender<C>) {
+    // The send and the drop of the sender wake the caller's task, and a waker is code of the caller's runtime: if it
+    // panics, the panic ends here too. Let through, it would end this worker for good, and with every worker gone the
+    // calls queued for the pool would wait forever. `AssertUnwindSafe`: the sender is consumed in the closure, so nothing
+    // of it can be seen half-changed afterwards.
+    let _ = catch_unwind(AssertUnwindSafe(move || {
+        let mut sender = sender;
+        // Put there by `new_call` and taken once, here.
+        let Some(call) = sender.payload_mut().take() else { return };
+        // `AssertUnwindSafe`: the call is consumed, so nothing of it can be seen half-changed afterwards.
+        if let Ok(reply) = catch_unwind(AssertUnwindSafe(|| call.run())) {
+            // `Err(reply)`: the caller gave up, so nobody takes the reply; it is dropped here.
+            let _ = sender.send(reply);
+        }
+    }));
 }
 
 /// Declares the calls of a [`BlockingPool`] once, and writes everything that a pool needs from them.
@@ -814,6 +821,30 @@ mod tests {
         producers.into_iter().for_each(|t| t.join().unwrap());
         assert_eq!(pool.inline_runs(), 0);
         assert_eq!(pool.shut_down(), 2);
+    }
+
+    /// A waker is code of the caller's runtime. One that panics when the reply wakes it must not end the worker: with
+    /// one worker, the next call would wait forever.
+    #[test]
+    fn a_waker_that_panics_does_not_end_the_worker() {
+        struct Exploding;
+        impl std::task::Wake for Exploding {
+            fn wake(self: Arc<Self>) {
+                panic!("a waker that panics (expected in this test)");
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                panic!("a waker that panics (expected in this test)");
+            }
+        }
+        let pool = BlockingPool::new(1);
+        let (go_on, until) = mpsc::channel();
+        let mut blocked = std::pin::pin!(pool.submit(TestCall::Wait { until }));
+        let waker = std::task::Waker::from(Arc::new(Exploding));
+        // the worker is held by the call, so the receiver is not ready and keeps the waker
+        assert!(blocked.as_mut().poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+        go_on.send(()).unwrap();
+        assert_eq!(value_of(submit_reply(&pool, 7)), 7, "the worker survived the waker");
+        assert_eq!(pool.shut_down(), 1);
     }
 
     #[test]

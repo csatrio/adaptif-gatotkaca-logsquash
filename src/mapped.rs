@@ -341,6 +341,17 @@ impl Region {
             return Ok((region, None));
         }
         let chunks = region.chunks.load();
+        // `refresh` mapped the chunks that start at or before the length. More counted ones are left by a writer
+        // killed between the two stores of `publish`: they hold only bytes of a row never published, and the cursor
+        // (at the length) is before their start, so they are unpublished and deleted here.
+        if region.counters.load(chunks_slot) > chunks.len() as u64 {
+            region.counters.store(chunks_slot, chunks.len() as u64);
+        }
+        match chunks.last() {
+            Some(last) if len > last.end() => return Err(Error::Corrupt("published length past its chunks")),
+            None if len > 0 => return Err(Error::Corrupt("published length without chunks")),
+            _ => {}
+        }
         remove_chunk_files(base, chunks.len())?;
         let writer = RegionWriter { region: region.id, cursor: len, last: chunks.last().cloned() };
         Ok((region, Some(writer)))
@@ -376,7 +387,16 @@ impl Region {
             if !ordered {
                 return Err(Error::Corrupt("chunk start offset"));
             }
+            // A chunk that starts past the length holds no published byte yet. It may never hold one: a writer killed
+            // between the two stores of `publish` leaves the count ahead, and the writer that opens next deletes that
+            // chunk and makes another under the same name (see `open`). Mapped now, it would be kept in its place.
+            if chunk.start > len {
+                break;
+            }
             chunks.push(Arc::new(chunk));
+        }
+        if chunks.len() == current.len() {
+            return Ok(len);
         }
         // Another thread may have mapped the same chunks meanwhile: the longer list stays, and the maps of the loser
         // are dropped. Both lists are maps of the same files in the same order, so either serves every reader.
@@ -530,8 +550,15 @@ impl RegionWriter {
             return Ok(offset);
         }
         let len = bytes.len() as u64;
-        // every chunk starts at or before the cursor (rollback removes the others)
-        let fits = self.last.as_ref().is_some_and(|last| offset - last.start + len <= last.capacity);
+        // every chunk starts at or before the cursor (`open` and `rollback` remove the others); checked all the same,
+        // since the pointer arithmetic below rests on it
+        let fits = match &self.last {
+            Some(last) => {
+                let into = offset.checked_sub(last.start).ok_or(Error::Corrupt("region cursor before its last chunk"))?;
+                into.checked_add(len).is_some_and(|end| end <= last.capacity)
+            }
+            None => false,
+        };
         if !fits {
             self.last = Some(region.new_chunk(offset, len)?);
         }
@@ -770,6 +797,38 @@ mod tests {
         assert_eq!(read_all(&other, 22), [0]);
         assert_eq!(read_all(&region, region.published_len()), [0]);
         assert_eq!(w.append(&region, &[]).unwrap(), 22);
+    }
+
+    /// A writer killed between the two stores of `publish`: the chunk count names a chunk that starts past the length.
+    /// Before the fix the next writer's cursor sat before that chunk, and `append` wrapped `offset - start`.
+    #[test]
+    fn a_publish_cut_between_its_two_stores_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (counters, region, mut w) = writer(dir.path());
+        w.append(&region, &record(0, 1000)).unwrap();
+        w.publish(&region);
+        let published = region.published_len();
+        // the row that is cut: one entry still fits the first chunk, the next one needs a new chunk
+        w.append(&region, &record(1, 1000)).unwrap();
+        w.append(&region, &record(2, 4000)).unwrap();
+        assert_eq!(region.chunk_count(), 2);
+        counters.store(1, 2); // the count is stored, the length is not
+        drop((region, w));
+
+        // a reader in the window does not map the chunk that holds nothing published
+        let other = reader(dir.path(), SMALL);
+        assert_eq!((other.refresh().unwrap(), other.chunk_count()), (published, 1));
+
+        let (region, mut w) = open_writer(&dir.path().join("r"), counters.clone());
+        assert_eq!((region.chunk_count(), counters.load(1), w.written_len()), (1, 1, published));
+        // a smaller entry than the first one that was cut, then one that needs a new chunk
+        for (number, payload) in [(3, 10), (4, 4000), (5, 20)] {
+            w.append(&region, &record(number, payload)).unwrap();
+        }
+        w.publish(&region);
+        let len = other.refresh().unwrap();
+        assert_eq!(read_all(&other, len), [0, 3, 4, 5]);
+        assert_eq!(read_all(&region, region.published_len()), [0, 3, 4, 5]);
     }
 
     #[test]
