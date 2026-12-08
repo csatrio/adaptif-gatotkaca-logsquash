@@ -448,6 +448,9 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
 - Local file systems only (or tmpfs): not NFS or other network file systems, for the folder and the `pending_dir`.
 - The dictionary is bounded (64 MiB, about 2 million words). When full, `push_row` fails with `Error::DictionaryFull`
   and no row is half-written: seal this folder and create a new one.
+- A range on a float column follows IEEE 754 total order (`f64::total_cmp`), the order floats are stored and sorted
+  in, not IEEE `<=`: `-0.0` is below `0.0` (a `min` of `0.0` leaves it out; give `-0.0`), and NaNs lie beyond the
+  infinities (a range from `-inf` to `+inf` holds none; an unbounded side holds them).
 - Search is on symbols, not substrings. Use `word`, `phrase` and `equals`; there is no substring or regex search.
 - Index files are not noticed by stores that are already open; reopen after `build_indexes`.
 - Open segment files are bounded per store (64 by default, see `Store::set_max_open_segments`), so a long-lived store

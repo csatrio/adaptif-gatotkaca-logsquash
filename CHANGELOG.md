@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documented
+
+- A range on a float column follows IEEE 754 total order, as floats are stored and sorted: `-0.0` is below `0.0`, and
+  NaNs lie beyond the infinities (`Query::range`, README "Limits and semantics", `DESIGN.md` decision 191).
+
 ### Fixed
 
 - A writer process killed between the two stores that publish its pending rows left a chunk that the next

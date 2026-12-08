@@ -92,7 +92,13 @@ impl Query {
         self.filter(Filter::Equals { column, value: value.to_owned_value() })
     }
 
-    /// Adds a range filter.
+    /// Adds a range filter: the rows whose value is at least `min` and at most `max` (both included), `None` meaning
+    /// no bound. Text bounds of a date/time column are parsed with the column's `text_format`.
+    ///
+    /// **Floats are compared in IEEE 754 total order** ([`f64::total_cmp`]), the order in which they are stored and
+    /// sorted: `-NaN < -inf < ... < -0.0 < +0.0 < ... < +inf < +NaN`. So a `min` of `0.0` excludes `-0.0` (use `-0.0`
+    /// to include both), and a bounded side excludes the NaNs beyond it: a range from `-inf` to `+inf` holds no NaN,
+    /// while an unbounded side holds them (`DESIGN.md` decision 191).
     pub fn range(self, column: usize, min: Option<Value<'_>>, max: Option<Value<'_>>) -> Self {
         self.filter(Filter::Range { column, min: min.map(|v| v.to_owned_value()), max: max.map(|v| v.to_owned_value()) })
     }

@@ -7549,4 +7549,28 @@ mod tests {
         manifest.frames.clear();
         assert!(matches!(shared.reload_from(&manifest), Err(Error::Corrupt(_))));
     }
+
+    /// A float range is in IEEE 754 total order, pending and committed alike (`DESIGN.md` decision 191).
+    #[test]
+    fn a_float_range_follows_the_total_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("f", Schema::new(vec![Column::new("x", ColumnType::F64)]).unwrap()).unwrap();
+        // in total order
+        for x in [-f64::NAN, f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN] {
+            frame.push_row(&[Value::F64(x)]).unwrap();
+        }
+        let count =
+            |min: Option<f64>, max: Option<f64>| frame.count(&Query::new().range(0, min.map(Value::F64), max.map(Value::F64))).unwrap();
+        for _ in ["pending", "committed"] {
+            assert_eq!(count(Some(0.0), None), 4, "0.0, 1, +inf, +NaN: not -0.0");
+            assert_eq!(count(Some(-0.0), None), 5, "-0.0 and up");
+            assert_eq!(count(Some(0.0), Some(0.0)), 1, "only +0.0");
+            assert_eq!(count(Some(-0.0), Some(0.0)), 2);
+            assert_eq!(count(Some(f64::NEG_INFINITY), Some(f64::INFINITY)), 6, "no NaN between the infinities");
+            assert_eq!(count(None, None), 8, "unbounded: the NaNs too");
+            assert_eq!(count(None, Some(-1.0)), 3, "-NaN, -inf, -1");
+            store.commit().unwrap();
+        }
+    }
 }
