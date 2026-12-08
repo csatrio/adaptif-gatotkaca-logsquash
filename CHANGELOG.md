@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `AGENTS.md` holds the instructions for coding agents only: the rules for writing code with the crate, and (merged from
+  `CLAUDE.md`, which now imports it) the rules for changing this repository. Its recipes, the choice of options, the column
+  types, the mapping of log shapes, the mental model, the layout and the commands for people moved to `README.md`
+  (Concepts, Schemas and columns, Write options, Recipes, Contributing). Rule 1 no longer repeats the 0.1.x and 0.2.x
+  upgrade notes; they are under "Upgrading from 0.2.x" in `README.md`. No code or file-format change.
+
 ## [0.6.0] - 2026-12-08
 
 Correctness fixes found by review, search fixes for long ids and case folds, and a breaking change: the counts and the

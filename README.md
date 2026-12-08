@@ -146,6 +146,24 @@ The 1,000 rows above take about 25 KB on disk.
 Typical lifecycle of a folder: `create` → `create_frame` → many `push_row` and `commit_if_due` → `commit` → `seal`
 at rotation. After that, open it read-only for as long as you keep the logs.
 
+### How writing and reading work
+
+- A **Store** is a folder for one day or period. It holds one or more **Frames** (tables with a fixed schema) that
+  share one word heap, which is what makes it small.
+- You **write** with one writer per folder: `push_row` into the frame, then `commit` (or `commit_if_due`). At rotation
+  call `seal`. A sealed folder is immutable and is opened with `open_read_only`.
+- Rows pushed since the last commit are **pending**. By default (`PendingMode::Mapped`) they live in memory-mapped files:
+  they survive a crash or kill of the writer process (not a power loss), and the next `Store::open` continues with them.
+- You **read** with any number of `open_read_only` stores at once, no lock. A read-only store of a folder that is still
+  being written **follows the writer**: every read and query sees its pending rows and picks up its commits by itself
+  (with `PendingMode::Mapped`; with `PendingMode::Memory` a reader sees only what was committed when it opened).
+- Rows are numbered globally per frame, from 0. `search` gives row numbers; `row(n)` gives the values.
+- **Reads take no lock** (0.4.0): a `row`, a `count` or a search never waits for a `push_row`, a commit or a seal, in
+  the writer's process or another. `push_row` calls take turns among themselves.
+- **Blocking or async, the same store.** `Store` blocks the thread on file I/O. `AsyncStore` returns futures for
+  everything that touches a file; it needs no async runtime and works with any. The library starts no thread for a
+  `Store`; an `AsyncStore` uses a small pool of blocking threads for its file calls.
+
 ## Schemas and columns
 
 ```rust
@@ -170,6 +188,32 @@ let schema = Schema::new(vec![
 
 Indexes are only written for flagged columns and only when `StoreOptions::indexing` is on. Range and sort work on every
 fixed-size column without an index, using per-block min and max to skip blocks.
+
+### Column types
+
+| Rust `Value` | `ColumnType` | Notes |
+|---|---|---|
+| `I8/I16/I32/I64`, `U8/U16/U32/U64`, `F32/F64` | same names | Floats are stored bit-exact. |
+| `Bool`, `Char` | `Bool`, `Char` | |
+| `TimestampSec/Ms/Us/Ns(i64)` | same | UTC instants. |
+| `Date`, `TimeOfDay` | `Date`, `TimeOfDay` | |
+| `TimestampTz { millis, offset_minutes }` | `TimestampTz` | Keeps the original UTC offset. |
+| `Str(&str)` | `String` | Deduplicated words. Add `json_escapes()` for JSON text. |
+| `Blob(&[u8])` | `Blob` | Stored raw in the row heap; not word-indexed. |
+| `Null` | any | Allowed in every column. |
+
+`Str` is also accepted for date/time columns and parsed (see `Column::text_format`).
+
+### Mapping common log shapes
+
+- **JSON lines:** parse each line; one column per top-level key (nulls for absent keys); nested objects/arrays as `String`
+  with `json_escapes()`. `examples/tune_corpus.rs` shows a loader with automatic schema inference.
+- **nginx / Apache access:** `ts` as `TimestampTz` with `builtin:clf`, `status` `U16`, `bytes` `U64`, `method` and `path`
+  `String`, `agent` `String`.
+- **syslog / app text logs:** `ts` `TimestampMs`, `host` and `level` with `index_equality()`, `message` with
+  `index_words().case_insensitive()`.
+- **One wide frame** with a `kind` column is better than many frames when the sources are similar; separate frames are
+  fine too (they still share the heap).
 
 ## Searching
 
@@ -250,6 +294,9 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
 - **An async scan is not bounded by `cache_bytes`.** A query keeps every block it reads of one segment in memory
   while it evaluates that segment.
 - A search is a cursor (`AsyncRowIds::next().await`), not an `Iterator`; so is `AsyncFrame::rows()`.
+- No `spawn_blocking` is needed around `AsyncStore` calls: the file calls already run on the pool. A blocking `Store` in
+  `spawn_blocking` is the alternative when the memory of an async scan matters.
+- `AsyncFrame` is cheap to clone: keep the `AsyncStore` in your server state and clone the frame per request.
 
 ## File systems
 
@@ -310,7 +357,12 @@ store.commit()?;
 - `IngestOptions { bounded: true }` makes a sender wait while it has 4,096 rows on the way; unbounded (the default) a
   sender never waits and the rows on the way take memory.
 - The rows of one sender are stored in the order sent; rows of different senders interleave. After a seal, a close or
-  the drop of the store, `send` fails with `Error::ReadOnly`.
+  the drop of the store, `send` fails with `Error::ReadOnly`. Close the writer before you seal.
+- A row that fails (wrong type or column count, a full dictionary) does not come back from `send`. Call `flush` or
+  `close` to learn of it: dropping the writer discards the error. You are not told which row failed; a producer that
+  must retry a row in the next folder (on `DictionaryFull`/`HeapFull`) calls `push_row` itself, which returns the error
+  of its row.
+- From async code, call `flush` and `close` in `spawn_blocking`.
 
 ## Write options
 
@@ -348,6 +400,27 @@ read). Change it on an open store with `store.set_max_open_segments(n)`; `store.
 are open. It is a `Store` method rather than a `StoreOptions` field so that 0.1.x stays compatible with code that
 builds `StoreOptions` with every field listed.
 
+### Choosing options
+
+| Goal | Setting |
+|---|---|
+| Smallest files | `row_heap_block_bytes: 4 << 20` (24.0% vs 25.5% of raw; random row read 1.9 ms vs 0.85 ms) |
+| Fastest random row reads | `row_heap_block_bytes: 64 << 10` (28.3% of raw, 0.36 ms) |
+| Fast ingest | `indexing: false`, `zstd_level: 3..9` (larger files), build indexes afterwards |
+| Few files in the folder | `layout: StoreLayout::Packed` at `create`: `manifest`, `lock`, `heap.bin`, `segments.bin`, `indexes.bin` however many commits (same data, speed and results; needs 0.5.0 or later to open; no conversion from or to the other layout; pending files are apart, see `pending_dir`) |
+| Less memory per reader | `cache: CacheOptions::small()` (index files loaded when a query needs them, 64 MiB of blocks and indexes for the whole store; a reader of 200 segments took 71 MiB in place of 517 MiB); or lower `cache_bytes` (32 MiB per segment by default) |
+| A reader that opens fast | `cache: CacheOptions { indexes: IndexCache::OnDemand, ..CacheOptions::default() }` (the open reads no index file; a damaged one fails the query that needs it, not the open) |
+| Index files read with mmap | `compress_indexes: false` (bigger index files, no decompress on open) |
+| Pending rows off the disk | `pending_dir: Some("/dev/shm/logs".into())` (no disk writeback; pending rows lost on reboot; a copy of a folder does not take its original's pending rows) |
+| 0.1 behaviour, fastest push | `pending: PendingMode::Memory` (pending rows lost on exit; readers see commits only) |
+| Commit by age or size | `commit_policy: CommitPolicy { max_bytes, max_age: Some(Duration::from_secs(600)) }` |
+| Searches that log text from other people cannot steer | `text_match: TextMatch::HashAndBytes` (an `equals` on a text and a `word_ci` check the text of what the index finds by hash; `word_ci` about 55 times and `equals` 6 times as slow) |
+| Many producing threads or tasks | `frame.ingest(IngestOptions::default())`, one `sender()` per producer |
+| An async runtime with more than 32 threads | `PoolFs::configure_default(PoolOptions { threads: 2, producers: <runtime threads> })` before the first store |
+
+Leave `block_rows`, `segment_rows`, `zstd_level 19` and the tokenizer thresholds alone: sweeps on 775 MB of real logs
+showed no useful gain. Details: DESIGN.md section 13.
+
 ## Feature flags
 
 | Feature | Default | Effect |
@@ -355,6 +428,103 @@ builds `StoreOptions` with every field listed.
 | `mmap` | on | Memory-map uncompressed index files and the pending buffer (`memmap2`). Without it index files are read into memory and pending rows stay in memory (`PendingMode::Memory`). |
 | (none) | | `AsyncStore`, the file system traits and the ingest writer are always built: they need no feature and no async runtime. |
 | `json` | off | Optional `serde` and `serde_json` dependencies, reserved for JSON helpers; no effect on the API yet. |
+
+## Recipes
+
+The async program is in [Async](#async) (and `examples/async_quickstart.rs`), the ingest writer for many producers in
+[The ingest writer](#the-ingest-writer), and the file system wrapper in [File systems](#file-systems).
+
+### Write logs, rotating daily
+
+```rust
+use adaptif_gatotkaca_logsquash::{Column, ColumnType, Error, Schema, Store, StoreOptions, Value};
+
+let schema = Schema::new(vec![
+    Column::new("ts", ColumnType::TimestampMs),
+    Column::new("level", ColumnType::String).index_equality(),
+    Column::new("line", ColumnType::String).index_words().case_insensitive(),
+])?;
+let store = Store::create(root.join("2026-11-21"), StoreOptions::default())?;
+let logs = store.create_frame("logs", schema.clone())?;
+
+let store = std::sync::Arc::new(store);
+let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+// Commits run here, so the push loop never waits for one.
+let committer = {
+    let (store, stop) = (store.clone(), stop.clone());
+    std::thread::spawn(move || -> Result<(), Error> {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            store.commit_if_due()?;
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        Ok(())
+    })
+};
+for (ts, level, line) in incoming {
+    match logs.push_row(&[Value::TimestampMs(ts), Value::Str(&level), Value::Str(&line)]) {
+        Ok(_) => {}
+        Err(Error::DictionaryFull | Error::HeapFull) => { /* seal, open the next folder, retry the row */ }
+        Err(e) => return Err(e.into()),
+    }
+}
+stop.store(true, std::sync::atomic::Ordering::Relaxed);
+committer.join().unwrap()?;
+store.commit()?;
+store.seal()?; // at midnight
+```
+
+Single-threaded code can call `store.commit_if_due()?` in the loop instead; the loop then waits while a commit writes.
+
+To reopen a folder for more writing (same day, after a restart or a crash): `Store::open(path, options)`, then
+`store.frame("logs")`. The dictionary is rebuilt from the heap, and pending rows left by the previous process are
+recovered (`store.recovery().pending_rows`). Open with the same `pending` mode and `pending_dir`: different ones
+commit the pending rows and switch.
+
+### Serve a viewer (read-only)
+
+Open once, keep the `Arc<Store>` in your server state, clone the `Arc<Frame>` per request.
+
+```rust
+let store = Store::open_read_only(path, StoreOptions::default())?;
+let logs = store.frame("logs")?;
+
+// Search page: newest first, 50 per page, with the total for a pager.
+let q = Query::new().equals(1, Value::Str("ERROR")).word_ci(2, "timeout");
+let page = logs.search_page(&q, &Page { order_by: Some(OrderBy { column: 0, descending: true }), offset: 0, limit: 50 })?;
+for n in &page.rows { let row = logs.row(*n)?; /* render */ }
+// page.total is the number of matches in all.
+```
+
+- Calls are blocking and CPU/IO bound: from an async server run them in `spawn_blocking`, or use `AsyncStore`
+  ([Async](#async)).
+- Live view while the writer runs: keep the read-only store open. Each `search`, `count`, `search_page`, `row` and `len`
+  sees the writer's latest pending rows and commits; a running search and a page keep the snapshot they started with,
+  and row numbers never change. Call `store.frame(name)` again to find dataframes created after you opened the store.
+- `Frame::row` costs about 1 ms cold (one 1 MiB row-heap block decompress), much less when the block is cached.
+  Fetch only the rows of the page you show.
+- `Frame::count(&q)` is cheaper than iterating `search`.
+- Autocomplete: `store.words_with_prefix("tim", 10)?` (needs a sealed store).
+- Stream a long text without allocating each time: reuse a `bytes::BytesMut` with `frame.write_string(row, col, &mut buf)`.
+- Time ranges: `Query::range(col, Some(Value::Str("2026-11-21T00:00:00Z")), Some(Value::Str("2026-11-21T01:00:00Z")))`.
+  Text is parsed with the column's `text_format`; set `column.text_format = "builtin:clf".into()` for nginx time stamps or
+  `"strftime:%d/%b/%Y:%H:%M:%S %z"` for a custom pattern.
+
+### Indexes later
+
+Write fast with `indexing: false`, then build indexes in the background:
+
+```rust
+let options = StoreOptions { indexing: false, ..StoreOptions::default() };
+// ... write, commit, seal ...
+let report = Store::build_indexes(path, StoreOptions::default())?; // needs the writer lock: not while a writer is open
+```
+
+Stores that were already open do not see the new indexes: reopen them.
+
+### Check a folder
+
+`Store::open_read_only(path, opts)?.verify()?` re-reads every block and checks the checksums. `disk_bytes()` is the
+folder size.
 
 ## Benchmarks
 
@@ -535,10 +705,61 @@ the tests run on the pinned toolchain (`rust-toolchain.toml`).
 
 Dependencies added in 0.4.0: `arc-swap`, `adaptif-gatotkaca-utils` and, on Unix, `nix` (which replaces `rustix`).
 
+## Contributing
+
+Built and tested locally only: the project has no CI, so the checks below are run by hand (`DESIGN.md` decision 123).
+The instructions for agents that change this repository are in [AGENTS.md](AGENTS.md), section 4; they hold for people
+too. The crate is a Rust library (edition 2024, minimum Rust 1.85). Priorities, in order: small files, then easy
+rehydration and search (`DESIGN.md` section 11).
+
+### Commands
+
+Run them with [`just`](https://github.com/casey/just); `just --list` shows the recipes.
+
+| Task | Command |
+|---|---|
+| Format everything | `just fmt` |
+| Format check, clippy (with and without default features), shell lint, `just locks`, `just unsafe-modules`, `just zstd-calls`, `just no-dyn` | `just check` |
+| No lock outside the places `DESIGN.md` section 16.1 lists | `just locks` |
+| `unsafe` allowed in exactly the three modules | `just unsafe-modules` |
+| No one-shot `zstd::bulk::compress` outside `src/codec.rs` (it makes a context per block) | `just zstd-calls` |
+| No `dyn` in the code, `README.md` or `AGENTS.md` (decision 189) | `just no-dyn` |
+| Tests (with and without default features) | `just test` |
+| **Done gate: run before a change is called finished** | `just verify` |
+| Benchmarks | `cargo bench` (`-- --quick` for a fast pass) |
+| Release the version in `Cargo.toml`: tags, pushes and publishes it (`just release --dry-run` changes nothing) | `just release` |
+| Type-check on the minimum Rust version (not part of the gate) | `cargo +1.85 check` |
+| The concurrent modules under Miri (nightly; not part of the gate): `pool`, `gate`, `snapshot`, `segment`, `words`, `ingest` | `just miri` |
+| The loom models (not part of the gate): `pool`, `gate`, `ingest` and the chain protocol of `words` | `just loom` |
+
+### Layout
+
+- `src/`: the library. `lib.rs` declares the modules and the crate-level lint attributes. Unit tests sit in the module
+  they test.
+- `src/mapped.rs`, `src/filebytes.rs`, `src/pool.rs`: the only modules with `unsafe`.
+- `src/lock.rs`: the writer lock, with separate Unix and Windows paths.
+- `src/fs.rs`: the file system traits (`FileSystem`, `AsyncFileSystem`) and their defaults, `StdFs` and `PoolFs`.
+- `src/pool.rs`: the blocking thread pool behind `PoolFs`, and `pool_calls!`, the macro that declares its calls.
+- `src/snapshot.rs`: `Snapshot` and `SnapshotOption`, values read without a lock and replaced whole.
+- `src/gate.rs`: `Gate`, what serializes commits and reloads without a lock.
+- `src/maybe.rs`: `io_impl!`, which makes the blocking and the async version of a function from one body.
+- `src/utf8.rs`: the UTF-8 check of text read from a file (`simdutf8` for long inputs, `std` for short ones).
+- `src/words.rs`: `Words`, the word store that is read without a lock, and its one writer.
+- `src/ingest.rs`: `IngestWriter`, a thread that pushes the rows other threads send it.
+- `src/store/async_store.rs`: `AsyncStore` and `AsyncFrame`, the async face of `store.rs`.
+- `tests/loom_*.rs`: the loom models, one file per module. Built only with `--cfg gk_loom`; not published.
+- `examples/`: `quickstart.rs`, and the harnesses that measure size and speed on a corpus.
+- `benches/store.rs`: criterion benchmarks on synthetic logs.
+- `scratch/`: the local sample corpus, ignored by git. It is never committed.
+- `skills/`: vendored skill pages for agents. `scripts/`: the format hook, the source checks of `just check`, the time box
+  of `just miri` and `just loom`, and `ab.sh`, which runs two builds of an example alternately to compare a figure.
+- `docs/`: the document index and gotchas.
+- `Cargo.toml` `include`: what is published. Check a change to it, or a new top-level file, with `cargo package --list`.
+
 ## Design
 
-[DESIGN.md](DESIGN.md) holds the full design, the decision log and the measurements. [AGENTS.md](AGENTS.md) is a
-practical guide for coding agents using this crate.
+[DESIGN.md](DESIGN.md) holds the full design, the decision log and the measurements. [AGENTS.md](AGENTS.md) holds the
+rules for coding agents that write code with this crate.
 
 ## About
 

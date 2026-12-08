@@ -15,7 +15,7 @@ fi
 if [[ "$found" != "$expected" ]]; then
     echo "unsafe-modules: allow(unsafe_code) is in:"
     echo "${found:-(no file)}"
-    echo "It must be in exactly src/filebytes.rs, src/mapped.rs and src/pool.rs (CLAUDE.md, \"Rules\"). Each of them"
+    echo "It must be in exactly src/filebytes.rs, src/mapped.rs and src/pool.rs (AGENTS.md, \"Rules\"). Each of them"
     echo "states the rules that make its unsafe code sound; unsafe code anywhere else has no such rules. Move the"
     echo "code into one of the three, or get the rule changed first (it is a decision: DESIGN.md section 8)."
     exit 1
