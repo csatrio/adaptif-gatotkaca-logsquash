@@ -193,7 +193,7 @@ fn main() -> Fallible<()> {
             Query::new().filter(Filter::Equals { column: kind, value: adaptif_gatotkaca_logsquash::OwnedValue::Str("run".into()) }),
         ),
     ];
-    println!("--- queries ({} rows) ---   rows: indexed vs without indexes", indexed.len());
+    println!("--- queries ({} rows) ---   rows: indexed vs without indexes", indexed.len().unwrap());
     println!("{:<30} {:>9} {:>12} {:>12}", "query", "matches", "indexed ms", "no index ms");
     let mut disagreements = 0;
     for (name, query) in &queries {
@@ -215,7 +215,7 @@ fn main() -> Fallible<()> {
     )?;
     println!("page: assistant events, id descending, first 50 of {} in {:.1} ms", page.total, t.elapsed().as_secs_f64() * 1e3);
     let t = Instant::now();
-    let suggestions = store.words_with_prefix("compil", 5);
+    let suggestions = store.words_with_prefix("compil", 5)?;
     println!("prefix 'compil' -> {suggestions:?} in {:.3} ms", t.elapsed().as_secs_f64() * 1e3);
     store.verify()?;
     println!("store.verify() ok; {disagreements} disagreements between indexed and plain results");

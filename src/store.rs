@@ -1101,20 +1101,21 @@ impl<F> Frame<F>, async trait FrameAsync {
         Ok(view)
     }
 
-    /// Number of rows, committed and pending.
-    pub fn len(&self) -> u64 {
-        aw!(self.view()).map_or(0, |v| v.len())
+    /// Number of rows, committed and pending. Fails when a read-only store that follows a writer cannot pick up the
+    /// writer's latest state (an I/O error, damaged pending files): a count of 0 would look like an empty dataframe.
+    pub fn len(&self) -> Result<u64> {
+        Ok(aw!(self.view())?.len())
     }
 
-    /// Whether there are no rows.
-    pub fn is_empty(&self) -> bool {
-        aw!(self.len()) == 0
+    /// Whether there are no rows. Fails as [`len`](Self::len) does.
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(aw!(self.len())? == 0)
     }
 
     /// Rows not committed yet: pushed since the last commit, including those of a commit under way. A read-only store
-    /// counts the rows the writer has published.
-    pub fn pending_rows(&self) -> u64 {
-        aw!(self.view()).map_or(0, |v| v.buffered_rows())
+    /// counts the rows the writer has published. Fails as [`len`](Self::len) does.
+    pub fn pending_rows(&self) -> Result<u64> {
+        Ok(aw!(self.view())?.buffered_rows())
     }
 
     /// Reads one row.
@@ -2413,22 +2414,23 @@ impl<F> Store<F>, async trait StoreAsync {
         find().ok_or_else(|| Error::UnknownFrame)
     }
 
-    /// Names of all dataframes.
-    pub fn frame_names(&self) -> Vec<String> {
+    /// Names of all dataframes. A read-only store that follows a writer reads the manifest again first, and fails if
+    /// it cannot (the names it had could miss the writer's new dataframes).
+    pub fn frame_names(&self) -> Result<Vec<String>> {
         let s = &self.shared;
         if s.follows_writer() {
-            let _ = aw!(s.reload());
+            aw!(s.reload())?;
         }
-        s.frames.load().iter().map(|f| f.name.clone()).collect()
+        Ok(s.frames.load().iter().map(|f| f.name.clone()).collect())
     }
 
-    /// Rows not committed yet in all dataframes, including those of a commit under way.
-    pub fn pending_rows(&self) -> u64 {
+    /// Rows not committed yet in all dataframes, including those of a commit under way. Fails as [`Frame::len`] does.
+    pub fn pending_rows(&self) -> Result<u64> {
         let mut rows = 0;
         for frame in self.shared.frames.load().iter() {
-            rows += aw!(frame.pending_rows());
+            rows += aw!(frame.pending_rows())?;
         }
-        rows
+        Ok(rows)
     }
 
     /// Commits if any dataframe has at least `segment_rows` pending rows. Returns whether it committed.
@@ -2436,7 +2438,10 @@ impl<F> Store<F>, async trait StoreAsync {
         let rows = self.shared.options.segment_rows as u64;
         let mut full = false;
         for frame in self.shared.frames.load().iter() {
-            full = full || aw!(frame.pending_rows()) >= rows;
+            if aw!(frame.pending_rows())? >= rows {
+                full = true;
+                break;
+            }
         }
         if full {
             aw!(self.commit())?;
@@ -2459,28 +2464,28 @@ impl<F> Store<F>, async trait StoreAsync {
         if !self.is_writable() {
             return Err(Error::ReadOnly);
         }
-        let trigger = aw!(self.due());
+        let trigger = aw!(self.due())?;
         if trigger.is_some() {
             aw!(s.commit_gated(CommitKind::Commit))?;
         }
         Ok(trigger)
     }
 
-    fn due(&self) -> Option<CommitTrigger> {
+    fn due(&self) -> Result<Option<CommitTrigger>> {
         let s = &self.shared;
         let policy = &s.options.commit_policy;
         let frames = s.frames.load();
         for frame in frames.iter() {
-            if aw!(frame.pending_rows()) >= s.options.segment_rows as u64 {
-                return Some(CommitTrigger::Rows);
+            if aw!(frame.pending_rows())? >= s.options.segment_rows as u64 {
+                return Ok(Some(CommitTrigger::Rows));
             }
         }
         if self.pending_bytes() >= policy.max_bytes {
-            return Some(CommitTrigger::Bytes);
+            return Ok(Some(CommitTrigger::Bytes));
         }
-        let max_age = policy.max_age?;
-        let oldest = frames.iter().map(|f| f.first_push_ms()).filter(|&ms| ms > 0).min()?;
-        (u128::from(now_unix_ms().saturating_sub(oldest)) >= max_age.as_millis()).then_some(CommitTrigger::Age)
+        let Some(max_age) = policy.max_age else { return Ok(None) };
+        let Some(oldest) = frames.iter().map(|f| f.first_push_ms()).filter(|&ms| ms > 0).min() else { return Ok(None) };
+        Ok((u128::from(now_unix_ms().saturating_sub(oldest)) >= max_age.as_millis()).then_some(CommitTrigger::Age))
     }
 
     /// Writes everything pending to disk: new words, one segment per dataframe with new rows, then the manifest. Rows
@@ -2566,31 +2571,34 @@ impl<F> Store<F>, async trait StoreAsync {
         Ok(report)
     }
 
-    /// The ordinal of a word in the shared heap (including the words of pending rows).
-    pub fn lookup_word(&self, word: &str) -> Option<u32> {
+    /// The ordinal of a word in the shared heap (including the words of pending rows); `Ok(None)` if the store does not
+    /// have it. Fails when a read-only store that follows a writer cannot pick up the writer's words, rather than
+    /// answer `None` for a word it may have.
+    pub fn lookup_word(&self, word: &str) -> Result<Option<u32>> {
         let s = &self.shared;
-        if aw!(s.refresh()).and_then(|()| s.load_pending_words()).is_err() {
-            return None;
-        }
+        aw!(s.refresh())?;
+        s.load_pending_words()?;
         // through the chains of the word store, which holds every word of a sealed store too: one hash and a short
         // chain, where the sorted word table needs a binary search that compares texts
-        s.words.lookup(word)
+        Ok(s.words.lookup(word))
     }
 
     /// Up to `limit` words that start with `prefix`, in byte order (for suggestions). A sealed store answers from its
     /// memory-mapped word table; otherwise the heap is scanned.
-    pub fn words_with_prefix(&self, prefix: &str, limit: usize) -> Vec<String> {
+    /// Fails as [`lookup_word`](Self::lookup_word) does.
+    pub fn words_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
         let s = &self.shared;
-        let _ = aw!(s.refresh()).and_then(|()| s.load_pending_words());
+        aw!(s.refresh())?;
+        s.load_pending_words()?;
         let words = &s.words;
         if let Some(table) = s.word_table.get() {
-            return table.prefix(words, prefix, limit);
+            return Ok(table.prefix(words, prefix, limit));
         }
         let mut found: Vec<String> =
             (0..words.word_count()).filter_map(|o| words.get(o)).filter(|w| w.starts_with(prefix)).map(str::to_owned).collect();
         found.sort();
         found.truncate(limit);
-        found
+        Ok(found)
     }
 
     /// Checks every stored checksum (all blocks of the heap, the segment indexes and the word table). Reads every file.
@@ -3553,7 +3561,7 @@ mod tests {
         }
 
         fn row_count(&self) -> u64 {
-            self.len()
+            self.len().unwrap()
         }
 
         fn read_row(&self, row: u64) -> Result<Vec<OwnedValue>> {
@@ -3579,7 +3587,7 @@ mod tests {
         }
 
         fn row_count(&self) -> u64 {
-            block_on(self.len()).0
+            block_on(self.len()).0.unwrap()
         }
 
         fn read_row(&self, row: u64) -> Result<Vec<OwnedValue>> {
@@ -3781,7 +3789,7 @@ mod tests {
             t.join().unwrap();
         }
         store.commit().unwrap();
-        assert_eq!(store.frame("events").unwrap().len(), 3000);
+        assert_eq!(store.frame("events").unwrap().len().unwrap(), 3000);
     }
 
     both_stores! {
@@ -3799,12 +3807,12 @@ mod tests {
                     assert_eq!(push(&frame, id), id);
                 }
                 run!(store.commit()).unwrap();
-                assert_eq!((run!(frame.len()), run!(frame.pending_rows()), run!(store.pending_rows())), (150, 0, 0));
+                assert_eq!((run!(frame.len()).unwrap(), run!(frame.pending_rows()).unwrap(), run!(store.pending_rows()).unwrap()), (150, 0, 0));
                 before = all_rows(&frame);
             }
             let store = run!(S::open(dir.path(), options())).unwrap();
             let frame = run!(store.frame("logs")).unwrap();
-            assert_eq!((run!(frame.len()), run!(frame.is_empty())), (150, false));
+            assert_eq!((run!(frame.len()).unwrap(), run!(frame.is_empty()).unwrap()), (150, false));
             assert_eq!(all_rows(&frame), before);
             assert_eq!(run!(frame.row(120)).unwrap()[0], OwnedValue::U64(120));
             assert_eq!(run!(frame.value(120, 0)).unwrap(), OwnedValue::U64(120));
@@ -3812,7 +3820,7 @@ mod tests {
             let mut out = BytesMut::from(&b"> "[..]);
             assert!(run!(frame.write_string(7, 1, &mut out)).unwrap());
             assert_eq!(&out[..], b"> request 7 from host-2 finished with status 201");
-            assert_eq!(run!(store.frame_names()), ["logs"]);
+            assert_eq!(run!(store.frame_names()).unwrap(), ["logs"]);
             assert!(matches!(run!(store.frame("nope")), Err(Error::UnknownFrame)));
             assert!(matches!(run!(frame.row(150)), Err(Error::RowOutOfRange)));
             assert!(run!(store.disk_bytes()).unwrap() > 0);
@@ -3834,7 +3842,7 @@ mod tests {
                 for id in 10..15 {
                     push(&frame, id);
                 }
-                assert_eq!(run!(frame.len()), 15);
+                assert_eq!(run!(frame.len()).unwrap(), 15);
                 assert_eq!(frame.read_row(12).unwrap()[0], OwnedValue::U64(12)); // from the buffer
                 assert_eq!(frame.read_row(3).unwrap()[0], OwnedValue::U64(3)); // from a segment
             }
@@ -3863,14 +3871,14 @@ mod tests {
             let store = run!(S::open(dir.path(), options())).unwrap();
             assert_eq!(store.recovery(), RecoveryReport { pending_rows: 5, pending_files_missing: false });
             let frame = run!(store.frame("logs")).unwrap();
-            assert_eq!((run!(frame.len()), run!(frame.pending_rows())), (15, 5));
+            assert_eq!((run!(frame.len()).unwrap(), run!(frame.pending_rows()).unwrap()), (15, 5));
             assert_eq!(all_rows(&frame), expected);
             // writing goes on after the recovered rows
             push(&frame, 15);
             run!(store.commit()).unwrap();
             drop(store);
             let frame = run!(run!(S::open_read_only(dir.path(), options())).unwrap().frame("logs")).unwrap();
-            assert_eq!((run!(frame.len()), run!(frame.pending_rows())), (16, 0));
+            assert_eq!((run!(frame.len()).unwrap(), run!(frame.pending_rows()).unwrap()), (16, 0));
             assert_eq!(&all_rows(&frame)[..15], &expected[..]);
     }
     }
@@ -3937,7 +3945,7 @@ mod tests {
             assert!(matches!(run!(S::open(dir.path(), options())), Err(Error::Locked)));
             let reader = run!(S::open_read_only(dir.path(), options())).unwrap();
             let seen = run!(reader.frame("logs")).unwrap();
-            assert_eq!(run!(seen.len()), 20);
+            assert_eq!(run!(seen.len()).unwrap(), 20);
             assert_eq!(seen.read_row(19).unwrap()[0], OwnedValue::U64(19));
             assert!(matches!(seen.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)));
             assert!(matches!(run!(reader.commit()), Err(Error::ReadOnly)));
@@ -4112,11 +4120,11 @@ mod tests {
             }
         }
         assert!(stored > 5 && stored < 1000);
-        assert_eq!(frame.len(), stored);
+        assert_eq!(frame.len().unwrap(), stored);
         store.commit().unwrap();
         drop(store);
         let reopened = Store::open(dir.path(), tiny).unwrap();
-        assert_eq!(reopened.frame("logs").unwrap().len(), stored);
+        assert_eq!(reopened.frame("logs").unwrap().len().unwrap(), stored);
         assert_eq!(all_rows(&reopened.frame("logs").unwrap()).len() as u64, stored);
     }
 
@@ -4140,7 +4148,7 @@ mod tests {
                 }
             });
             run!(store.commit()).unwrap();
-            assert_eq!(run!(frame.len()), 400);
+            assert_eq!(run!(frame.len()).unwrap(), 400);
             drop(store);
             let store = run!(S::open(dir.path(), small)).unwrap();
             let rows = all_rows(&run!(store.frame("logs")).unwrap());
@@ -4304,7 +4312,7 @@ mod tests {
             check_reader("sealed");
             if live {
                 assert_eq!(run!(reader.frame("indexed")).unwrap().row_count(), 130);
-                assert!(!run!(reader.words_with_prefix("req", 5)).is_empty());
+                assert!(!run!(reader.words_with_prefix("req", 5)).unwrap().is_empty());
                 assert!(shared(&reader).word_table.get().is_some(), "the reader took over the word table of the seal");
             }
             drop(store);
@@ -4465,17 +4473,17 @@ mod tests {
             for i in 0..30 {
                 push_search_row(&frame, i);
             }
-            let before = run!(store.words_with_prefix("us", 100));
+            let before = run!(store.words_with_prefix("us", 100)).unwrap();
             assert_eq!(before, ["user0", "user1", "user2", "user3", "user4", "user5", "user6"]);
-            assert!(run!(store.lookup_word("timeout")).is_some());
+            assert!(run!(store.lookup_word("timeout")).unwrap().is_some());
             run!(store.seal()).unwrap();
-            assert_eq!(run!(store.words_with_prefix("us", 3)), ["user0", "user1", "user2"]);
+            assert_eq!(run!(store.words_with_prefix("us", 3)).unwrap(), ["user0", "user1", "user2"]);
             drop(store);
             let reopened = run!(S::open_read_only(dir.path(), options())).unwrap();
-            assert_eq!(run!(reopened.words_with_prefix("us", 100)), before);
-            assert!(run!(reopened.words_with_prefix("zzz", 5)).is_empty());
-            assert_eq!(run!(reopened.lookup_word("timeout")), reopened.words().lookup("timeout"));
-            assert!(run!(reopened.lookup_word("timeout")).is_some() && run!(reopened.lookup_word("zzz")).is_none());
+            assert_eq!(run!(reopened.words_with_prefix("us", 100)).unwrap(), before);
+            assert!(run!(reopened.words_with_prefix("zzz", 5)).unwrap().is_empty());
+            assert_eq!(run!(reopened.lookup_word("timeout")).unwrap(), reopened.words().lookup("timeout"));
+            assert!(run!(reopened.lookup_word("timeout")).unwrap().is_some() && run!(reopened.lookup_word("zzz")).unwrap().is_none());
         }
     }
 
@@ -4570,7 +4578,7 @@ mod tests {
             let store = run!(S::open_read_only(dir.path(), options())).unwrap();
             check_search(&run!(store.frame("indexed")).unwrap(), "indexes built later");
             run!(store.verify()).unwrap();
-            assert_eq!(run!(store.words_with_prefix("us", 2)), ["user0", "user1"]);
+            assert_eq!(run!(store.words_with_prefix("us", 2)).unwrap(), ["user0", "user1"]);
         }
     }
 
@@ -4610,7 +4618,7 @@ mod tests {
             }
         });
         store.commit().unwrap();
-        assert_eq!((a.len(), b.len()), (120, 120));
+        assert_eq!((a.len().unwrap(), b.len().unwrap()), (120, 120));
         drop(store);
         let store = Store::open(dir.path(), options()).unwrap();
         assert_eq!(store.frame("a").unwrap().count(&Query::new().word(2, "request")).unwrap(), 120);
@@ -4661,7 +4669,7 @@ mod tests {
             frame.push_row(&[Value::TimestampSec(1), Value::Null, Value::Null, Value::Null, Value::Null]),
             Err(Error::TypeMismatch { .. })
         ));
-        assert_eq!((frame.len(), store.words().word_count()), (3, words_before));
+        assert_eq!((frame.len().unwrap(), store.words().word_count()), (3, words_before));
 
         store.commit().unwrap();
         frame.push_row(&rows[0].map(Value::Str)).unwrap(); // the same instant again, now in the buffer
@@ -4705,7 +4713,7 @@ mod tests {
         store.commit().unwrap();
         drop(store);
         let store = Store::open(dir.path(), options()).unwrap();
-        assert!(store.frame("empty").unwrap().is_empty());
+        assert!(store.frame("empty").unwrap().is_empty().unwrap());
         assert!(store.disk_bytes().unwrap() > 0);
         let words = store.words();
         assert_eq!(
@@ -4739,7 +4747,7 @@ mod tests {
             check();
         }
         let mut buf = BytesMut::new();
-        for row in (0..frame.len()).rev().step_by(7) {
+        for row in (0..frame.len().unwrap()).rev().step_by(7) {
             for column in 0..frame.schema().len() {
                 out.push(format!("{:?}", frame.value(row, column).unwrap()));
             }
@@ -4797,11 +4805,11 @@ mod tests {
                 bounded(&store);
             }
         }
-        assert_eq!(frame.len(), SEGMENTS * ROWS);
+        assert_eq!(frame.len().unwrap(), SEGMENTS * ROWS);
         #[cfg(target_os = "linux")]
         assert!(seg_fds(dir.path()) <= LIMIT);
         let written = read_everything(&frame, || bounded(&store));
-        for row in 0..frame.len() {
+        for row in 0..frame.len().unwrap() {
             assert_eq!(frame.value(row, 0).unwrap(), OwnedValue::U64(row));
         }
         drop((frame, store));
@@ -4868,7 +4876,7 @@ mod tests {
                 let mut buf = BytesMut::new();
                 let mut x = n + 1;
                 while !stop.load(Ordering::Relaxed) {
-                    let len = frame.len();
+                    let len = frame.len().unwrap();
                     for _ in 0..20 {
                         x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                         let row = (x >> 33) % len;
@@ -4891,7 +4899,7 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        assert_eq!(frame.len(), 600);
+        assert_eq!(frame.len().unwrap(), 600);
         assert!(store.open_segment_files() <= 3);
         let rows = all_rows(&frame);
         for (id, row) in rows.iter().enumerate() {
@@ -5006,12 +5014,12 @@ mod tests {
         let bad = frame.push_row(&[Value::U64(1), Value::Str("brand new words here"), Value::I32(3), Value::Null, Value::Null]);
         assert!(matches!(bad, Err(Error::TypeMismatch { .. })));
         assert!(matches!(frame.push_row(&[Value::U64(1)]), Err(Error::ColumnCount { .. })));
-        assert_eq!((frame.len(), store.words().word_count()), (1, words));
+        assert_eq!((frame.len().unwrap(), store.words().word_count()), (1, words));
         push(&frame, 1);
         drop(store);
         let store = Store::open(dir.path(), options()).unwrap();
         let frame = store.frame("logs").unwrap();
-        assert_eq!(frame.len(), 2);
+        assert_eq!(frame.len().unwrap(), 2);
         assert_eq!(frame.row(1).unwrap()[0], OwnedValue::U64(1));
     }
 
@@ -5036,24 +5044,24 @@ mod tests {
             }
             let rest = next_ids(&mut running, usize::MAX);
             assert_eq!([first, rest].concat(), (0..40).collect::<Vec<_>>());
-            assert_eq!((run!(frame.len()), run!(frame.pending_rows()), run!(reader.pending_rows())), (50, 10, 10));
+            assert_eq!((run!(frame.len()).unwrap(), run!(frame.pending_rows()).unwrap(), run!(reader.pending_rows()).unwrap()), (50, 10, 10));
             check_search(&frame, "after a commit");
             assert_eq!(run!(frame.row(45)).unwrap(), run!(writer.row(45)).unwrap());
             // a dataframe created after the reader opened
             let late = run!(store.create_frame("late", schema())).unwrap();
             push(&late, 7);
-            assert_eq!(run!(reader.frame_names()), ["indexed", "late"]);
+            assert_eq!(run!(reader.frame_names()).unwrap(), ["indexed", "late"]);
             let seen = run!(reader.frame("late")).unwrap();
             assert_eq!(run!(seen.row(0)).unwrap(), run!(late.row(0)).unwrap());
             push(&late, 8);
             run!(store.commit()).unwrap();
-            assert_eq!(run!(seen.len()), 2);
-            assert_eq!(run!(seen.pending_rows()), 0);
+            assert_eq!(run!(seen.len()).unwrap(), 2);
+            assert_eq!(run!(seen.pending_rows()).unwrap(), 0);
             // words of pending rows are known to the reader
             let w = run!(writer.row(0)).unwrap();
             let OwnedValue::Str(text) = &w[2] else { panic!("text column") };
             let word = text.split(' ').next().unwrap();
-            assert!(run!(reader.lookup_word(word)).is_some());
+            assert!(run!(reader.lookup_word(word)).unwrap().is_some());
             // a reader writes nothing
             assert!(matches!(run!(reader.commit()), Err(Error::ReadOnly)));
             assert!(matches!(run!(reader.commit_if_due()), Err(Error::ReadOnly)));
@@ -5104,6 +5112,35 @@ mod tests {
         // a new iteration over the repaired folder reads everything
         std::fs::write(&manifest, good).unwrap();
         assert_eq!(frame.rows().filter(|row| row.is_ok()).count(), 3);
+    }
+
+    /// The counts and word lookups of a reader that cannot read the writer's state return that error, where they
+    /// answered 0 rows, `None`, nothing or the names they had (decision 192).
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn counts_and_lookups_return_the_error_of_a_failed_look_at_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let writer = store.create_frame("logs", schema()).unwrap();
+        let reader = Store::open_read_only(dir.path(), options()).unwrap();
+        let frame = reader.frame("logs").unwrap();
+        (0..3).for_each(|id| _ = push(&writer, id));
+        assert_eq!((frame.len().unwrap(), frame.pending_rows().unwrap(), frame.is_empty().unwrap()), (3, 3, false));
+        assert!(reader.lookup_word("request").unwrap().is_some() && reader.lookup_word("absent").unwrap().is_none());
+        store.commit().unwrap();
+        let manifest = dir.path().join("manifest");
+        let good = std::fs::read(&manifest).unwrap();
+        std::fs::write(&manifest, b"not a manifest").unwrap();
+        let corrupt = |result: Result<()>| matches!(result, Err(Error::Corrupt(_)));
+        assert!(corrupt(frame.len().map(drop)), "not 0 rows");
+        assert!(corrupt(frame.is_empty().map(drop)));
+        assert!(corrupt(frame.pending_rows().map(drop)));
+        assert!(corrupt(reader.pending_rows().map(drop)));
+        assert!(corrupt(reader.frame_names().map(drop)), "not the names it had");
+        assert!(corrupt(reader.lookup_word("request").map(drop)), "not None");
+        assert!(corrupt(reader.words_with_prefix("req", 5).map(drop)), "not an empty list");
+        std::fs::write(&manifest, good).unwrap();
+        assert_eq!((frame.len().unwrap(), frame.pending_rows().unwrap()), (3, 0));
     }
 
     #[test]
@@ -5159,10 +5196,10 @@ mod tests {
         assert!(words.word_count() > 10);
         for ordinal in 0..words.word_count() {
             let word = words.get(ordinal).unwrap();
-            assert_eq!((store.lookup_word(word), table.lookup(words, word)), (Some(ordinal), Some(ordinal)), "{word}");
+            assert_eq!((store.lookup_word(word).unwrap(), table.lookup(words, word)), (Some(ordinal), Some(ordinal)), "{word}");
         }
         for absent in ["", "zz", "reques", "requestx", "Request", "\u{e9}t\u{e9}"] {
-            assert_eq!((store.lookup_word(absent), table.lookup(words, absent)), (None, None), "{absent:?}");
+            assert_eq!((store.lookup_word(absent).unwrap(), table.lookup(words, absent)), (None, None), "{absent:?}");
         }
     }
 
@@ -5201,7 +5238,7 @@ mod tests {
         let fs = TestFs::default();
         let reader = Store::open_read_only_in(fs.clone(), dir.path(), options()).unwrap();
         let frame = reader.frame("indexed").unwrap();
-        assert_eq!(frame.len(), 10);
+        assert_eq!(frame.len().unwrap(), 10);
         let heap_at_open = reader.shared.committed.load().heap_bytes;
         // two commits with new words while the reader looks at nothing: the epochs that held them are gone
         for round in 1..3u64 {
@@ -5213,12 +5250,12 @@ mod tests {
         }
         let before = fs.state.heap_bytes_read.load(Ordering::SeqCst);
         assert_eq!(before, heap_at_open, "the open read the whole heap");
-        assert_eq!(frame.len(), 12);
+        assert_eq!(frame.len().unwrap(), 12);
         let heap_now = reader.shared.committed.load().heap_bytes;
         assert!(heap_now > heap_at_open);
         for round in 1..3u64 {
             assert_eq!(frame.count(&Query::new().word(2, &format!("quagga{round}"))).unwrap(), 1);
-            assert!(reader.lookup_word(&format!("okapi{round}")).is_some());
+            assert!(reader.lookup_word(&format!("okapi{round}")).unwrap().is_some());
         }
         assert_eq!(frame.row(11).unwrap(), writer.row(11).unwrap());
         // the manifest and the new end of the heap, not the heap from its start
@@ -5417,7 +5454,7 @@ mod tests {
             assert_eq!(reopened.layout(), StoreLayout::Packed);
             check_search(&reopened.frame("indexed").unwrap(), "reopened");
             check_search(&reopened.frame("plain").unwrap(), "reopened, plain");
-            assert_eq!(reopened.words_with_prefix("us", 2), ["user0", "user1"]);
+            assert_eq!(reopened.words_with_prefix("us", 2).unwrap(), ["user0", "user1"]);
             reopened.verify().unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
@@ -5519,7 +5556,7 @@ mod tests {
                     }
                     failures.push(failure);
                     finish().expect(&label);
-                    assert_eq!(run!(frame.pending_rows()), 0, "{label}");
+                    assert_eq!(run!(frame.pending_rows()).unwrap(), 0, "{label}");
                     check_search(&frame, &format!("{label}, finished"));
                     drop((frame, store));
 
@@ -5571,7 +5608,7 @@ mod tests {
         drop((frame, store)); // the pending rows were in memory: they are gone, the stale bytes are not
 
         let reader = Store::open_read_only(dir.path(), options.clone()).unwrap();
-        assert_eq!(reader.frame("indexed").unwrap().len(), 10);
+        assert_eq!(reader.frame("indexed").unwrap().len().unwrap(), 10);
         reader.verify().unwrap();
         let store = Store::open(dir.path(), options).unwrap();
         assert_eq!((length("segments.bin"), length("indexes.bin")), stale, "a pack file is never truncated");
@@ -5599,7 +5636,7 @@ mod tests {
         assert!(!status.success(), "the child aborts");
         let reader = Store::open_read_only(dir.path(), options()).unwrap();
         let seen = reader.frame("indexed").unwrap();
-        assert_eq!((reader.layout(), seen.len(), seen.pending_rows()), (StoreLayout::Packed, 250, 50));
+        assert_eq!((reader.layout(), seen.len().unwrap(), seen.pending_rows().unwrap()), (StoreLayout::Packed, 250, 50));
         check_search(&seen, "reader after the crash");
         let store = Store::open(dir.path(), options()).unwrap();
         assert_eq!(store.recovery(), RecoveryReport { pending_rows: 50, pending_files_missing: false });
@@ -5611,7 +5648,7 @@ mod tests {
         check_search(&seen, "the reader followed");
         store.seal().unwrap();
         check_search(&seen, "the reader followed the seal");
-        assert_eq!(reader.words_with_prefix("us", 2), ["user0", "user1"]);
+        assert_eq!(reader.words_with_prefix("us", 2).unwrap(), ["user0", "user1"]);
         drop((frame, store, seen, reader));
         assert_eq!(folder_files(dir.path()), PACKED_FILES);
     }
@@ -5703,12 +5740,12 @@ mod tests {
         // This store still has the `segments.bin` that was removed open, and writes into the one that took its place:
         // what it wrote does not read back, so the commit fails before the manifest and nothing is committed.
         assert!(store.commit().is_err());
-        assert_eq!(frame.len(), 40, "its rows stay readable");
+        assert_eq!(frame.len().unwrap(), 40, "its rows stay readable");
         drop((frame, store));
         // a store opened on the files that are there now commits as ever
         let store = Store::open(dir.path(), options).unwrap();
         let frame = store.frame("indexed").unwrap();
-        assert_eq!(frame.len(), 30);
+        assert_eq!(frame.len().unwrap(), 30);
         (30..40).for_each(|i| push_search_row(&frame, i));
         store.commit().unwrap();
         check_search(&frame, "after the pack files came back");
@@ -5766,7 +5803,7 @@ mod tests {
             check_search(&run!(store.frame("plain")).unwrap(), "plain");
             assert!(shared(&store).frames.load()[0].state.load().segments.iter().all(|s| !matches!(s.index, IndexSlot::None)));
             run!(store.verify()).unwrap();
-            assert_eq!(run!(store.words_with_prefix("us", 2)), ["user0", "user1"]);
+            assert_eq!(run!(store.words_with_prefix("us", 2)).unwrap(), ["user0", "user1"]);
         }
     }
 
@@ -5794,7 +5831,7 @@ mod tests {
         let frame = reader.frame("logs").unwrap();
         assert!(!frame.follows.load(Ordering::Acquire));
         drop(reader);
-        assert_eq!(frame.len(), 5);
+        assert_eq!(frame.len().unwrap(), 5);
         assert_eq!(frame.row(4).unwrap()[0], OwnedValue::U64(4));
     }
 
@@ -5808,13 +5845,13 @@ mod tests {
         let frame = reader.frame("logs").unwrap();
         assert!(frame.follows.load(Ordering::Acquire), "a reader of a mapped, unsealed store follows");
         (0..7).for_each(|id| _ = push(&writer, id));
-        assert_eq!(frame.len(), 7);
+        assert_eq!(frame.len().unwrap(), 7);
         store.seal().unwrap();
-        assert_eq!(frame.len(), 7);
+        assert_eq!(frame.len().unwrap(), 7);
         assert!(!frame.follows.load(Ordering::Acquire) && !reader.shared.follows.load(Ordering::Acquire));
         // the words of the last rows came with the reload that found the store sealed
         assert_eq!(frame.row(6).unwrap(), writer.row(6).unwrap());
-        assert_eq!(frame.len(), 7);
+        assert_eq!(frame.len().unwrap(), 7);
     }
 
     both_stores! {
@@ -5830,7 +5867,7 @@ mod tests {
             }
             push(&frame, 9);
             assert_eq!(run!(store.commit_if_due()).unwrap(), Some(CommitTrigger::Rows));
-            assert_eq!(run!(frame.pending_rows()), 0);
+            assert_eq!(run!(frame.pending_rows()).unwrap(), 0);
             drop((frame, store));
 
             let by_bytes = StoreOptions { commit_policy: CommitPolicy { max_bytes: 4000, max_age: None }, ..options() };
@@ -5912,14 +5949,14 @@ mod tests {
             let store = Store::open(dir.path(), StoreOptions { pending: PendingMode::Memory, ..options() }).unwrap();
             assert_eq!(store.recovery().pending_rows, 5);
             let frame = store.frame("logs").unwrap();
-            assert_eq!((frame.len(), frame.pending_rows()), (5, 0), "committed when switching");
+            assert_eq!((frame.len().unwrap(), frame.pending_rows().unwrap()), (5, 0), "committed when switching");
             assert!(pending_files(dir.path()).is_empty());
             push(&frame, 5);
             store.commit().unwrap();
         }
         let store = Store::open(dir.path(), options()).unwrap();
         assert!(!pending_files(dir.path()).is_empty());
-        assert_eq!(store.frame("logs").unwrap().len(), 6);
+        assert_eq!(store.frame("logs").unwrap().len().unwrap(), 6);
     }
 
     #[cfg(feature = "mmap")]
@@ -5943,7 +5980,7 @@ mod tests {
         assert!(!pending_files(shm.path()).is_empty());
         // a reader finds the pending rows through the manifest, without being told the directory
         let reader = Store::open_read_only(dir.path(), StoreOptions::default()).unwrap();
-        assert_eq!(reader.frame("logs").unwrap().len(), 14);
+        assert_eq!(reader.frame("logs").unwrap().len().unwrap(), 14);
         drop(reader);
 
         // a reboot empties the tmpfs
@@ -5952,14 +5989,14 @@ mod tests {
         }
         let reader = Store::open_read_only(dir.path(), StoreOptions::default()).unwrap();
         let seen = reader.frame("logs").unwrap();
-        assert_eq!(seen.len(), 10);
+        assert_eq!(seen.len().unwrap(), 10);
         let store = Store::open(dir.path(), options).unwrap();
         assert_eq!(store.recovery(), RecoveryReport { pending_rows: 0, pending_files_missing: true });
         let frame = store.frame("logs").unwrap();
-        assert_eq!(frame.len(), 10);
+        assert_eq!(frame.len().unwrap(), 10);
         push(&frame, 10);
         // the reader picks up the pending files the writer created again
-        assert_eq!(seen.len(), 11);
+        assert_eq!(seen.len().unwrap(), 11);
         assert_eq!(seen.row(10).unwrap(), frame.row(10).unwrap());
     }
 
@@ -6068,9 +6105,9 @@ mod tests {
             for (query, rule) in &queries {
                 // rows are pushed in order: every match below the length before the search must be there, and nothing
                 // past the length after it
-                let before = frame.len();
+                let before = frame.len().unwrap();
                 let got = search_ids(frame.as_ref(), query);
-                let after = frame.len();
+                let after = frame.len().unwrap();
                 assert!(got.windows(2).all(|w| w[0] < w[1]), "ascending, no duplicates");
                 assert!(got.iter().all(|&i| rule(i) && i < after), "only real matches");
                 let expected: Vec<u64> = (0..before).filter(|&i| rule(i)).collect();
@@ -6078,7 +6115,7 @@ mod tests {
                 seen_partial |= before > 0 && before < 450;
                 checks += 1;
             }
-            if let Some(n) = (!frame.is_empty()).then(|| frame.len() - 1) {
+            if let Some(n) = (!frame.is_empty().unwrap()).then(|| frame.len().unwrap() - 1) {
                 assert_eq!(frame.row(n).unwrap()[0], OwnedValue::I64(n as i64));
             }
             if finished {
@@ -6087,7 +6124,7 @@ mod tests {
         }
         assert!(child.wait().unwrap().success());
         assert!(checks > 3 && seen_partial, "the reader saw the writer at work ({checks} checks)");
-        assert_eq!(frame.len(), 450);
+        assert_eq!(frame.len().unwrap(), 450);
         check_search(&frame, "after the writer process sealed");
         assert!(!reader.is_writable());
     }
@@ -6102,7 +6139,7 @@ mod tests {
         // a reader sees every pushed row while no writer runs
         let reader = Store::open_read_only(dir.path(), options()).unwrap();
         let seen = reader.frame("indexed").unwrap();
-        assert_eq!((seen.len(), seen.pending_rows()), (250, 50));
+        assert_eq!((seen.len().unwrap(), seen.pending_rows().unwrap()), (250, 50));
         check_search(&seen, "reader after the crash");
         let store = Store::open(dir.path(), options()).unwrap();
         assert_eq!(store.recovery(), RecoveryReport { pending_rows: 50, pending_files_missing: false });
@@ -6143,7 +6180,7 @@ mod tests {
         let frame = store.frame("logs").unwrap();
         // the row survived in mapped mode only (memory buffers end with their store)
         let kept = if store.shared.options.mapped() { 1 } else { 0 };
-        assert_eq!(frame.len(), kept);
+        assert_eq!(frame.len().unwrap(), kept);
         push(&frame, kept);
         assert!(matches!(old.push_row(&row), Err(Error::ReadOnly)));
         assert_rows(&frame, kept + 1);
@@ -6182,7 +6219,7 @@ mod tests {
         let report = Store::build_indexes(dir.path(), options()).unwrap();
         assert_eq!(report.segments_indexed, 1);
         assert!(matches!(Store::open(dir.path(), options()), Err(Error::ReadOnly)));
-        assert_eq!(frame.len(), 40);
+        assert_eq!(frame.len().unwrap(), 40);
     }
 
     #[test]
@@ -6219,7 +6256,7 @@ mod tests {
         (40..60).for_each(|id| _ = push(&frame, id));
         let _frozen = freeze(&store); // rows 40..60 are those of a commit under way
         (60..80).for_each(|id| _ = push(&frame, id));
-        assert_eq!((frame.len(), frame.pending_rows()), (80, 40));
+        assert_eq!((frame.len().unwrap(), frame.pending_rows().unwrap()), (80, 40));
 
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -6244,7 +6281,7 @@ mod tests {
                 }
                 assert_eq!(frame.value(79, 0).unwrap(), OwnedValue::U64(79));
                 assert_eq!(search_ids(&frame, &Query::new().equals(0, Value::U64(65))), [65]);
-                assert_eq!((frame.len(), frame.pending_rows(), frame.pending_bytes() > 0), (80, 40, true));
+                assert_eq!((frame.len().unwrap(), frame.pending_rows().unwrap(), frame.pending_bytes() > 0), (80, 40, true));
                 done_tx.send(()).unwrap();
             })
         };
@@ -6296,14 +6333,14 @@ mod tests {
             for id in 50..70 {
                 assert_eq!(push(&frame, id), id);
             }
-            assert_eq!((frame.pending_rows(), store.pending_rows()), (40, 40));
+            assert_eq!((frame.pending_rows().unwrap(), store.pending_rows().unwrap()), (40, 40));
             assert_rows(&frame, 70);
             if pending == PendingMode::Mapped {
                 // a reader in another store follows the writer into the next epoch
                 assert_rows(&seen, 70);
             }
             store.shared.finish(&frozen).unwrap();
-            assert_eq!(frame.pending_rows(), 20);
+            assert_eq!(frame.pending_rows().unwrap(), 20);
             assert_rows(&frame, 70);
             if pending == PendingMode::Mapped {
                 assert_rows(&seen, 70);
@@ -6340,7 +6377,7 @@ mod tests {
         assert_eq!(store.recovery().pending_rows, 40);
         let frame = store.frame("logs").unwrap();
         // the frozen rows were committed at open; the later ones are pending
-        assert_eq!(frame.pending_rows(), 15);
+        assert_eq!(frame.pending_rows().unwrap(), 15);
         assert_eq!(read_manifest(dir.path()).unwrap().frames[0].segments.len(), 1);
         assert_rows(&frame, 40);
         assert_rows(&reader.frame("logs").unwrap(), 40);
@@ -6401,7 +6438,7 @@ mod tests {
                 push(&frame, id);
             }
             assert_rows(&frame, 40);
-            assert_eq!(frame.pending_rows(), 20);
+            assert_eq!(frame.pending_rows().unwrap(), 20);
             // a seal that fails is undone
             assert!(store.seal().is_err());
             assert!(store.is_writable());
@@ -6478,7 +6515,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut last = 0;
                     while !done.load(Ordering::Acquire) {
-                        let len = run!(seen.len());
+                        let len = run!(seen.len()).unwrap();
                         assert!(len >= last, "a reader saw rows disappear");
                         if len > 0 {
                             assert_eq!(run!(seen.row(len - 1)).unwrap()[0], OwnedValue::U64(len - 1));
@@ -6884,7 +6921,7 @@ mod tests {
             let frame = run!(store.frame("logs")).unwrap();
             // the pending rows are recovered from the mapped files, which the file system does not see
             let recovered = if cfg!(feature = "mmap") { 10 } else { 0 };
-            assert_eq!(run!(frame.len()), 50 + recovered);
+            assert_eq!(run!(frame.len()).unwrap(), 50 + recovered);
             (60..70).for_each(|id| _ = row(&frame, id));
             let (before, _) = fs.counts();
             assert_eq!(run!(frame.row(7)).unwrap()[0], OwnedValue::U64(7));
@@ -6899,10 +6936,10 @@ mod tests {
             let (before, writes) = fs.counts();
             let store = run!(S::open_read_only_in(fs.clone(), dir.path(), options())).unwrap();
             let frame = run!(store.frame("logs")).unwrap();
-            assert_eq!(run!(frame.len()), 61 + recovered);
+            assert_eq!(run!(frame.len()).unwrap(), 61 + recovered);
             assert_eq!(run!(frame.row(60 + recovered)).unwrap()[0], OwnedValue::U64(70));
             assert_eq!(found(&frame), 1);
-            assert_eq!(run!(store.lookup_word("request")), store.words().lookup("request"));
+            assert_eq!(run!(store.lookup_word("request")).unwrap(), store.words().lookup("request"));
             run!(store.verify()).unwrap();
             assert!(run!(store.disk_bytes()).unwrap() > 0);
             let (after, _) = fs.counts();
@@ -6987,7 +7024,7 @@ mod tests {
                     assert!(store.is_writable(), "{label}");
                     assert_eq!(frame.push_row(&[Value::U64(41), Value::Null, Value::Null, Value::Null, Value::Null]).expect(&label), 41);
                     finish().expect(&label);
-                    assert_eq!(run!(frame.pending_rows()), 0, "{label}");
+                    assert_eq!(run!(frame.pending_rows()).unwrap(), 0, "{label}");
                     drop((frame, store));
 
                     let reopened = run!(S::open_read_only_in(fs.clone(), dir.path(), options.clone())).expect(&label);
@@ -7042,7 +7079,7 @@ mod tests {
                 // undone: writable, the same rows, and the buffers take rows again
                 assert!(store.is_writable(), "{label}");
                 assert_eq!(all_rows(&frame), expected, "{label}");
-                assert_eq!(run!(frame.pending_rows()), 10, "{label}");
+                assert_eq!(run!(frame.pending_rows()).unwrap(), 10, "{label}");
                 assert_eq!(push(&frame, 30), 30, "{label}");
                 assert_eq!(read_manifest(dir.path()).unwrap().frames[0].segments.len(), 1, "{label}: the failed seal committed nothing");
                 // a commit, then rows in the next buffer, then the seal: the rows of the failed seal are written once
@@ -7215,7 +7252,7 @@ mod tests {
         is_send(&ids.next());
         let mut rows = frame.rows();
         is_send(&rows.next());
-        assert_eq!(block_on(store.frame_names()).0, ["logs"], "none of the futures above ran");
+        assert_eq!(block_on(store.frame_names()).0.unwrap(), ["logs"], "none of the futures above ran");
     }
 
     /// The reader of segment `n` of the first dataframe of a store.
@@ -7524,7 +7561,7 @@ mod tests {
         drop((frame, store));
 
         let reopened = block_on(AsyncStore::open(dir.path(), options())).0.unwrap();
-        let names = block_on(reopened.frame_names()).0;
+        let names = block_on(reopened.frame_names()).0.unwrap();
         assert!(names == ["logs"] || names == ["logs", "more"], "{names:?}");
         let frame = block_on(reopened.frame("logs")).0.unwrap();
         assert_eq!(frame.all_rows().len(), if cfg!(feature = "mmap") { 10 } else { 0 });

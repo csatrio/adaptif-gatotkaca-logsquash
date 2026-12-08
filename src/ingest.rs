@@ -391,7 +391,7 @@ pub(crate) fn start(
 /// }
 /// assert_eq!(writer.close()?, 200); // every row is pushed; an error of a row would be returned here
 /// store.commit()?;
-/// assert_eq!(logs.len(), 200);
+/// assert_eq!(logs.len()?, 200);
 /// # Ok(())
 /// # }
 /// ```
@@ -692,7 +692,7 @@ mod tests {
         }
         let store = Store::open(dir.path(), options()).unwrap();
         let frame = store.frame("logs").unwrap();
-        assert_eq!(frame.len(), u64::from(producers) * rows);
+        assert_eq!(frame.len().unwrap(), u64::from(producers) * rows);
         assert_complete_and_ordered(&stored(&frame), producers, rows);
     }
 
@@ -735,7 +735,7 @@ mod tests {
         let flushed = writer.flush();
         let (pushed, failed) = (writer.pushed(), writer.failed());
         assert_eq!(pushed + failed, sent);
-        assert_eq!(frame.len(), pushed);
+        assert_eq!(frame.len().unwrap(), pushed);
         assert_complete_and_ordered(&stored(&frame), 1, pushed);
         match flushed {
             Ok(n) => assert_eq!((n, failed), (sent, 0)),
@@ -752,7 +752,7 @@ mod tests {
         let store = Store::create(dir.path(), options()).unwrap();
         let frame = store.create_frame("logs", schema()).unwrap();
         for dropped in [false, true] {
-            let before = frame.len();
+            let before = frame.len().unwrap();
             let writer = frame.ingest(IngestOptions::default()).unwrap();
             let mut sender = writer.sender().unwrap();
             sender.send(row(0, 0)).unwrap();
@@ -762,7 +762,7 @@ mod tests {
                 assert_eq!(writer.close().unwrap(), 1);
             }
             assert!(matches!(sender.send(row(0, 1)), Err(Error::ReadOnly)));
-            assert_eq!(frame.len(), before + 1, "the row sent before is stored, the one after is not");
+            assert_eq!(frame.len().unwrap(), before + 1, "the row sent before is stored, the one after is not");
             assert_eq!((sender.lane.sent(), sender.lane.done()), (1, 1), "a refused row is not waited for");
         }
     }
@@ -793,7 +793,7 @@ mod tests {
         // the row the thread holds may have freed one place
         let waiting_at = accepted.load(Ordering::Relaxed);
         assert!(waiting_at <= limit + 1, "{waiting_at} rows were accepted, the limit is {limit}");
-        assert_eq!(frame.len(), 0);
+        assert_eq!(frame.len().unwrap(), 0);
         drop(token);
         producer.join().unwrap();
         assert_eq!(writer.close().unwrap(), rows);
@@ -854,7 +854,7 @@ mod tests {
         // joined: the thread is over (its guard ran and what it owned is dropped), and the rows before the drop are in
         assert!(!shared.alive.load(ORDER));
         assert_eq!(Arc::strong_count(&frame), references);
-        assert_eq!(frame.len(), 1_000);
+        assert_eq!(frame.len().unwrap(), 1_000);
     }
 
     #[test]
@@ -932,7 +932,7 @@ mod tests {
             for n in 0..100 {
                 rows.push(frame.row(n).await.unwrap());
             }
-            (frame.len().await, rows)
+            (frame.len().await.unwrap(), rows)
         })
         .0;
         assert_eq!(len, 100);

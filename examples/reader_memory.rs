@@ -109,7 +109,7 @@ fn main() {
     let frame = store.frame("logs").unwrap();
     let matches = frame.count(&Query::new().word(3, "rejected")).unwrap();
     let mut read = 0u64;
-    for row in (0..frame.len()).step_by(7) {
+    for row in (0..frame.len().unwrap()).step_by(7) {
         black_box(frame.row(row).unwrap());
         read += 1;
     }

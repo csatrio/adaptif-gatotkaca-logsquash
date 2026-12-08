@@ -169,14 +169,15 @@ impl<F: AsyncFileSystem> AsyncStore<F> {
         Ok(AsyncFrame { frame: self.store.frame(name).await? })
     }
 
-    /// Names of all dataframes. A read-only store that follows a writer reads the manifest again first.
-    pub async fn frame_names(&self) -> Vec<String> {
+    /// Names of all dataframes. A read-only store that follows a writer reads the manifest again first, and fails if
+    /// it cannot.
+    pub async fn frame_names(&self) -> Result<Vec<String>> {
         self.store.frame_names().await
     }
 
     /// Rows not committed yet in all dataframes, including those of a commit under way. A read-only store that follows
-    /// a writer first picks up the writer's commits, which is why this is `async`.
-    pub async fn pending_rows(&self) -> u64 {
+    /// a writer first picks up the writer's commits, which is why this is `async`, and fails if it cannot.
+    pub async fn pending_rows(&self) -> Result<u64> {
         self.store.pending_rows().await
     }
 
@@ -208,14 +209,15 @@ impl<F: AsyncFileSystem> AsyncStore<F> {
         self.store.seal().await
     }
 
-    /// The ordinal of a word in the shared heap (including the words of pending rows).
-    pub async fn lookup_word(&self, word: &str) -> Option<u32> {
+    /// The ordinal of a word in the shared heap (including the words of pending rows); `Ok(None)` if the store does not
+    /// have it. Fails when a read-only store that follows a writer cannot pick up the writer's words.
+    pub async fn lookup_word(&self, word: &str) -> Result<Option<u32>> {
         self.store.lookup_word(word).await
     }
 
     /// Up to `limit` words that start with `prefix`, in byte order (for suggestions). A sealed store answers from its
     /// memory-mapped word table; otherwise the words in memory are scanned, on the task that awaits this.
-    pub async fn words_with_prefix(&self, prefix: &str, limit: usize) -> Vec<String> {
+    pub async fn words_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
         self.store.words_with_prefix(prefix, limit).await
     }
 
@@ -284,19 +286,19 @@ impl<F: AsyncFileSystem> AsyncFrame<F> {
     }
 
     /// Number of rows, committed and pending. A read-only store that follows a writer first picks up the writer's
-    /// commits, which is why this is `async`.
-    pub async fn len(&self) -> u64 {
+    /// commits, which is why this is `async`, and fails if it cannot (a count of 0 would look like an empty dataframe).
+    pub async fn len(&self) -> Result<u64> {
         self.frame.len().await
     }
 
     /// Whether there are no rows.
-    pub async fn is_empty(&self) -> bool {
+    pub async fn is_empty(&self) -> Result<bool> {
         self.frame.is_empty().await
     }
 
     /// Rows not committed yet: pushed since the last commit, including those of a commit under way. A read-only store
-    /// counts the rows the writer has published.
-    pub async fn pending_rows(&self) -> u64 {
+    /// counts the rows the writer has published. Fails as [`len`](Self::len) does.
+    pub async fn pending_rows(&self) -> Result<u64> {
         self.frame.pending_rows().await
     }
 

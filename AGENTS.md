@@ -4,7 +4,7 @@ Instructions for coding agents (and humans) writing code that stores or searches
 is `adaptif-gatotkaca-logsquash`; the Rust import is `adaptif_gatotkaca_logsquash`; the main types are `Store`, `Frame`,
 `Schema`, `Query`, and for asynchronous code `AsyncStore` and `AsyncFrame`. It is a library: it has no server, CLI or
 web UI. Run `cargo run --release --example quickstart` to see the whole flow (`async_quickstart` for the async one).
-This guide describes 0.5.0.
+This guide describes 0.5.0 and the changes since (`CHANGELOG.md`, "Unreleased").
 
 Changing this crate itself? Also read `CLAUDE.md` in the repository: it holds the rules for contributors.
 
@@ -142,7 +142,7 @@ for n in &page.rows { let row = logs.row(*n)?; /* render */ }
 - `Frame::row` costs about 1 ms cold (one 1 MiB row-heap block decompress), much less when the block is cached.
   Fetch only the rows of the page you show.
 - `Frame::count(&q)` is cheaper than iterating `search`.
-- Autocomplete: `store.words_with_prefix("tim", 10)` (needs a sealed store).
+- Autocomplete: `store.words_with_prefix("tim", 10)?` (needs a sealed store).
 - Stream a long text without allocating each time: reuse a `bytes::BytesMut` with `frame.write_string(row, col, &mut buf)`.
 - Time ranges: `Query::range(col, Some(Value::Str("2026-11-21T00:00:00Z")), Some(Value::Str("2026-11-21T01:00:00Z")))`.
   Text is parsed with the column's `text_format`; set `column.text_format = "builtin:clf".into()` for nginx time stamps or
@@ -254,7 +254,7 @@ for producer in producers {
 }
 assert_eq!(writer.close()?, 200); // every row is pushed; an error of a row would be returned here
 store.commit()?;
-assert_eq!(logs.len(), 200);
+assert_eq!(logs.len()?, 200);
 ```
 
 - **The ingest writer does not commit.** Keep the `commit_if_due` thread (or task) of the first recipe.

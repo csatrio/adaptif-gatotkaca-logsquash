@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+- `Frame::len`, `is_empty` and `pending_rows`, `Store::pending_rows`, `frame_names`, `lookup_word` and
+  `words_with_prefix`, and the same methods of `AsyncFrame` and `AsyncStore`, return a `Result`. A read-only store
+  that could not pick up the writer's state (an I/O error, damaged pending files) answered 0 rows, `None`, an empty
+  list or the names it had; it now returns the error. `lookup_word` is `Result<Option<u32>>`. No extra work is done:
+  the error is the one of the read that was already made (`DESIGN.md` decision 192). Add `?` at the call.
+
 ### Documented
 
 - A range on a float column follows IEEE 754 total order, as floats are stored and sorted: `-0.0` is below `0.0`, and

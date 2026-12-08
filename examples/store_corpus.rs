@@ -168,7 +168,7 @@ fn main() -> Fallible<()> {
     let started = Instant::now();
     let store = Store::open_read_only(&out, options)?;
     let frame = store.frame("logs")?;
-    println!("opened read-only in {:.2}s, {} rows", started.elapsed().as_secs_f64(), frame.len());
+    println!("opened read-only in {:.2}s, {} rows", started.elapsed().as_secs_f64(), frame.len().unwrap());
     let started = Instant::now();
     let (mut n, mut mismatches) = (0u64, 0u64);
     for_each_line(&files, |object| {
@@ -190,7 +190,7 @@ fn main() -> Fallible<()> {
         Ok(())
     })?;
     println!("verified {n} rows x {} columns from disk in {:.1}s: {mismatches} mismatches", schema.len(), started.elapsed().as_secs_f64());
-    if mismatches > 0 || n != frame.len() {
+    if mismatches > 0 || n != frame.len().unwrap() {
         return Err("round trip failed".into());
     }
     Ok(())

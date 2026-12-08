@@ -206,7 +206,7 @@ fn main() -> Fallible<()> {
         let store = Store::open_read_only(&work, options.clone())?;
         let open_ms = started.elapsed().as_secs_f64() * 1e3;
         let frame = store.frame("logs")?;
-        let total_rows = frame.len();
+        let total_rows = frame.len()?;
         // random single-row hydration (a viewer opening arbitrary rows)
         let mut x = 0x9e3779b97f4a7c15u64;
         let started = Instant::now();
