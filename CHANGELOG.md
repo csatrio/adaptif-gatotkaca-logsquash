@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows: a writer lock was keyed by the path, so a lock taken on a lock file that another process had just
   deleted and created again was returned as the lock of the path, and two writers could take the same pending files.
   Locks are now keyed by the file's identity (volume serial number and file index). Type-checked, not run.
+- An `AsyncStore::create_frame` future dropped while it wrote the manifest could leave the dataframe on disk but not
+  in memory; the next dataframe then took its id, and readers showed its rows under the first one's name. Such a drop
+  now makes the store need a reopen, as a dropped commit does, and a reader refuses a manifest that lost a dataframe
+  or has another one at an id (`Error::Corrupt`).
 - A commit deleted the pending files of an old epoch whose header it could not open for the moment, so a reader on
   that epoch was not moved on. Those files now stay until the next commit.
 

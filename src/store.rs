@@ -2384,7 +2384,13 @@ impl<F> Store<F>, async trait StoreAsync {
         let mut all: Vec<Arc<Frame<F>>> = frames.to_vec();
         all.push(frame.clone());
         // Without the token: nobody has the frame yet, so no row reaches its buffer, and the gate keeps commits out.
-        if let Err(e) = aw!(s.fs.write_manifest(&s.dir, &s.manifest_now(&s.committed.load(), &all))) {
+        // An async future dropped at this await may have replaced the manifest or not, and the frame is not in memory:
+        // the gate is poisoned, as for a commit (see `Unfinished`), so that no later manifest drops the frame and
+        // gives its id to another one, which readers would show under the first one's name.
+        let unfinished = Unfinished(&s.commit);
+        let written = aw!(s.fs.write_manifest(&s.dir, &s.manifest_now(&s.committed.load(), &all)));
+        std::mem::forget(unfinished);
+        if let Err(e) = written {
             s.writer.lock().ignore_poison().frames.truncate(id);
             return Err(e);
         }
@@ -3310,6 +3316,14 @@ impl<F> Shared<F>, async trait SharedAsync {
         // What changes per dataframe: new segments; the committing buffer (outer None: unchanged); the pending buffer.
         type Update<F> = (Option<(Arc<Vec<Arc<Segment<F>>>>, u64)>, Option<Option<Arc<Pending>>>, Option<Arc<Pending>>);
         let known = self.frames.load();
+        // Dataframes are only ever added, and matched by id: a manifest that lost one, or has another at an id, is not
+        // a later state of what this store shows (a writer that wrote it would show rows of one under the other).
+        if manifest.frames.len() < known.len() {
+            return Err(Error::Corrupt("the manifest lost dataframes"));
+        }
+        if known.iter().zip(&manifest.frames).any(|(frame, meta)| frame.name != meta.name || frame.schema != meta.schema) {
+            return Err(Error::Corrupt("the manifest has another dataframe at an id"));
+        }
         let mut updates: Vec<Update<F>> = Vec::new();
         for (id, meta) in manifest.frames.iter().enumerate() {
             let (segments, committed_rows, memory) = match known.get(id) {
@@ -7486,5 +7500,53 @@ mod tests {
         assert_eq!(frame.all_rows()[..50], expected[..]);
         block_on(reopened.commit()).0.unwrap();
         block_on(reopened.verify()).0.unwrap();
+    }
+
+    /// A `create_frame` whose future is dropped while it writes the manifest may leave the dataframe on disk and not in
+    /// memory. If the store went on, its next manifest would drop the dataframe and give its id to the next one, which a
+    /// reader would show under the first one's name: the store refuses further changes until it is opened again.
+    #[test]
+    fn a_create_frame_future_dropped_half_way_stops_further_changes() {
+        use std::task::{Context, Waker};
+        let dir = tempfile::tempdir().unwrap();
+        let store = block_on(AsyncStore::create_in(PoolFs::with_threads(1), dir.path(), options())).0.unwrap();
+        let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
+        (0..10).for_each(|id| _ = push(&frame, id));
+        {
+            // polled once: the manifest write is on its way
+            let mut create = std::pin::pin!(store.create_frame("more", schema()));
+            assert!(create.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        }
+        assert_eq!(frame.all_rows().len(), 10, "the rows stay readable");
+        for result in [block_on(store.commit()).0, block_on(store.create_frame("other", schema())).0.map(drop)] {
+            assert!(matches!(result, Err(Error::Corrupt(crate::sync::POISONED))), "{result:?}");
+        }
+        drop((frame, store));
+
+        let reopened = block_on(AsyncStore::open(dir.path(), options())).0.unwrap();
+        let names = block_on(reopened.frame_names()).0;
+        assert!(names == ["logs"] || names == ["logs", "more"], "{names:?}");
+        let frame = block_on(reopened.frame("logs")).0.unwrap();
+        assert_eq!(frame.all_rows().len(), if cfg!(feature = "mmap") { 10 } else { 0 });
+        block_on(reopened.commit()).0.unwrap();
+        block_on(reopened.verify()).0.unwrap();
+    }
+
+    /// A reader matches dataframes by id: a manifest that has another dataframe at an id, or fewer dataframes, is not a
+    /// later state of the store it follows.
+    #[test]
+    fn a_reader_refuses_a_manifest_with_another_dataframe_at_an_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        store.create_frame("logs", schema()).unwrap();
+        store.commit().unwrap();
+        let reader = Store::open_read_only(dir.path(), options()).unwrap();
+        let shared = &reader.shared;
+        let mut manifest = read_manifest(dir.path()).unwrap();
+        manifest.frames[0].name = "renamed".into();
+        let _gate = shared.reload.enter();
+        assert!(matches!(shared.reload_from(&manifest), Err(Error::Corrupt(_))));
+        manifest.frames.clear();
+        assert!(matches!(shared.reload_from(&manifest), Err(Error::Corrupt(_))));
     }
 }

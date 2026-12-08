@@ -39,8 +39,8 @@ use std::sync::Arc;
 ///   own on a multi-threaded runtime, as a blocking program gives it a thread.
 /// - **The futures are `Send` when those of `F` are**, as those of [`PoolFs`] are.
 /// - **Drive a commit or a seal to its end.** The future of a read may be dropped at any time. The future of
-///   [`commit`](Self::commit), [`commit_if_due`](Self::commit_if_due), [`commit_if_full`](Self::commit_if_full) or
-///   [`seal`](Self::seal) that is dropped while it writes (under a timeout, in a `select`) leaves files written in
+///   [`commit`](Self::commit), [`commit_if_due`](Self::commit_if_due), [`commit_if_full`](Self::commit_if_full),
+///   [`seal`](Self::seal) or [`create_frame`](Self::create_frame) that is dropped while it writes (under a timeout, in a `select`) leaves files written in
 ///   part: the store then keeps its rows readable and takes new rows (not after a seal), but every later commit, seal
 ///   and `create_frame` fails with [`Error::Corrupt`](crate::Error::Corrupt) until the store is opened again, as after
 ///   a panic inside a commit. Opening it finishes the commit, and with

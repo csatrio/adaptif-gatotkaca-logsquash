@@ -63,8 +63,8 @@ Changing this crate itself? Also read `CLAUDE.md` in the repository: it holds th
 10. **Local file systems only** (or tmpfs) for the folder and the `pending_dir`: not NFS or other network file systems.
     A `FileSystem` of your own (recipe below) does not change this: the writer lock and the memory-mapped files are
     opened with `std` on the same paths.
-11. **In async code, await a commit or a seal to its end.** Do not wrap `commit`, `commit_if_due`, `commit_if_full` or
-    `seal` of an `AsyncStore` in a timeout or a `select` that can drop it: a commit future dropped while it writes
+11. **In async code, await a commit, a seal or a `create_frame` to its end.** Do not wrap `commit`, `commit_if_due`,
+    `commit_if_full`, `seal` or `create_frame` of an `AsyncStore` in a timeout or a `select` that can drop it: a commit future dropped while it writes
     makes every later commit, seal and `create_frame` fail with `Error::Corrupt` until the store is opened again
     (rows stay readable, `push_row` goes on, and the reopen finishes the commit). Futures of reads may be dropped.
 12. **`push_row` is synchronous, also on an `AsyncFrame`.** It usually takes microseconds and can take milliseconds

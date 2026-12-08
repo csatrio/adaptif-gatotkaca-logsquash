@@ -241,9 +241,9 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
   blocks that async thread. It also keeps about 8 KiB of memory for the calls it has in flight, until it ends. If more than 32 threads of your program await store calls, raise it once, before the first
   store is opened: `PoolFs::configure_default(PoolOptions { threads: 2, producers: 64 })`, or give a store a pool of
   its own with `AsyncStore::open_in(PoolFs::with_options(..), path, options)`.
-- **Do not drop a commit half way.** The future of `commit`, `commit_if_due`, `commit_if_full` or `seal` that is
-  dropped while it writes (a timeout, a `select`) leaves the store unable to commit: later commits, seals and
-  `create_frame` fail with `Error::Corrupt` until the store is opened again, which finishes the commit. Rows stay
+- **Do not drop a commit half way.** The future of `commit`, `commit_if_due`, `commit_if_full`, `seal` or
+  `create_frame` that is dropped while it writes (a timeout, a `select`) leaves the store unable to commit: later
+  commits, seals and `create_frame` fail with `Error::Corrupt` until the store is opened again, which finishes the commit. Rows stay
   readable and `push_row` goes on meanwhile, and with `PendingMode::Mapped` no row is lost. Futures of reads can be
   dropped at any time.
 - **An async scan is not bounded by `cache_bytes`.** A query keeps every block it reads of one segment in memory
