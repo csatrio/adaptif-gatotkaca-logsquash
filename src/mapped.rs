@@ -1,7 +1,7 @@
 //! Shared, memory-mapped files of the pending buffer (DESIGN.md 14.3, 14.4): **counter files**, a page of atomic slots
 //! shared between processes, and **regions**, logical append-only byte streams stored in chunk files.
 //!
-//! With `filebytes` and `pool`, this is the only module that uses `unsafe`. These rules make it sound:
+//! With `filebytes`, this is the only module that uses `unsafe`. These rules make it sound:
 //! - Bytes of a region below its published length are never written again. The writer writes only at or beyond its
 //!   cursor (which is never below the published length), through raw pointers, so no `&mut [u8]` exists that could
 //!   overlap a slice held by a reader, in this process or another.

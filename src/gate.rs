@@ -136,10 +136,11 @@ impl Gate {
         }
         let waiter = waiter();
         if let (Some(registered), Waiter::Task(waker)) = (registered, &waiter) {
-            if let Some((drains, known)) = registered {
-                if *drains == waiters.drains && known.will_wake(waker) {
-                    return None;
-                }
+            if let Some((drains, known)) = registered
+                && *drains == waiters.drains
+                && known.will_wake(waker)
+            {
+                return None;
             }
             *registered = Some((waiters.drains, waker.clone()));
         }

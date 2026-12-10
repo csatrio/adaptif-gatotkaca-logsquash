@@ -2,18 +2,19 @@
 //! reopen it read-only and search. Run with `cargo run --release --example async_quickstart`.
 //!
 //! The crate needs no async runtime and brings none. In a program that has one, `run` below is awaited as it is; here
-//! it is driven by the small `block_on` at the end of the file.
+//! it is driven by `gk_block_on` of `adaptif-gatotkaca-utils`.
 
 use adaptif_gatotkaca_logsquash::{
-    AsyncStore, Column, ColumnType, Error, OrderBy, OwnedValue, Page, PoolFs, PoolOptions, Query, Schema, StoreOptions, Value,
+    AsyncStore, Column, ColumnType, Error, GkThreadPool, OrderBy, OwnedValue, Page, PoolFs, Query, Schema, StoreOptions, Value,
 };
+use adaptif_gatotkaca_utils::gk_block_on;
 use std::path::Path;
 
 async fn run(dir: &Path) -> Result<(), Error> {
-    // Optional, once, before the first store is opened: size the pool that runs the file calls of every `AsyncStore`
-    // made without a file system. `producers` is the number of threads that may await file calls: set it to at least
-    // the number of threads of your async runtime (default 32). `threads` are the blocking threads (default 2).
-    PoolFs::configure_default(PoolOptions { threads: 2, producers: 64 });
+    // Optional: the pool that runs the file calls. Given none, the store makes one of its own (2 threads). A pool is a
+    // `GkThreadPool`, so the program can share it: keep a clone for its own blocking work. `store.get_threadpool()` gives
+    // the pool back.
+    let pool = GkThreadPool::builder().core_threads(2).max_threads(8).thread_name("my-io").build()?;
 
     let schema = Schema::new(vec![
         Column::new("ts", ColumnType::TimestampMs),
@@ -22,7 +23,7 @@ async fn run(dir: &Path) -> Result<(), Error> {
     ])?;
 
     // Write: one writer per folder, as with `Store`.
-    let store = AsyncStore::create(dir, StoreOptions::default()).await?;
+    let store = AsyncStore::create_in(PoolFs::new(pool.clone()), dir, StoreOptions::default()).await?;
     let logs = store.create_frame("logs", schema).await?;
     for i in 0..1000u64 {
         let message = format!("request {i} failed: connection refused by upstream");
@@ -40,7 +41,7 @@ async fn run(dir: &Path) -> Result<(), Error> {
     drop(store);
 
     // Read: any number of readers, no lock.
-    let store = AsyncStore::open_read_only(dir, StoreOptions::default()).await?;
+    let store = AsyncStore::open_read_only_in(PoolFs::new(pool), dir, StoreOptions::default()).await?;
     let logs = store.frame("logs").await?;
     let query = Query::new().equals(1, Value::Str("ERROR")).word_ci(2, "REFUSED");
     println!("{} matches", logs.count(&query).await?);
@@ -71,29 +72,7 @@ fn main() -> Result<(), Error> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    block_on(run(&dir))
-}
-
-/// Runs a future on this thread: all the executor an `AsyncStore` needs. A program with an async runtime uses that.
-fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake, Waker};
-
-    /// Wakes the thread that polls. An unpark that comes before the park is kept by the thread, so no wake is lost.
-    struct ThreadWaker(std::thread::Thread);
-    impl Wake for ThreadWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let mut future = std::pin::pin!(future);
-    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return output;
-        }
-        std::thread::park();
-    }
+    // `gk_block_on` of `adaptif-gatotkaca-utils` is all the executor an `AsyncStore` needs; a program with an async
+    // runtime awaits `run` on that.
+    gk_block_on(run(&dir))
 }

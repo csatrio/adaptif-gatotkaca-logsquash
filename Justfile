@@ -14,7 +14,7 @@ check: check-rust check-shell locks unsafe-modules zstd-calls no-dyn
 locks:
     @scripts/check_locks.sh
 
-# Fails unless `unsafe` is allowed in exactly `src/mapped.rs`, `src/filebytes.rs` and `src/pool.rs`.
+# Fails unless `unsafe` is allowed in exactly `src/mapped.rs` and `src/filebytes.rs`.
 unsafe-modules:
     @scripts/check_unsafe.sh
 
@@ -50,7 +50,6 @@ miri:
     group() {
         MIRIFLAGS="-Zmiri-many-seeds=0..$2" scripts/timebox.sh 180 "miri $1 ($2 seeds)" -- cargo +nightly miri test -q --lib "$1::tests::"
     }
-    group pool 16
     group gate 16
     group snapshot 8
     group segment 6
@@ -58,7 +57,7 @@ miri:
     group ingest 4
     echo "miri: every group passed inside its box; $((SECONDS - start)) s in all"
 
-# The models: the pool's wake-up handshake, the gate, the close handshake and the flush condition of
+# The models: the gate, the close handshake and the flush condition of
 # the ingest writer, and a stand-in for the chain protocol of the words. Every test binary runs in a time box of 180 s
 # (`scripts/timebox.sh`); the models take seconds, so a binary that passes the box is a FAILURE: a model that does not
 # end. A lost wake-up or a deadlock in a model is reported by loom itself. The models are built before the first box.
@@ -70,7 +69,7 @@ loom:
     set -euo pipefail
     trap 'rm -rf target/loom' EXIT
     export CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg gk_loom"
-    models=(loom_pool loom_gate loom_ingest loom_words)
+    models=(loom_gate loom_ingest loom_words)
     cargo test -q --release "${models[@]/#/--test=}" --no-run
     start=$SECONDS
     for model in "${models[@]}"; do

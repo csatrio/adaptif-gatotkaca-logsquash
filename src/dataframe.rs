@@ -40,7 +40,7 @@ pub(crate) struct NullBits {
 
 impl NullBits {
     pub(crate) fn push(&mut self, null: bool) {
-        if self.len % 64 == 0 {
+        if self.len.is_multiple_of(64) {
             self.words.push(0);
         }
         if null {
@@ -329,12 +329,12 @@ fn store_entry(
     remember: bool,
 ) -> u64 {
     let key = remember.then(|| xxh3(bytes, 0));
-    if let Some(key) = key {
-        if let Some(&(offset, len)) = map.get(&key) {
-            let start = offset as usize;
-            if len as usize == bytes.len() && &heap[start..start + bytes.len()] == bytes {
-                return offset;
-            }
+    if let Some(key) = key
+        && let Some(&(offset, len)) = map.get(&key)
+    {
+        let start = offset as usize;
+        if len as usize == bytes.len() && &heap[start..start + bytes.len()] == bytes {
+            return offset;
         }
     }
     let offset = heap.len() as u64;
@@ -342,10 +342,10 @@ fn store_entry(
         block_starts.push(offset);
     }
     heap.put_slice(bytes);
-    if let Some(key) = key {
-        if map.len() < cap.0 {
-            map.entry(key).or_insert((offset, bytes.len() as u32));
-        }
+    if let Some(key) = key
+        && map.len() < cap.0
+    {
+        map.entry(key).or_insert((offset, bytes.len() as u32));
     }
     offset
 }

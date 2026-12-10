@@ -46,13 +46,6 @@ pub(crate) mod pending;
 #[cfg(not(feature = "mmap"))]
 #[path = "pending_stub.rs"]
 pub(crate) mod pending;
-// The loom model (`tests/loom_pool.rs`, built with `--cfg gk_loom` only) reaches the sleepers word through this path.
-// It is no part of the API.
-#[cfg(gk_loom)]
-#[doc(hidden)]
-pub mod pool;
-#[cfg(not(gk_loom))]
-pub(crate) mod pool;
 pub mod query;
 pub mod schema;
 pub(crate) mod segment;
@@ -66,12 +59,11 @@ pub(crate) mod utf8;
 pub mod varint;
 pub mod words;
 
+pub use adaptif_gatotkaca_threadpool::GkThreadPool;
 pub use dataframe::{DataFrame, DataFrameOptions, Rows};
 pub use dictionary::{ENTRY_COST_BYTES, xxh3};
 pub use error::{Error, Result};
-pub use fs::{
-    AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode, PoolFile, PoolFs, PoolOptions, StdFile, StdFs,
-};
+pub use fs::{AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode, PoolFile, PoolFs, StdFile, StdFs};
 pub use ingest::{IngestOptions, IngestSender, IngestWriter};
 pub use query::{Filter, OrderBy, Page, PageResult, Query, TextMatch};
 pub use schema::{Column, ColumnFlags, Schema};

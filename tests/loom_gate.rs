@@ -71,7 +71,8 @@ struct ThreadWaker {
 
 impl Wake for ThreadWaker {
     fn wake(self: std::sync::Arc<Self>) {
-        // A swap, not a store: see `tests/loom_pool.rs`.
+        // A swap, not a store: the waking side and the parking side both change the flag with a read-modify-write, as
+        // `gk_block_on` of `adaptif-gatotkaca-utils` does.
         self.woken.swap(true, Ordering::AcqRel);
         self.thread.unpark();
     }

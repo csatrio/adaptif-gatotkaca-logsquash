@@ -187,7 +187,7 @@ fn main() -> Fallible<()> {
                     .collect();
                 frame.push_row(&values)?;
                 n += 1;
-                if n % 1000 == 0 {
+                if n.is_multiple_of(1000) {
                     store.commit_if_full()?;
                 }
             }

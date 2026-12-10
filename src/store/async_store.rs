@@ -17,6 +17,7 @@ use crate::query::{Page, PageResult, Query};
 use crate::schema::Schema;
 use crate::types::{OwnedValue, Value};
 use crate::words::Words;
+use adaptif_gatotkaca_threadpool::GkThreadPool;
 use bytes::BytesMut;
 use std::path::Path;
 use std::sync::Arc;
@@ -80,6 +81,14 @@ impl AsyncStore {
     /// [`Store::build_indexes`]. A segment is read whole before its index is built from it.
     pub async fn build_indexes(path: impl AsRef<Path>, options: StoreOptions) -> Result<IndexReport> {
         Self::build_indexes_in(PoolFs::default(), path, options).await
+    }
+}
+
+impl AsyncStore {
+    /// The pool that runs the file calls of this store. Clone it to share it with the rest of the program, or give the
+    /// store a pool of your own with [`PoolFs::new`] and [`AsyncStore::create_in`] and the like.
+    pub fn get_threadpool(&self) -> &GkThreadPool {
+        self.store.shared.fs.get_threadpool()
     }
 }
 

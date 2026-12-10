@@ -6,6 +6,7 @@ version = 4
 name = "adaptif-gatotkaca-logsquash"
 version = "0.6.1"
 dependencies = [
+ "adaptif-gatotkaca-threadpool",
  "adaptif-gatotkaca-utils",
  "arc-swap",
  "base64",
@@ -28,14 +29,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "adaptif-gatotkaca-utils"
-version = "0.18.1"
+name = "adaptif-gatotkaca-threadpool"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "319281a828f8783008dba9499296971849b61db0f62d6c2171875bf775fff13f"
+checksum = "45ff0254d9ade44fe344c1b5405ebb053e32ef0d71e5a58cd39404552b3ba2a2"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "adaptif-gatotkaca-utils"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8bb5b07d49e6a58963c6dc39ae75c7bda50a9f85c48d7d4d3ad9ef39bd2f46f"
 dependencies = [
  "crossbeam-utils",
  "loom",
- "nohash-hasher",
 ]
 
 [[package]]
@@ -488,12 +497,6 @@ dependencies = [
  "cfg_aliases",
  "libc",
 ]
-
-[[package]]
-name = "nohash-hasher"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "nu-ansi-term"

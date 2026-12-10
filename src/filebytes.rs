@@ -1,6 +1,6 @@
 //! Read-only access to a whole file: memory-mapped with the `mmap` feature, read into memory without it.
 //!
-//! With `mapped` and `pool`, this is the only module that uses `unsafe`: the read-only map of a file or of a range of
+//! With `mapped`, this is the only module that uses `unsafe`: the read-only map of a file or of a range of
 //! one.
 //!
 //! What makes the maps sound: **the mapped bytes are never written again.** A file that is mapped whole is immutable

@@ -83,12 +83,11 @@ fn epochs_in(dir: &Path, store_id: u128) -> Result<Vec<u64>> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(rest) = name.strip_prefix(&prefix) {
-            if let Some(Ok(epoch)) = rest.split('.').next().map(str::parse::<u64>) {
-                if !epochs.contains(&epoch) {
-                    epochs.push(epoch);
-                }
-            }
+        if let Some(rest) = name.strip_prefix(&prefix)
+            && let Some(Ok(epoch)) = rest.split('.').next().map(str::parse::<u64>)
+            && !epochs.contains(&epoch)
+        {
+            epochs.push(epoch);
         }
     }
     epochs.sort_unstable();
@@ -508,9 +507,13 @@ impl MappedFrame {
         Ok(state)
     }
 
-    /// Published rows, after mapping any new chunks (readers).
+    /// Published rows, after mapping any new chunks of the cells and then of the row heap (readers). Every file a read
+    /// of those rows needs is mapped when this returns: [`MappedFrame::source`] opens none, so a writer that commits and
+    /// deletes the epoch's files after this call cannot make a read fail (a mapped chunk outlives its file). The row
+    /// heap is refreshed after the cells, so it covers the rows that the cells say are published.
     pub(crate) fn published_rows(&self) -> Result<u64> {
         let len = self.cells.refresh()?;
+        self.rheap.refresh()?;
         if len % self.stride != 0 {
             return Err(Error::Corrupt("pending cells length"));
         }
@@ -528,10 +531,10 @@ impl MappedFrame {
     }
 
     /// A source over the first `rows` published rows (call [`MappedFrame::published_rows`] first, which loads the cells
-    /// length; the row heap is loaded after it and so covers those rows).
+    /// length and then maps the row heap, so that the row heap covers those rows). It opens no file: a read of a
+    /// reader's snapshot never meets a pending file that a commit of the writer has deleted since.
     pub(crate) fn source(&self, rows: u64) -> Result<MappedSource> {
         let cells = self.cells.view(rows * self.stride);
-        self.rheap.refresh()?;
         let rheap = self.rheap.view(u64::MAX);
         let rows = cells.len() / self.stride;
         Ok(MappedSource { cells, rheap, rows, columns: self.columns, stride: self.stride, block_starts: None })
@@ -623,25 +626,24 @@ impl MappedFrame {
     /// as the in-memory buffer, so the segment is the same.
     fn store_entry(&self, state: &mut EntryState, rheap: &mut RegionWriter, bytes: &[u8], remember: bool) -> Result<u64> {
         let key = remember.then(|| xxh3(bytes, 0));
-        if let Some(key) = key {
-            if let Some(&(offset, len)) = state.dedup.get(&key) {
-                if len as usize == bytes.len() && rheap.written_eq(&self.rheap, offset, bytes) {
-                    return Ok(offset);
-                }
-            }
+        if let Some(key) = key
+            && let Some(&(offset, len)) = state.dedup.get(&key)
+            && len as usize == bytes.len()
+            && rheap.written_eq(&self.rheap, offset, bytes)
+        {
+            return Ok(offset);
         }
         let offset = rheap.written_len();
         if state.block_starts.last().is_none_or(|&last| offset - last >= state.block_bytes) {
             state.block_starts.push(offset);
         }
         rheap.append(&self.rheap, bytes)?;
-        if let Some(key) = key {
-            if state.dedup.len() < state.dedup_entries {
-                if let Entry::Vacant(slot) = state.dedup.entry(key) {
-                    slot.insert((offset, bytes.len() as u32));
-                    state.added.push(key);
-                }
-            }
+        if let Some(key) = key
+            && state.dedup.len() < state.dedup_entries
+            && let Entry::Vacant(slot) = state.dedup.entry(key)
+        {
+            slot.insert((offset, bytes.len() as u32));
+            state.added.push(key);
         }
         Ok(offset)
     }

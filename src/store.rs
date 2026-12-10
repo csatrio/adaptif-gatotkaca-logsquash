@@ -645,10 +645,10 @@ impl Pending {
         words: &Arc<Words>,
         options: &StoreOptions,
     ) -> Result<(Self, Option<FrameWriter>)> {
-        if let Some(epoch) = epoch {
-            if let Some((frame, writer)) = epoch.open_frame(id, Arc::new(schema.clone()), words, &options.dataframe_options())? {
-                return Ok((Self::mapped(frame, schema), writer));
-            }
+        if let Some(epoch) = epoch
+            && let Some((frame, writer)) = epoch.open_frame(id, Arc::new(schema.clone()), words, &options.dataframe_options())?
+        {
+            return Ok((Self::mapped(frame, schema), writer));
         }
         Ok((Self::memory(schema, words, options), None))
     }
@@ -1099,15 +1099,30 @@ impl<F> Frame<F>, async trait FrameAsync {
             return self.snapshot();
         }
         let shared = self.shared.get().and_then(Weak::upgrade);
-        if let Some(shared) = &shared {
-            aw!(shared.refresh())?;
+        let mut tries = 0;
+        loop {
+            if let Some(shared) = &shared {
+                aw!(shared.refresh())?;
+            }
+            let view = self.snapshot().and_then(|view| {
+                // after the row counts: the words of those rows are published before them
+                match &shared {
+                    Some(shared) => shared.load_pending_words().map(|()| view),
+                    None => Ok(view),
+                }
+            });
+            match view {
+                // The writer committed after `refresh` and deleted the pending files of the epoch this snapshot was
+                // taken on, before it mapped them all. What it held is in a segment now: start over on the new epoch
+                // (the same retry as a reload that finds its manifest outdated, decision 128). A file that is really
+                // missing keeps failing, and the error comes out after the tries.
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound && tries < READER_RETRIES => {
+                    tries += 1;
+                    std::thread::yield_now();
+                }
+                view => return view,
+            }
         }
-        let view = self.snapshot()?;
-        // after the row counts: the words of those rows are published before them
-        if let Some(shared) = &shared {
-            shared.load_pending_words()?;
-        }
-        Ok(view)
     }
 
     /// Number of rows, committed and pending. Fails when a read-only store that follows a writer cannot pick up the
@@ -3533,6 +3548,7 @@ mod tests {
     use crate::dataframe::decode_value;
     use crate::fs::{AsyncFileSystem, PoolFile, PoolFs};
     use crate::gate::tests::block_on;
+    use adaptif_gatotkaca_threadpool::GkThreadPool;
 
     fn read_manifest(dir: &Path) -> Result<Manifest> {
         StdFs.read_manifest(dir)
@@ -3565,7 +3581,7 @@ mod tests {
     fn push(frame: &impl Probe, id: u64) -> u64 {
         let msg = format!("request {} from host-{} finished with status {}", id % 13, id % 5, 200 + id % 3);
         let data = format!(r#"{{"id":{id},"text":"line one\nline {}","tags":["a","b"]}}"#, id % 9);
-        let score = if id % 4 == 0 { Value::Null } else { Value::F64(id as f64 * 0.5) };
+        let score = if id.is_multiple_of(4) { Value::Null } else { Value::F64(id as f64 * 0.5) };
         frame.push_values(&[Value::U64(id), Value::Str(&msg), Value::Str(&data), Value::Blob(&[id as u8; 4]), score]).unwrap()
     }
 
@@ -4234,7 +4250,7 @@ mod tests {
 
     fn push_search_row(frame: &impl Probe, i: u64) {
         let (level, msg, data) = texts(i);
-        let n = if i % 10 == 0 { Value::Null } else { Value::I64(((i * 7) % 100) as i64) };
+        let n = if i.is_multiple_of(10) { Value::Null } else { Value::I64(((i * 7) % 100) as i64) };
         frame.push_values(&[Value::I64(i as i64), Value::Str(&level), Value::Str(&msg), Value::Str(&data), n]).unwrap();
     }
 
@@ -4255,7 +4271,7 @@ mod tests {
         }
         let msg = |i: u64| texts(i).1;
         let data = |i: u64| texts(i).2;
-        let n = |i: u64| if i % 10 == 0 { None } else { Some(((i * 7) % 100) as i64) };
+        let n = |i: u64| if i.is_multiple_of(10) { None } else { Some(((i * 7) % 100) as i64) };
         let (d, j) = (ColumnSplitter::Default, ColumnSplitter::JsonEscape);
         vec![
             ("word request".into(), Query::new().word(2, "request"), truth(rows, |_| true)),
@@ -4451,7 +4467,7 @@ mod tests {
             let page = |order_by, offset, limit| run!(frame.search_page(&all, &Page { order_by, offset, limit })).unwrap();
             let plain = page(None, 5, 3);
             assert_eq!((plain.total, plain.rows), (50, vec![5, 6, 7]));
-            let key = |row: u64| if row % 10 == 0 { None } else { Some(((row * 7) % 100) as i64) };
+            let key = |row: u64| if row.is_multiple_of(10) { None } else { Some(((row * 7) % 100) as i64) };
             let mut expected: Vec<u64> = (0..50).collect();
             expected.sort_by_key(|&r| (key(r).is_none(), key(r), r)); // nulls last, ties by row number
             assert_eq!(page(by_n(false), 0, 50).rows, expected);
@@ -4987,8 +5003,8 @@ mod tests {
         };
         let data = format!(r#"{{"id":{id},"text":"line\n{}"}}"#, id % 4);
         let blob = vec![id as u8; (id % 3) as usize * 700];
-        let score = if id % 4 == 0 { Value::Null } else { Value::F64(id as f64) };
-        let msg = if id % 11 == 0 { Value::Null } else { Value::Str(&msg) };
+        let score = if id.is_multiple_of(4) { Value::Null } else { Value::F64(id as f64) };
+        let msg = if id.is_multiple_of(11) { Value::Null } else { Value::Str(&msg) };
         frame.push_values(&[Value::U64(id), msg, Value::Str(&data), Value::Blob(&blob), score]).unwrap();
     }
 
@@ -5223,7 +5239,7 @@ mod tests {
         let n = rows as usize;
         // column 4 is in no order; column 0 (the id) is in row order, which the page takes without a selection
         for (column, descending) in [(4, false), (4, true), (0, false), (0, true)] {
-            let key = |id: u64| if column == 0 { Some(id) } else { (id % 4 != 0).then(|| ((id % 6) as f64 * 0.5).to_bits()) };
+            let key = |id: u64| if column == 0 { Some(id) } else { (!id.is_multiple_of(4)).then(|| ((id % 6) as f64 * 0.5).to_bits()) };
             let mut all: Vec<u64> = (0..rows).collect();
             all.sort_by(|&a, &b| match (key(a), key(b)) {
                 (Some(x), Some(y)) => (if descending { y.cmp(&x) } else { x.cmp(&y) }).then(a.cmp(&b)),
@@ -7559,6 +7575,18 @@ mod tests {
         }
     }
 
+    /// The store gives back the pool it runs on: the one it was given, which the program may share.
+    #[test]
+    fn the_async_store_gives_back_its_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = GkThreadPool::new(3);
+        let store = block_on(AsyncStore::create_in(PoolFs::new(pool.clone()), dir.path(), options())).0.unwrap();
+        assert_eq!(store.get_threadpool().stats().threads, 3);
+        // the store works on it, and the program can spawn on it too
+        block_on(store.create_frame("logs", schema())).0.unwrap();
+        assert_eq!(block_on(pool.spawn(|| 5)).0.unwrap(), 5);
+    }
+
     /// A commit whose future is dropped while it writes left nobody to finish it or to undo it: the store keeps its
     /// rows readable and refuses further commits, as after a panic in a commit, and the next writable open finishes the
     /// commit from the files.
@@ -7566,8 +7594,9 @@ mod tests {
     fn a_commit_future_dropped_half_way_stops_further_commits() {
         use std::task::{Context, Waker};
         let dir = tempfile::tempdir().unwrap();
-        // a pool of its own: this thread is sure of a lane in it, so a file call never runs inside the poll
-        let store = block_on(AsyncStore::create_in(PoolFs::with_threads(1), dir.path(), options())).0.unwrap();
+        // a pool of its own, which the test can hold still
+        let pool = GkThreadPool::new(1);
+        let store = block_on(AsyncStore::create_in(PoolFs::new(pool.clone()), dir.path(), options())).0.unwrap();
         let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
         (0..30).for_each(|id| _ = push(&frame, id));
         block_on(store.commit()).0.unwrap();
@@ -7578,11 +7607,14 @@ mod tests {
         drop(store.commit());
         block_on(store.commit()).0.unwrap();
         (50..60).for_each(|id| _ = push(&frame, id));
+        let release = crate::fs::tests::block(&pool);
         {
-            // polled once: the rows are frozen and the first file call is on its way
+            // polled once: the rows are frozen and the first file call is on its way (queued behind the blocker)
             let mut commit = std::pin::pin!(store.commit());
             assert!(commit.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         }
+        // the call that the dropped future handed to the pool runs now, before the store is dropped and opened again
+        crate::fs::tests::drain(&pool, release);
         assert_eq!(frame.all_rows().len(), 60, "the rows stay readable");
         assert_eq!(frame.all_rows()[..50], expected[..]);
         assert_eq!(push(&frame, 60), 60, "and rows are still taken");
@@ -7682,14 +7714,18 @@ mod tests {
         (0..5).for_each(|id| _ = push(&writer, id));
         store.commit().unwrap();
         drop((writer, store));
-        // a pool of its own and a fresh reader: the first row's block is not cached, so `next` awaits a file call
-        let reader = block_on(AsyncStore::open_read_only_in(PoolFs::with_threads(1), dir.path(), options())).0.unwrap();
+        // a pool of its own, which the test can hold still, and a fresh reader: the first row's block is not cached, so
+        // `next` awaits a file call
+        let pool = GkThreadPool::new(1);
+        let reader = block_on(AsyncStore::open_read_only_in(PoolFs::new(pool.clone()), dir.path(), options())).0.unwrap();
         let frame = block_on(reader.frame("logs")).0.unwrap();
         let mut rows = frame.rows();
+        let release = crate::fs::tests::block(&pool);
         {
             let mut next = std::pin::pin!(rows.next());
             assert!(next.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending(), "the block is read on the pool");
         }
+        crate::fs::tests::drain(&pool, release);
         let ids: Vec<OwnedValue> = std::iter::from_fn(|| block_on(rows.next()).0).map(|row| row.unwrap()[0].clone()).collect();
         assert_eq!(ids, (0..5).map(OwnedValue::U64).collect::<Vec<_>>());
     }
@@ -7701,14 +7737,17 @@ mod tests {
     fn a_create_frame_future_dropped_half_way_stops_further_changes() {
         use std::task::{Context, Waker};
         let dir = tempfile::tempdir().unwrap();
-        let store = block_on(AsyncStore::create_in(PoolFs::with_threads(1), dir.path(), options())).0.unwrap();
+        let pool = GkThreadPool::new(1);
+        let store = block_on(AsyncStore::create_in(PoolFs::new(pool.clone()), dir.path(), options())).0.unwrap();
         let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
         (0..10).for_each(|id| _ = push(&frame, id));
+        let release = crate::fs::tests::block(&pool);
         {
-            // polled once: the manifest write is on its way
+            // polled once: the manifest write is on its way (queued behind the blocker)
             let mut create = std::pin::pin!(store.create_frame("more", schema()));
             assert!(create.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         }
+        crate::fs::tests::drain(&pool, release);
         assert_eq!(frame.all_rows().len(), 10, "the rows stay readable");
         for result in [block_on(store.commit()).0, block_on(store.create_frame("other", schema())).0.map(drop)] {
             assert!(matches!(result, Err(Error::Corrupt(crate::sync::POISONED))), "{result:?}");

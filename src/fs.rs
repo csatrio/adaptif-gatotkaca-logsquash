@@ -24,12 +24,12 @@
 
 use crate::error::Result;
 use crate::maybe::io_impl;
-use crate::pool::{BlockingPool, DEFAULT_PRODUCERS, Stopped, pool_calls};
+use adaptif_gatotkaca_threadpool::GkThreadPool;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// How [`FileSystem::open`] opens a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,53 +375,52 @@ impl FileSystem for StdFs {
 // ---------------------------------------------------------------------------------------------------------------------
 // PoolFs
 
-/// Worker threads of the pool that [`PoolFs::default`] uses.
-const DEFAULT_POOL_THREADS: usize = 2;
+/// Threads of the pool that a [`PoolFs`] makes for itself when it is given none.
+const OWN_POOL_THREADS: usize = 2;
 
-pool_calls! {
-    /// One call of [`StdFs`] or [`StdFile`], with its arguments: what the pool of a [`PoolFs`] runs. Each is the same
-    /// call as the blocking one, and the pool has an `async` method of the same name for it that returns its result.
-    enum FsCall -> FsReply {
-        Open: fn open(path: PathBuf, mode: OpenMode) -> io::Result<StdFile> => StdFs.open(&path, mode),
-        Read: fn read(path: PathBuf) -> io::Result<Vec<u8>> => StdFs.read(&path),
-        Rename: fn rename(from: PathBuf, to: PathBuf) -> io::Result<()> => StdFs.rename(&from, &to),
-        RemoveFile: fn remove_file(path: PathBuf) -> io::Result<()> => StdFs.remove_file(&path),
-        CreateDirAll: fn create_dir_all(path: PathBuf) -> io::Result<()> => StdFs.create_dir_all(&path),
-        ReadDir: fn read_dir(dir: PathBuf) -> io::Result<Vec<OsString>> => StdFs.read_dir(&dir),
-        Stat: fn stat(path: PathBuf) -> io::Result<Option<FileStat>> => StdFs.stat(&path),
-        SyncDir: fn sync_dir(dir: PathBuf) -> io::Result<()> => StdFs.sync_dir(&dir),
-        ReadExactAt: fn read_exact_at(file: Arc<StdFile>, offset: u64, buf: Vec<u8>) -> io::Result<Vec<u8>> => file.read_exact_at(offset, buf),
-        WriteAllAt: fn write_all_at(file: Arc<StdFile>, offset: u64, data: Vec<u8>) -> io::Result<Vec<u8>> => file.write_all_at(offset, data),
-        FileStat: fn file_stat(file: Arc<StdFile>) -> io::Result<FileStat> => file.stat(),
-        SetLen: fn set_len(file: Arc<StdFile>, len: u64) -> io::Result<()> => file.set_len(len),
-        SyncAll: fn sync_all(file: Arc<StdFile>) -> io::Result<()> => file.sync_all(),
-    }
+/// The pool of a [`PoolFs`] that was given none: [`OWN_POOL_THREADS`] threads, named `logsquash-io-<n>`.
+///
+/// # Panics
+///
+/// If the operating system gives no thread (the pool starts its threads when it is made).
+fn own_pool() -> GkThreadPool {
+    GkThreadPool::builder()
+        .core_threads(OWN_POOL_THREADS)
+        .max_threads(OWN_POOL_THREADS)
+        .thread_name("logsquash-io")
+        .build()
+        .expect("the threads of the I/O pool could not be started")
 }
 
-/// The result of a call. A call that got no answer (its worker panicked, which no call of `std::fs` is expected to do)
-/// is an I/O error like any other.
-fn answered<T>(result: std::result::Result<io::Result<T>, Stopped>) -> io::Result<T> {
-    result.unwrap_or_else(|Stopped| Err(io::Error::other("the I/O worker stopped")))
+/// Runs `job` on `pool` and returns its result. A job that got no answer (it panicked, which no call of `std::fs` is
+/// expected to do, or the pool was cancelled) is an I/O error that carries the reason, like any other.
+///
+/// The job is **mandatory** on the pool: a call that was started and whose future was then dropped still runs, also if
+/// the last handle of the pool is dropped before a worker takes it (a write or a sync must not be lost to that).
+/// Nothing is submitted before the first poll, since this is an `async fn`.
+async fn run<T: Send + 'static>(pool: &GkThreadPool, job: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    pool.spawn_mandatory(job).await.map_err(io::Error::other)?
 }
 
 /// The file system of the operating system for asynchronous code: each call runs the same `std::fs` call as [`StdFs`]
-/// on a pool of blocking threads and returns a future of its result. It needs no async runtime and works with any.
+/// on a [`GkThreadPool`] of blocking threads and returns a future of its result. It needs no async runtime and works
+/// with any.
 ///
-/// - [`PoolFs::default`] uses one pool for the whole process, with 2 threads. [`PoolFs::with_threads`] makes a pool of
-///   its own. A clone uses the pool of its original.
-/// - No thread is started before the first call is awaited. The threads are named `logsquash-io-<n>`. They sleep
-///   while there is nothing to do; those of a pool made by `with_threads` exit when the last `PoolFs` and the last
-///   file of that pool are dropped, after the calls already started.
+/// - [`PoolFs::new`] takes a pool of your own, which may be shared with the rest of the program (a pool is a handle:
+///   clone it, give the clone to [`PoolFs::new`] and keep spawning your own work on yours). Given none
+///   (`PoolFs::new(None)`, or [`PoolFs::default`]), the file system makes a pool for itself, with 2 threads named
+///   `logsquash-io-<n>`, and [`PoolFs::is_my_pool`] is `true`. [`PoolFs::get_threadpool`] gives the pool back. A clone of
+///   a `PoolFs` uses the pool of its original, and so does each file it opens; the threads of a pool that this crate made
+///   exit when the last of them is dropped (after the calls already started).
 /// - The futures are `Send`. A call starts when its future is first polled. Dropping the future after that does not
-///   stop the call: it still runs, and its result is dropped.
-/// - A thread that awaits a call keeps a lane of the pool's queue until the thread ends, and a pool has lanes for
-///   [`PoolOptions::producers`] threads (32 unless set). The calls of a thread that finds no lane free run on that
-///   thread itself, blocking it, and so does every call if the operating system gives the pool no thread. A program
-///   with more threads than that awaiting file calls sets `producers` with [`PoolFs::with_options`], or with
-///   [`PoolFs::configure_default`] for the pool of the whole process.
+///   stop the call: it still runs (also at the shutdown of the pool), and its result is dropped.
+/// - The calls wait in the queue of the pool with the rest of its work, so a pool that is shared with long-running
+///   blocking work delays them.
 #[derive(Clone, Debug)]
 pub struct PoolFs {
-    pool: BlockingPool<FsCall>,
+    pool: GkThreadPool,
+    /// Whether this crate made the pool (none was given). Set when the file system is made and never changed.
+    is_my_pool: bool,
 }
 
 /// An open file of [`PoolFs`]. The file closes when this is dropped and the calls already started on it are done.
@@ -429,68 +428,45 @@ pub struct PoolFs {
 pub struct PoolFile {
     /// Shared with the jobs that run on the file.
     file: Arc<StdFile>,
-    pool: BlockingPool<FsCall>,
+    pool: GkThreadPool,
 }
-
-/// The size of the pool of a [`PoolFs`].
-///
-/// ```
-/// use adaptif_gatotkaca_logsquash::{PoolFs, PoolOptions};
-///
-/// // a server whose runtime has 96 threads that read logs
-/// let fs = PoolFs::with_options(PoolOptions { threads: 8, producers: 128 });
-/// # drop(fs);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PoolOptions {
-    /// Blocking threads that run the file calls (clamped to 1 to 64). Default 2.
-    pub threads: usize,
-    /// Threads that can hand calls to the pool at once without running them themselves: every thread that awaits a
-    /// file call counts, for as long as it lives (clamped to 1 to 4096). Default 32. Each costs one cache line of
-    /// memory, allocated with the pool; set it to at least the number of threads of the async runtime.
-    pub producers: usize,
-}
-
-impl Default for PoolOptions {
-    fn default() -> Self {
-        Self { threads: DEFAULT_POOL_THREADS, producers: DEFAULT_PRODUCERS }
-    }
-}
-
-/// The pool that [`PoolFs::default`] uses, made by its first use or by [`PoolFs::configure_default`].
-static DEFAULT_POOL: OnceLock<BlockingPool<FsCall>> = OnceLock::new();
 
 impl PoolFs {
-    /// A file system with a pool of its own of `threads` threads (clamped to 1 to 64), and the default number of
-    /// producers.
-    pub fn with_threads(threads: usize) -> Self {
-        Self::with_options(PoolOptions { threads, ..PoolOptions::default() })
+    /// A file system that runs its calls on `pool` if one is given (`PoolFs::new(pool)`, or `PoolFs::new(Some(pool))`), and
+    /// on a pool that it makes for itself otherwise (`PoolFs::new(None)`, the same as [`PoolFs::default`]: 2 threads
+    /// named `logsquash-io-<n>`, which exit when the last handle of the pool is dropped). The pool you give is a handle
+    /// to a shared pool: keep a clone and use it for other work (see [`PoolFs`]). [`PoolFs::is_my_pool`] tells which.
+    ///
+    /// # Panics
+    ///
+    /// With `None`, if the operating system gives the new pool no thread.
+    pub fn new(pool: impl Into<Option<GkThreadPool>>) -> Self {
+        match pool.into() {
+            Some(pool) => Self { pool, is_my_pool: false },
+            None => Self { pool: own_pool(), is_my_pool: true },
+        }
     }
 
-    /// A file system with a pool of its own.
-    pub fn with_options(options: PoolOptions) -> Self {
-        Self { pool: BlockingPool::with_producers(options.threads, options.producers) }
+    /// The pool that runs the calls of this file system. Clone it to share it, or spawn on it directly.
+    pub fn get_threadpool(&self) -> &GkThreadPool {
+        &self.pool
     }
 
-    /// Sets the size of the pool that [`PoolFs::default`] uses (and so every `AsyncStore` opened without a file
-    /// system). Call it once, before anything uses that pool. Returns `false`, and changes nothing, if the pool exists
-    /// already: its size is fixed when it is made.
-    pub fn configure_default(options: PoolOptions) -> bool {
-        let mut made = false;
-        DEFAULT_POOL.get_or_init(|| {
-            made = true;
-            BlockingPool::with_producers(options.threads, options.producers)
-        });
-        made
+    /// Whether this crate made the pool, because none was given to [`PoolFs::new`]: `false` for a pool that was given.
+    /// A clone of a `PoolFs` has the value of its original.
+    pub fn is_my_pool(&self) -> bool {
+        self.is_my_pool
     }
 }
 
 impl Default for PoolFs {
-    /// The file system on the pool that the whole process shares: 2 threads and 32 producers unless
-    /// [`PoolFs::configure_default`] set them first; started by the first call and never stopped.
+    /// A file system with a pool of its own: `PoolFs::new(None)`.
+    ///
+    /// # Panics
+    ///
+    /// If the operating system gives the new pool no thread.
     fn default() -> Self {
-        let options = PoolOptions::default();
-        Self { pool: DEFAULT_POOL.get_or_init(|| BlockingPool::with_producers(options.threads, options.producers)).clone() }
+        Self::new(None)
     }
 }
 
@@ -501,70 +477,70 @@ impl FsBase for PoolFs {
 impl AsyncFileSystem for PoolFs {
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<PoolFile> {
         let path = path.to_path_buf();
-        let file = answered(self.pool.open(path, mode).await)?;
+        let file = run(&self.pool, move || StdFs.open(&path, mode)).await?;
         Ok(PoolFile { file: Arc::new(file), pool: self.pool.clone() })
     }
 
     async fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         let path = path.to_path_buf();
-        answered(self.pool.read(path).await)
+        run(&self.pool, move || StdFs.read(&path)).await
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (from.to_path_buf(), to.to_path_buf());
-        answered(self.pool.rename(from, to).await)
+        run(&self.pool, move || StdFs.rename(&from, &to)).await
     }
 
     async fn remove_file(&self, path: &Path) -> io::Result<()> {
         let path = path.to_path_buf();
-        answered(self.pool.remove_file(path).await)
+        run(&self.pool, move || StdFs.remove_file(&path)).await
     }
 
     async fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         let path = path.to_path_buf();
-        answered(self.pool.create_dir_all(path).await)
+        run(&self.pool, move || StdFs.create_dir_all(&path)).await
     }
 
     async fn read_dir(&self, dir: &Path) -> io::Result<Vec<OsString>> {
         let dir = dir.to_path_buf();
-        answered(self.pool.read_dir(dir).await)
+        run(&self.pool, move || StdFs.read_dir(&dir)).await
     }
 
     async fn stat(&self, path: &Path) -> io::Result<Option<FileStat>> {
         let path = path.to_path_buf();
-        answered(self.pool.stat(path).await)
+        run(&self.pool, move || StdFs.stat(&path)).await
     }
 
     async fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         let dir = dir.to_path_buf();
-        answered(self.pool.sync_dir(dir).await)
+        run(&self.pool, move || StdFs.sync_dir(&dir)).await
     }
 }
 
 impl AsyncFileHandle for PoolFile {
     async fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> io::Result<Vec<u8>> {
         let file = self.file.clone();
-        answered(self.pool.read_exact_at(file, offset, buf).await)
+        run(&self.pool, move || file.read_exact_at(offset, buf)).await
     }
 
     async fn write_all_at(&self, offset: u64, data: Vec<u8>) -> io::Result<Vec<u8>> {
         let file = self.file.clone();
-        answered(self.pool.write_all_at(file, offset, data).await)
+        run(&self.pool, move || file.write_all_at(offset, data)).await
     }
 
     async fn stat(&self) -> io::Result<FileStat> {
         let file = self.file.clone();
-        answered(self.pool.file_stat(file).await)
+        run(&self.pool, move || file.stat()).await
     }
 
     async fn set_len(&self, len: u64) -> io::Result<()> {
         let file = self.file.clone();
-        answered(self.pool.set_len(file, len).await)
+        run(&self.pool, move || file.set_len(len)).await
     }
 
     async fn sync_all(&self) -> io::Result<()> {
         let file = self.file.clone();
-        answered(self.pool.sync_all(file).await)
+        run(&self.pool, move || file.sync_all()).await
     }
 }
 
@@ -611,7 +587,7 @@ impl<F> F, pub(crate) trait FsExt, async trait AsyncFsExt {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gate::tests::block_on;
     use std::task::{Context, Waker};
@@ -784,7 +760,7 @@ mod tests {
         let (seen, waits) = block_on(async { transcript!(&shared, dir.path().join("shared"), awaited) });
         assert_eq!(seen, expected);
         assert!(waits > 0, "the calls ran on another thread");
-        let owned = PoolFs::with_threads(1);
+        let owned = PoolFs::new(GkThreadPool::new(1));
         let (seen, _) = block_on(async { transcript!(&owned, dir.path().join("owned"), awaited) });
         assert_eq!(seen, expected);
         // a clone uses the same pool, from any thread
@@ -797,7 +773,7 @@ mod tests {
     #[test]
     fn pool_fs_runs_many_calls_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let fs = PoolFs::with_threads(3);
+        let fs = PoolFs::new(GkThreadPool::new(3));
         let tasks: Vec<_> = (0..8u8)
             .map(|task| {
                 let (fs, path) = (fs.clone(), dir.path().join(format!("f{task}")));
@@ -830,6 +806,120 @@ mod tests {
         }
     }
 
+    /// Keeps the one thread of `pool` busy until the returned sender is used (or dropped), so that whatever else is
+    /// submitted to the pool waits in its queue: a call that a test polls once is then still pending, whatever the
+    /// speed of the worker. Returns once the thread is running the blocker. `pool` must have one thread.
+    pub(crate) fn block(pool: &GkThreadPool) -> std::sync::mpsc::Sender<()> {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        drop(pool.spawn(move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        }));
+        running.recv_timeout(std::time::Duration::from_secs(30)).expect("the blocker did not start");
+        release
+    }
+
+    /// Releases the blocker of [`block`] and waits until the pool has run everything that was queued behind it.
+    pub(crate) fn drain(pool: &GkThreadPool, release: std::sync::mpsc::Sender<()>) {
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let stats = pool.stats();
+            if stats.queued == 0 && stats.idle_threads == stats.threads {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "the pool did not run what was queued: {stats:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn pool_fs_runs_its_calls_on_the_pool_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = GkThreadPool::new(1);
+        let release = block(&pool);
+        let fs = PoolFs::new(pool.clone());
+        // the file system hands back the pool it was given: the same one, not a copy of its threads
+        assert_eq!(fs.get_threadpool().stats().threads, 1);
+        let path = dir.path().join("a");
+        std::fs::write(&path, b"x").unwrap();
+        let mut read = std::pin::pin!(fs.read(&path));
+        assert!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        // the call waits behind the work of the program that shares the pool
+        assert_eq!(pool.stats().queued, 1);
+        release.send(()).unwrap();
+        assert_eq!(block_on(read).0.unwrap(), b"x");
+        // and a clone of the file system uses the same pool
+        assert_eq!(fs.clone().get_threadpool().stats().queued, 0);
+    }
+
+    #[test]
+    fn pool_fs_without_a_pool_makes_one_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"x").unwrap();
+        let (first, second) = (PoolFs::new(None), PoolFs::default());
+        for fs in [&first, &second, &PoolFs::new(Option::<GkThreadPool>::None)] {
+            assert!(fs.is_my_pool());
+            assert_eq!(fs.get_threadpool().stats().threads, 2);
+            let worker = block_on(fs.get_threadpool().spawn(|| std::thread::current().name().map(str::to_owned))).0.unwrap();
+            assert!(worker.unwrap().starts_with("logsquash-io"));
+            assert_eq!(block_on(fs.read(&dir.path().join("a"))).0.unwrap(), b"x");
+        }
+        // a clone has the pool and the flag of its original
+        let clone = first.clone();
+        assert!(clone.is_my_pool());
+        // each made its own: shutting one down leaves the other as it was
+        assert!(first.get_threadpool().shutdown_timeout(std::time::Duration::from_secs(30)));
+        assert!(block_on(clone.read(&dir.path().join("a"))).0.is_err(), "a clone shares the pool that was shut down");
+        assert_eq!(block_on(second.read(&dir.path().join("a"))).0.unwrap(), b"x");
+        // a pool that is given is used as it is, and is not ours
+        let given = GkThreadPool::new(3);
+        for own in [PoolFs::new(given.clone()), PoolFs::new(Some(given.clone()))] {
+            assert!(!own.is_my_pool());
+            assert!(!own.clone().is_my_pool());
+            assert_eq!(own.get_threadpool().stats().threads, 3);
+        }
+    }
+
+    #[test]
+    fn a_call_that_got_no_answer_is_an_io_error_with_its_reason() {
+        let pool = GkThreadPool::new(1);
+        let panicked = block_on(run::<()>(&pool, || panic!("a call that panics (expected in this test)"))).0.unwrap_err();
+        assert_eq!(panicked.kind(), io::ErrorKind::Other);
+        assert!(panicked.to_string().contains("panicked"), "{panicked}");
+        // the worker goes on
+        assert_eq!(block_on(run(&pool, || Ok(7))).0.unwrap(), 7);
+        // a pool that was shut down cancels what it is given afterwards: the error says so
+        assert!(pool.shutdown_timeout(std::time::Duration::from_secs(30)));
+        let cancelled = block_on(run(&pool, || Ok(8))).0.unwrap_err();
+        assert!(cancelled.to_string().contains("cancelled"), "{cancelled}");
+    }
+
+    #[test]
+    fn a_started_call_runs_when_the_last_handle_of_the_pool_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let pool = GkThreadPool::new(1);
+        let fs = PoolFs::new(pool.clone());
+        let file = block_on(fs.open(&path, OpenMode::CreateNew)).0.unwrap();
+        let release = block(&pool);
+        let mut write = Box::pin(file.write_all_at(0, b"kept".to_vec()));
+        assert!(write.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        // the future, the file, the file system and the pool: nothing is left that could wait for the call
+        drop(write);
+        drop(file);
+        drop(fs);
+        drop(pool);
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while StdFs.read(&path).unwrap().len() < 4 {
+            assert!(std::time::Instant::now() < deadline, "a started call was lost with its pool");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(StdFs.read(&path).unwrap(), b"kept");
+    }
+
     #[test]
     fn pool_fs_futures_are_send() {
         fn is_send<T: Send>(_: &T) {}
@@ -837,7 +927,7 @@ mod tests {
         is_send_and_sync::<PoolFs>();
         is_send_and_sync::<PoolFile>();
         let dir = tempfile::tempdir().unwrap();
-        let (fs, path) = (PoolFs::with_threads(1), dir.path().join("a"));
+        let (fs, path) = (PoolFs::new(GkThreadPool::new(1)), dir.path().join("a"));
         is_send(&fs.read(&path));
         is_send(&fs.rename(&path, &path));
         is_send(&fs.remove_file(&path));

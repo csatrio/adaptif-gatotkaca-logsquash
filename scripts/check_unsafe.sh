@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Fails unless `unsafe` is allowed in exactly src/mapped.rs, src/filebytes.rs and src/pool.rs: src/lib.rs denies
+# Fails unless `unsafe` is allowed in exactly src/mapped.rs and src/filebytes.rs: src/lib.rs denies
 # `unsafe_code` for the crate, so the files that carry `allow(unsafe_code)` are the ones that can hold any.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-expected=$'src/filebytes.rs\nsrc/mapped.rs\nsrc/pool.rs'
+expected=$'src/filebytes.rs\nsrc/mapped.rs'
 found=$(rg -l 'allow\(\s*unsafe_code' src | sort || true)
 
 if ! rg -q '^#!\[deny\(unsafe_code\)\]$' src/lib.rs; then
@@ -15,7 +15,7 @@ fi
 if [[ "$found" != "$expected" ]]; then
     echo "unsafe-modules: allow(unsafe_code) is in:"
     echo "${found:-(no file)}"
-    echo "It must be in exactly src/filebytes.rs, src/mapped.rs and src/pool.rs (AGENTS.md, \"Rules\"). Each of them"
+    echo "It must be in exactly src/filebytes.rs and src/mapped.rs (AGENTS.md, \"Rules\"). Each of them"
     echo "states the rules that make its unsafe code sound; unsafe code anywhere else has no such rules. Move the"
     echo "code into one of the three, or get the rule changed first (it is a decision: DESIGN.md section 8)."
     exit 1

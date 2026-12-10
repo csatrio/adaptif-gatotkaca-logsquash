@@ -8,8 +8,8 @@
 //! row-heap block of 1 MiB and with 64 KiB (more blocks per segment, so more loads per query). Each row goes into two
 //! dataframes: `indexed` (word and equality indexes) and `plain` (no index, so a query scans).
 //!
-//! What is measured, for `Store<StdFs>` and for `AsyncStore<PoolFs>` driven by the `block_on` below (a thread that
-//! parks until it is woken; the file calls run on the two threads of the process-wide pool):
+//! What is measured, for `Store<StdFs>` and for `AsyncStore<PoolFs>` driven by `gk_block_on` of `adaptif-gatotkaca-utils` (a thread that
+//! parks until it is woken; the file calls run on the two threads of the pool that each `AsyncStore` makes for itself):
 //!
 //! - `row`: the read of one row. Cold: the first read of a row whose blocks the store has not read (rows far apart, on
 //!   a store just opened). Warm: the same rows again, from the block cache.
@@ -21,41 +21,9 @@
 //! evaluating a segment again after a block was missing, shows most. Opening the store is not in any figure.
 
 use adaptif_gatotkaca_logsquash::{AsyncStore, Column, ColumnType, Query, Schema, Store, StoreOptions, Value};
-use std::future::Future;
+use adaptif_gatotkaca_utils::gk_block_on;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
-
-/// Wakes the thread that runs `block_on`.
-struct ThreadWaker {
-    thread: std::thread::Thread,
-    woken: AtomicBool,
-}
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.woken.store(true, Ordering::Release);
-        self.thread.unpark();
-    }
-}
-
-/// Runs a future on this thread: all the executor an `AsyncStore` needs.
-fn block_on<T>(future: impl Future<Output = T>) -> T {
-    let mut future = std::pin::pin!(future);
-    let state = Arc::new(ThreadWaker { thread: std::thread::current(), woken: AtomicBool::new(false) });
-    let waker = Waker::from(state.clone());
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return output;
-        }
-        while !state.woken.swap(false, Ordering::AcqRel) {
-            std::thread::park();
-        }
-    }
-}
 
 const SEGMENTS: u64 = 4;
 const HOSTS: u64 = 40;
@@ -136,7 +104,7 @@ fn sample_rows(rows: u64) -> Vec<u64> {
 fn measure(dir: &Path, options: &StoreOptions, rows: u64) {
     const OPENS: usize = 7;
     let open_blocking = || Store::open_read_only(dir, options.clone()).expect("open");
-    let open_async = || block_on(AsyncStore::open_read_only(dir, options.clone())).expect("open");
+    let open_async = || gk_block_on(AsyncStore::open_read_only(dir, options.clone())).expect("open");
     let samples = sample_rows(rows);
 
     // one row, cold: every sample on each of OPENS stores that have read nothing
@@ -147,9 +115,9 @@ fn measure(dir: &Path, options: &StoreOptions, rows: u64) {
             cold_blocking.push(timed(|| frame.row(row).expect("row")).1);
         }
         let store = open_async();
-        let frame = block_on(store.frame("indexed")).expect("frame");
+        let frame = gk_block_on(store.frame("indexed")).expect("frame");
         for &row in &samples {
-            cold_async.push(timed(|| block_on(frame.row(row)).expect("row")).1);
+            cold_async.push(timed(|| gk_block_on(frame.row(row)).expect("row")).1);
         }
     }
     show("row, cold (median)", median(cold_blocking), median(cold_async));
@@ -161,9 +129,9 @@ fn measure(dir: &Path, options: &StoreOptions, rows: u64) {
     read_all();
     let blocking = timed(|| (0..ROUNDS).map(|_| read_all()).sum::<usize>()).1 / (ROUNDS * samples.len() as u32);
     let store = open_async();
-    let frame = block_on(store.frame("indexed")).expect("frame");
+    let frame = gk_block_on(store.frame("indexed")).expect("frame");
     let read_all = || {
-        block_on(async {
+        gk_block_on(async {
             let mut values = 0;
             for &row in &samples {
                 values += frame.row(row).await.expect("row").len();
@@ -194,10 +162,10 @@ fn measure(dir: &Path, options: &StoreOptions, rows: u64) {
             cold_blocking.push(took);
             warm_blocking.push(timed(|| frame.count(&query).expect("count")).1);
             let store = open_async();
-            let frame = block_on(store.frame(frame_name)).expect("frame");
-            let (found_async, took) = timed(|| block_on(frame.count(&query)).expect("count"));
+            let frame = gk_block_on(store.frame(frame_name)).expect("frame");
+            let (found_async, took) = timed(|| gk_block_on(frame.count(&query)).expect("count"));
             cold_async.push(took);
-            warm_async.push(timed(|| block_on(frame.count(&query)).expect("count")).1);
+            warm_async.push(timed(|| gk_block_on(frame.count(&query)).expect("count")).1);
             matches = (found, found_async);
         }
         assert_eq!(matches.0, matches.1, "{name}: the two stores disagree");

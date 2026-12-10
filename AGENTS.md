@@ -55,6 +55,11 @@ commands) are in [README.md](README.md). This guide describes 0.6.1 and the chan
 12. **`push_row` is synchronous, also on an `AsyncFrame`.** It usually takes microseconds and can take milliseconds
     (a new chunk file of the pending buffer). With many producing tasks or threads, use the ingest writer (see
     [The ingest writer](README.md#the-ingest-writer)) instead of calling it from each.
+13. **The file calls of an `AsyncStore` run on a `GkThreadPool`** (`adaptif-gatotkaca-threadpool`). To share a pool with the
+    rest of the program, keep a clone and give the store `PoolFs::new(pool.clone())` (`AsyncStore::open_in`, `create_in`);
+    `store.get_threadpool()` gives it back. Without one (`AsyncStore::create`, `PoolFs::new(None)`, `PoolFs::default()`) the
+    file system makes a pool of its own, 2 threads, and `PoolFs::is_my_pool()` is `true`. The file calls wait in the pool's
+    queue behind your own work: do not put long blocking work on a pool with fewer threads than both need.
 
 ## 2. Errors
 
@@ -87,18 +92,18 @@ that fails on demand.
 no CI jobs) and do not plan any. Before a change to the crate is done, run `just verify` locally. It runs
 `cargo fmt --check`, `cargo clippy --all-targets` and `cargo clippy --no-default-features --all-targets` with warnings
 as errors, the shell lint, two source checks (`just locks`: no lock outside the places the design allows;
-`just unsafe-modules`: `unsafe` only in `mapped.rs`, `filebytes.rs` and `pool.rs`; `just no-dyn`: no `dyn`), then `cargo test` and
-`cargo test --no-default-features`. When a lock-free module changes (`pool.rs`, `gate.rs`, `snapshot.rs`, `words.rs`,
+`just unsafe-modules`: `unsafe` only in `mapped.rs` and `filebytes.rs`; `just no-dyn`: no `dyn`), then `cargo test` and
+`cargo test --no-default-features`. When a lock-free module changes (`gate.rs`, `snapshot.rs`, `words.rs`,
 `ingest.rs`, the block cache and the file pool in `segment.rs`), also run `just miri` and `just loom`: each runs its
 groups in a time box of 180 s, and a group that passes its box has failed (a deadlock or a lost wake-up).
-A build with `--cfg gk_loom` has a store made of loom types (`Store`, `PoolFs`, `IngestWriter`), so a program that
+A build with `--cfg gk_loom` has a store made of loom types (`Store`, `IngestWriter`), so a program that
 sets that flag for loom models of its own must not use this crate's store in them.
 Platform-specific behaviour (for example Windows file deletion) is covered by tests that run when someone runs
 `cargo test` on that platform by hand.
 
 ## 4. Changing this repository
 
-This repository is a Rust library (edition 2024, minimum Rust 1.85) that stores logs in compact binary dataframes with
+This repository is a Rust library (edition 2024, minimum Rust 1.88) that stores logs in compact binary dataframes with
 search indexes. Its layout and its `just` recipes are in [README.md](README.md#contributing).
 
 ### Taking a request
@@ -199,7 +204,7 @@ says when to use each.
 | `unsafe`, memory maps (`mapped.rs`, `filebytes.rs`) | `skills/rust/unsafe/unsafe-auditor.md` |
 | shared counters, atomics, the pending buffer and its readers | `skills/general/concurrency/shared-state-reviewer.md` + `skills/rust/concurrency/lock-free-reviewer.md` |
 | locks, the commit thread, state shared between threads or processes | `skills/general/concurrency/shared-state-reviewer.md` |
-| async code, futures, cancellation, the async store (`async_store.rs`, `pool.rs`, `fs.rs`, `maybe.rs`) | `skills/general/concurrency/async-reviewer.md` + `skills/rust/concurrency/async-reviewer.md` |
+| async code, futures, cancellation, the async store (`async_store.rs`, `fs.rs`, `maybe.rs`) | `skills/general/concurrency/async-reviewer.md` + `skills/rust/concurrency/async-reviewer.md` |
 | push, commit, search or hydration paths | `skills/general/performance/hot-path-reviewer.md` + `skills/rust/performance/hot-path-reviewer.md`, `skills/rust/performance/zero-copy-reviewer.md` |
 | a type's size or layout, memory per reader | `skills/rust/performance/memory-layout-reviewer.md` |
 | a size or speed claim | `skills/general/performance/benchmark-designer.md` + `skills/rust/performance/benchmark-designer.md` |
@@ -280,11 +285,12 @@ line carries a comment saying why.
 - **No `dyn`** (decision 189): use a generic, an enum with a `match` or an enum of the cases. `just no-dyn` checks it; the one
   exception is a signature the standard library chooses (`Error::source`), marked `// dyn-allowed: <reason>`.
 - **Both feature sets must work.** `mmap` is on by default and the crate must also pass without it; the gate runs both.
-- **`unsafe` stays in `mapped.rs`, `filebytes.rs` and `pool.rs`** (`lib.rs` has `#![deny(unsafe_code)]`;
-  `just unsafe-modules` checks it). The rules that make it sound are at the top of `mapped.rs` and of `pool.rs`: keep
-  them true, and update them with the code.
+- **`unsafe` stays in `mapped.rs` and `filebytes.rs`** (`lib.rs` has `#![deny(unsafe_code)]`;
+  `just unsafe-modules` checks it). The rules that make it sound are at the top of `mapped.rs` and of `filebytes.rs`: keep
+  them true, and update them with the code. The blocking pool is `adaptif-gatotkaca-threadpool`'s: this crate has none of its own
+  and does not add one (decision 199).
 - **Corrupt data returns `Error::Corrupt`, never a panic**: folders are read back from disk and can be damaged.
 - **Folders on disk outlive the code.** A format change needs a version bump and a stated answer for folders written by
   earlier versions (`README.md`, "Limits and semantics").
-- **Minimum Rust is 1.85, and raising it is a minor version bump** (`README.md`, "MSRV"). The pinned toolchain is newer,
+- **Minimum Rust is 1.88, and raising it is a minor version bump** (`README.md`, "MSRV"). The pinned toolchain is newer,
   so the gate does not check this. Re-check it when dependencies change.

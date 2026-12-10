@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/adaptif-gatotkaca-logsquash.svg)](https://crates.io/crates/adaptif-gatotkaca-logsquash)
 [![docs.rs](https://docs.rs/adaptif-gatotkaca-logsquash/badge.svg)](https://docs.rs/adaptif-gatotkaca-logsquash)
-![MSRV 1.85](https://img.shields.io/badge/MSRV-1.85-blue)
+![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-blue)
 [![license](https://img.shields.io/crates/l/adaptif-gatotkaca-logsquash.svg)](#license)
 
 Developed and maintained by **[PT Adaptif Sinergi Dinamis](https://adaptif.co.id/)**.
@@ -73,9 +73,9 @@ This is a library. A server or web app calls it; neither is part of this crate.
   over in a moment and writes them without holding up `push_row`: call `commit_if_due` from a thread of its own and
   inserts go on while it compresses.
 - **Integrity.** `Store::verify` checks every checksum; corrupt data returns `Error::Corrupt`, never a panic.
-- **Safe Rust.** `#![deny(unsafe_code)]`; `unsafe` is confined to three modules: memory mapping in `filebytes.rs`
-  and `mapped.rs` (feature `mmap`) and the call queue of the thread pool in `pool.rs`, each with the rules that make it
-  sound written at its top. The pool and the other lock-free parts are checked with Miri and with loom models.
+- **Safe Rust.** `#![deny(unsafe_code)]`; `unsafe` is confined to two modules: memory mapping in `filebytes.rs`
+  and `mapped.rs` (feature `mmap`), each with the rules that make it sound written at its top. The lock-free parts are
+  checked with Miri and with loom models.
 
 ## Quick start
 
@@ -273,18 +273,23 @@ let logs = store.create_frame("logs", schema).await?;
 These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.rs)
 (`cargo run --release --example async_quickstart`), which also pages, reads rows and walks a search cursor.
 
-- **No runtime is needed, and any works.** File calls run on a pool of blocking threads (`PoolFs`, 2 threads for the
-  whole process, started by the first call); the futures are `Send`.
+- **No runtime is needed, and any works.** File calls run on a `GkThreadPool` of blocking threads
+  (`adaptif-gatotkaca-threadpool`); the futures are `Send`. A store opened without a file system (`AsyncStore::create`
+  and the like) makes a pool of its own, 2 threads named `logsquash-io-<n>` (they exit when the store and its files are
+  dropped).
 - **`push_row` is synchronous.** It touches no file of the store's file system. It can block for milliseconds when the
   mapped pending buffer needs a new chunk file; a program with many async producers uses
   [the ingest writer](#the-ingest-writer).
 - **A call is CPU-bound between its awaits.** Compressing a commit and evaluating a query run on the task that awaits
   them; only the file calls go to the pool. Give a commit a task of its own, as a blocking program gives it a thread.
-- **Size the pool for your runtime.** A thread that awaits a file call takes one of the pool's `producers` places
-  (32 by default) and keeps it until the thread ends. A thread that finds none runs its file calls itself, which
-  blocks that async thread. It also keeps about 8 KiB of memory for the calls it has in flight, until it ends. If more than 32 threads of your program await store calls, raise it once, before the first
-  store is opened: `PoolFs::configure_default(PoolOptions { threads: 2, producers: 64 })`, or give a store a pool of
-  its own with `AsyncStore::open_in(PoolFs::with_options(..), path, options)`.
+- **Share the pool, or let the store make its own.** A `GkThreadPool` is a handle: keep a clone and the program's other
+  blocking work runs on the same threads. Give it to the store with
+  `AsyncStore::open_in(PoolFs::new(pool.clone()), path, options)`; `PoolFs::new(None)` (and `PoolFs::default()`, and the
+  stores made without a file system) makes a pool for itself instead, and `PoolFs::is_my_pool()` tells which. A
+  pool of your own is made with `GkThreadPool::builder().core_threads(2).max_threads(16).build()?`. `store.get_threadpool()`
+  and `PoolFs::get_threadpool()` give the pool back. File calls wait behind whatever else a shared pool runs, so size it for
+  both. A thread that awaits a file call keeps a queue lane of the pool until it ends (the pool's README says what that
+  costs).
 - **Do not drop a commit half way.** The future of `commit`, `commit_if_due`, `commit_if_full`, `seal` or
   `create_frame` that is dropped while it writes (a timeout, a `select`) leaves the store unable to commit: later
   commits, seals and `create_frame` fail with `Error::Corrupt` until the store is opened again, which finishes the commit. Rows stay
@@ -416,7 +421,7 @@ builds `StoreOptions` with every field listed.
 | Commit by age or size | `commit_policy: CommitPolicy { max_bytes, max_age: Some(Duration::from_secs(600)) }` |
 | Searches that log text from other people cannot steer | `text_match: TextMatch::HashAndBytes` (an `equals` on a text and a `word_ci` check the text of what the index finds by hash; `word_ci` about 55 times and `equals` 6 times as slow) |
 | Many producing threads or tasks | `frame.ingest(IngestOptions::default())`, one `sender()` per producer |
-| An async runtime with more than 32 threads | `PoolFs::configure_default(PoolOptions { threads: 2, producers: <runtime threads> })` before the first store |
+| The pool of file calls shared with the rest of the program, or sized by you | `AsyncStore::open_in(PoolFs::new(pool), ..)` (without a pool the store makes its own, 2 threads) |
 
 Leave `block_rows`, `segment_rows`, `zstd_level 19` and the tokenizer thresholds alone: sweeps on 775 MB of real logs
 showed no useful gain. Details: DESIGN.md section 13.
@@ -653,8 +658,8 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   was dropped while it wrote (see [Async](#async)); reads and `push_row` go on.
 - A `heap.bin` that is shorter than the manifest says, or that holds a word twice, fails to open with
   `Error::Corrupt` (0.4.0; the crate never wrote either).
-- Threads: a blocking `Store` starts none. The pool of `PoolFs` (2 threads named `logsquash-io-<n>` by default)
-  starts at the first async file call; each `IngestWriter` has one thread (`logsquash-ingest`). No thread commits:
+- Threads: a blocking `Store` starts none. The pool of a `PoolFs` that was given none (2 threads named `logsquash-io-<n>`)
+  starts when the `PoolFs` is made (a pool you give it is yours); each `IngestWriter` has one thread (`logsquash-ingest`). No thread commits:
   that stays with `commit_if_due`.
 - Text types are validated: out-of-range numbers, bad dates and over-precise times are errors.
 
@@ -699,9 +704,9 @@ The full list is in [CHANGELOG.md](CHANGELOG.md).
 
 ## MSRV
 
-The minimum supported Rust version is **1.85** (edition 2024). Raising the MSRV counts as a minor version bump.
-0.4.0 and 0.5.0 were type-checked on 1.85 with and without the default features (`cargo +1.85 check --all-targets`);
-the tests run on the pinned toolchain (`rust-toolchain.toml`).
+The minimum supported Rust version is **1.88** (edition 2024). Raising the MSRV counts as a minor version bump.
+It was 1.85 until `adaptif-gatotkaca-threadpool` (1.88) became a dependency (`DESIGN.md` decision 199). The tests run on
+the pinned toolchain (`rust-toolchain.toml`).
 
 Dependencies added in 0.4.0: `arc-swap`, `adaptif-gatotkaca-utils` and, on Unix, `nix` (which replaces `rustix`).
 
@@ -709,7 +714,7 @@ Dependencies added in 0.4.0: `arc-swap`, `adaptif-gatotkaca-utils` and, on Unix,
 
 Built and tested locally only: the project has no CI, so the checks below are run by hand (`DESIGN.md` decision 123).
 The instructions for agents that change this repository are in [AGENTS.md](AGENTS.md), section 4; they hold for people
-too. The crate is a Rust library (edition 2024, minimum Rust 1.85). Priorities, in order: small files, then easy
+too. The crate is a Rust library (edition 2024, minimum Rust 1.88). Priorities, in order: small files, then easy
 rehydration and search (`DESIGN.md` section 11).
 
 ### Commands
@@ -721,25 +726,24 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 | Format everything | `just fmt` |
 | Format check, clippy (with and without default features), shell lint, `just locks`, `just unsafe-modules`, `just zstd-calls`, `just no-dyn` | `just check` |
 | No lock outside the places `DESIGN.md` section 16.1 lists | `just locks` |
-| `unsafe` allowed in exactly the three modules | `just unsafe-modules` |
+| `unsafe` allowed in exactly the two modules | `just unsafe-modules` |
 | No one-shot `zstd::bulk::compress` outside `src/codec.rs` (it makes a context per block) | `just zstd-calls` |
 | No `dyn` in the code, `README.md` or `AGENTS.md` (decision 189) | `just no-dyn` |
 | Tests (with and without default features) | `just test` |
 | **Done gate: run before a change is called finished** | `just verify` |
 | Benchmarks | `cargo bench` (`-- --quick` for a fast pass) |
 | Release the version in `Cargo.toml`: tags, pushes and publishes it (`just release --dry-run` changes nothing) | `just release` |
-| Type-check on the minimum Rust version (not part of the gate) | `cargo +1.85 check` |
-| The concurrent modules under Miri (nightly; not part of the gate): `pool`, `gate`, `snapshot`, `segment`, `words`, `ingest` | `just miri` |
-| The loom models (not part of the gate): `pool`, `gate`, `ingest` and the chain protocol of `words` | `just loom` |
+| Type-check on the minimum Rust version (not part of the gate) | `cargo +1.88 check` |
+| The concurrent modules under Miri (nightly; not part of the gate): `gate`, `snapshot`, `segment`, `words`, `ingest` | `just miri` |
+| The loom models (not part of the gate): `gate`, `ingest` and the chain protocol of `words` | `just loom` |
 
 ### Layout
 
 - `src/`: the library. `lib.rs` declares the modules and the crate-level lint attributes. Unit tests sit in the module
   they test.
-- `src/mapped.rs`, `src/filebytes.rs`, `src/pool.rs`: the only modules with `unsafe`.
+- `src/mapped.rs`, `src/filebytes.rs`: the only modules with `unsafe`.
 - `src/lock.rs`: the writer lock, with separate Unix and Windows paths.
 - `src/fs.rs`: the file system traits (`FileSystem`, `AsyncFileSystem`) and their defaults, `StdFs` and `PoolFs`.
-- `src/pool.rs`: the blocking thread pool behind `PoolFs`, and `pool_calls!`, the macro that declares its calls.
 - `src/snapshot.rs`: `Snapshot` and `SnapshotOption`, values read without a lock and replaced whole.
 - `src/gate.rs`: `Gate`, what serializes commits and reloads without a lock.
 - `src/maybe.rs`: `io_impl!`, which makes the blocking and the async version of a function from one body.

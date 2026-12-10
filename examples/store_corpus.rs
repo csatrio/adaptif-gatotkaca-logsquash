@@ -139,7 +139,7 @@ fn main() -> Fallible<()> {
                 .collect();
             frame.push_row(&row)?;
             rows += 1;
-            if rows % 1000 == 0 {
+            if rows.is_multiple_of(1000) {
                 store.commit_if_full()?;
             }
             Ok(())

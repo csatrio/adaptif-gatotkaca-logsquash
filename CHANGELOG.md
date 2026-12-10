@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The blocking pool of `PoolFs` is now `adaptif-gatotkaca-threadpool`, and you can give the store a pool of your own
+(`DESIGN.md` decision 199). Breaking for code that sized the old pool; the on-disk format is unchanged.
+
+### Added
+
+- `PoolFs::new(pool)`, with `pool` a `GkThreadPool`, `Some(pool)` or `None`: a file system that runs its calls on the pool
+  you give it, so that the pool can be shared with the rest of the program (keep a clone), or, with `None`, on a pool that
+  it makes for itself (2 threads). `PoolFs::is_my_pool()` is `true` for a pool that the crate made. `PoolFs::get_threadpool()` and `AsyncStore::get_threadpool()` give the pool back.
+  `GkThreadPool` is re-exported at the crate root.
+- A failed file call reports why: a panic in a call is an `io::Error` ("task panicked"), a call cancelled by a pool that
+  was shut down is "task was cancelled" (it was "the I/O worker stopped" for both).
+
+### Changed
+
+- **Breaking:** `PoolFs::configure_default` is removed with the process-wide pool: a `PoolFs` without a pool makes its own, so
+  every store opened without a file system has its own 2 threads. Share one pool with `PoolFs::new(pool)` instead.
+- **Breaking:** `PoolOptions`, `PoolFs::with_threads` and `PoolFs::with_options` are removed: make the pool with
+  `GkThreadPool::builder()` (or `GkThreadPool::new(n)`) and give it to `PoolFs::new`. The `producers` limit is gone;
+  the thread pool gives every spawning thread a queue lane of its own and a full ring doubles.
+- The pool that a `PoolFs` makes for itself (2 threads, named `logsquash-io-<n>`) starts its threads when the `PoolFs` is
+  made, not at the first file call, and `PoolFs::new(None)` and `PoolFs::default()` panic if the operating system gives it no
+  thread (the old pool then ran the calls on the calling thread). Its threads exit when the last handle of the pool is
+  dropped.
+- The minimum Rust version is **1.88** (it was 1.85), the thread pool's; raising it is a minor version bump.
+- Dependencies: `adaptif-gatotkaca-utils` 0.18.1 to 0.19.0 and the new `adaptif-gatotkaca-threadpool` 0.2.0. Utils 0.19
+  removed `GkTreiberMpmc` and `FastU64Map`: the scan memos of `query.rs` use a `HashMap` with a hasher that takes the key as
+  its hash (same behaviour). The examples run their futures with `gk_block_on` of utils 0.19.
+
+### Removed
+
+- `src/pool.rs` (the blocking pool, `pool_calls!`, the `unsafe` of its queue), `tests/loom_pool.rs` and the `pool` group of
+  `just miri`. `unsafe` is now in `mapped.rs` and `filebytes.rs` only.
+
 ## [0.6.1] - 2026-12-09
 
 A documentation release: the code and the on-disk format are those of 0.6.0.

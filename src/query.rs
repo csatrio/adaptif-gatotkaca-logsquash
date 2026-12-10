@@ -17,7 +17,8 @@ use crate::splitter::{ColumnSplitter, Splitter};
 use crate::tokenizer::{Runs, Sym, TokenizerOptions, decode_with, search_symbols_into};
 use crate::types::{ColumnType, OwnedValue, Value};
 use crate::words::Words;
-use adaptif_gatotkaca_utils::FastU64Map;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// One condition of a [`Query`].
 #[derive(Debug, Clone, PartialEq)]
@@ -497,6 +498,32 @@ struct Scratch {
     text: Vec<u8>,
 }
 
+/// A hasher for keys that are `u64` already: the key is the hash. Its users mix their keys themselves (see
+/// [`Verdicts::key`]), so hashing them again would be work for nothing.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key;
+    }
+
+    /// Only `u64` keys are used; this keeps the hasher correct (if slower) for anything else.
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+}
+
+/// A map from `u64` to `V` that uses the key as its hash (DESIGN.md decision 174). It had its own type in
+/// `adaptif-gatotkaca-utils` until 0.18, which removed it in 0.19.
+type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<KeyHasher>>;
+
 /// What a scan filter has decided for the cells of one source. The cell of a string is the place of its entry, so two
 /// rows with the same cell have the same entry and the same verdict; whole-string dedup makes that common (a level,
 /// a host, a repeated message).
@@ -530,7 +557,7 @@ impl Verdicts {
             self.hits += u32::from(known.is_some());
             if self.lookups == VERDICT_TRIAL && self.hits < VERDICT_TRIAL / VERDICT_MIN_HIT_DIVISOR {
                 self.off = true;
-                self.known = FastU64Map::new();
+                self.known = FastU64Map::default();
             }
         }
         known

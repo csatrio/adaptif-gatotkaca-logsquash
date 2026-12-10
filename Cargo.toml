@@ -2,7 +2,7 @@
 name = "adaptif-gatotkaca-logsquash"
 version = "0.6.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 authors = ["PT Adaptif Sinergi Dinamis"]
 description = "Log squasher: stores logs in compact binary dataframes (word-level string dedup, tagged varint symbols, zstd blocks) with persisted word, equality and range indexes, for small files and fast search and rehydration."
 license = "MIT OR Apache-2.0"
@@ -15,7 +15,8 @@ categories = ["compression", "database-implementations", "data-structures"]
 include = ["src/**", "examples/**", "benches/**", "Cargo.toml", "/README.md", "AGENTS.md", "CHANGELOG.md", "DESIGN.md", "LICENSE-*"]
 
 [dependencies]
-adaptif-gatotkaca-utils = "0.18.1"
+adaptif-gatotkaca-threadpool = "0.2.0"
+adaptif-gatotkaca-utils = "0.19.0"
 arc-swap = "1.9"
 base64 = "0.23.1"
 bytes = "1.12.2"
@@ -36,7 +37,7 @@ nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
 
-# The loom model of the blocking pool (`tests/loom_pool.rs`, `just loom`). `gk_loom` is the switch of
+# The loom models of the gate, the ingest writer and the words (`tests/loom_*.rs`, `just loom`). `gk_loom` is the switch of
 # adaptif-gatotkaca-utils, never `loom` (dependencies react to that one).
 [target.'cfg(gk_loom)'.dependencies]
 loom = "0.7"

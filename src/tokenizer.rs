@@ -77,7 +77,7 @@ impl TokenizerOptions {
             return false;
         }
         let hex = folded.len() >= self.hex_min_len
-            && folded.len() % 2 == 0
+            && folded.len().is_multiple_of(2)
             && folded.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         if hex {
             return true;
@@ -179,12 +179,13 @@ impl Tokenizer {
                 // A run that a letter or digit outside ASCII goes on from is part of a longer word: a search looks for
                 // the whole word (DESIGN.md 6.5), so the run is not cut out of it.
                 let word_goes_on = text[end..].chars().next().is_some_and(char::is_alphanumeric);
-                if end - pos >= opts.base64_min_len && !word_goes_on {
-                    if let Some((variant, raw)) = try_base64(&text[pos..end], opts.base64_entropy_bits) {
-                        symbols.decoded(variant, &raw);
-                        pos = end;
-                        continue;
-                    }
+                if end - pos >= opts.base64_min_len
+                    && !word_goes_on
+                    && let Some((variant, raw)) = try_base64(&text[pos..end], opts.base64_entropy_bits)
+                {
+                    symbols.decoded(variant, &raw);
+                    pos = end;
+                    continue;
                 }
                 base64_failed_until = end;
             }
@@ -563,7 +564,7 @@ fn decode_uuid(text: &str) -> (u8, [u8; 16]) {
 
 fn try_hex(run: &str, min_len: usize) -> Option<(u8, Vec<u8>)> {
     let bytes = run.as_bytes();
-    if bytes.len() < min_len || bytes.len() % 2 != 0 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+    if bytes.len() < min_len || !bytes.len().is_multiple_of(2) || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     let upper = hex_case(bytes.iter().copied())?;
