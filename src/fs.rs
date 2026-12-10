@@ -29,7 +29,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// How [`FileSystem::open`] opens a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,28 +390,41 @@ pub(crate) fn own_pool() -> io::Result<GkThreadPool> {
 /// The job is **mandatory** on the pool: a call that was started and whose future was then dropped still runs, also if
 /// the last handle of the pool is dropped before a worker takes it (a write or a sync must not be lost to that).
 /// Nothing is submitted before the first poll, since this is an `async fn`.
-async fn run<T: Send + 'static>(pool: &GkThreadPool, job: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
-    pool.spawn_mandatory(job).await.map_err(io::Error::other)?
+///
+/// `pool` is the non-owning handle that [`PoolFs`] and [`PoolFile`] keep: the store owns the pool and they only borrow it
+/// for the moment of the submission. If the store is gone, the call fails with [`STORE_GONE`] and nothing runs. The
+/// strong handle made for the submission is dropped before the wait, so a call in flight never keeps the pool alive.
+async fn run<T: Send + 'static>(pool: &Weak<GkThreadPool>, job: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    let handle = {
+        let pool = pool.upgrade().ok_or_else(|| io::Error::other(STORE_GONE))?;
+        pool.spawn_mandatory(job)
+    };
+    handle.await.map_err(io::Error::other)?
 }
+
+/// The error of a file call whose store was dropped: the pool belongs to the store and ends with it.
+pub(crate) const STORE_GONE: &str = "the store was dropped, and its thread pool with it";
 
 /// The file system of the operating system for asynchronous code: each call runs the same `std::fs` call as [`StdFs`]
 /// on a [`GkThreadPool`] of blocking threads and returns a future of its result. It needs no async runtime and works
 /// with any.
 ///
-/// - A `PoolFs` is a handle on a pool that it is given: [`PoolFs::new`]. It makes none and owns none: whether the pool
-///   was made by this crate or given by the program (and so shared with the rest of it) is the business of the
-///   [`AsyncStore`](crate::AsyncStore) (`AsyncStore::builder()`, [`AsyncStore::is_my_pool`](crate::AsyncStore::is_my_pool)),
-///   which makes its `PoolFs` from the pool it holds. [`PoolFs::get_threadpool`] gives the pool back.
-/// - A clone of a `PoolFs` uses the pool of its original, and so does each file it opens: the pool lives as long as
-///   the store, its dataframes (which may outlive the store handle) and its files do. The threads of a pool that this
-///   crate made exit when the last of them is dropped, after the calls already started.
+/// - A `PoolFs` **does not own its pool**. The pool belongs to the [`AsyncStore`](crate::AsyncStore) that was built on it
+///   (`AsyncStore::builder()`, [`AsyncStore::is_my_pool`](crate::AsyncStore::is_my_pool)), and a `PoolFs` is made by the
+///   store, which gives it a weak handle: it can be named in `AsyncStore<PoolFs>` but not constructed.
+/// - The lifetime of the pool is at most that of the store. A clone of a `PoolFs`, each file it opened and so each
+///   dataframe, cursor and segment of the store use the same weak handle. When the `AsyncStore` is dropped, the pool
+///   goes (the threads of a pool that this crate made exit after the calls already started; a pool the program shares
+///   lives on through its own handles), and a call made afterwards, for instance by a dataframe that outlived its store,
+///   fails with an [`io::Error`] that says the store was dropped. Nothing keeps the pool alive past the store.
 /// - The futures are `Send`. A call starts when its future is first polled. Dropping the future after that does not
 ///   stop the call: it still runs (also at the shutdown of the pool), and its result is dropped.
 /// - The calls wait in the queue of the pool with the rest of its work, so a pool that is shared with long-running
 ///   blocking work delays them.
 #[derive(Clone, Debug)]
 pub struct PoolFs {
-    pool: GkThreadPool,
+    /// Not an owner: the [`AsyncStore`](crate::AsyncStore) holds the `Arc`.
+    pool: Weak<GkThreadPool>,
 }
 
 /// An open file of [`PoolFs`]. The file closes when this is dropped and the calls already started on it are done.
@@ -419,19 +432,13 @@ pub struct PoolFs {
 pub struct PoolFile {
     /// Shared with the jobs that run on the file.
     file: Arc<StdFile>,
-    pool: GkThreadPool,
+    pool: Weak<GkThreadPool>,
 }
 
 impl PoolFs {
-    /// A file system that runs its calls on `pool`. The pool is a handle to a shared pool: keep a clone and use it for
-    /// other work (see [`PoolFs`]).
-    pub fn new(pool: GkThreadPool) -> Self {
-        Self { pool }
-    }
-
-    /// The pool that runs the calls of this file system. Clone it to share it, or spawn on it directly.
-    pub fn get_threadpool(&self) -> &GkThreadPool {
-        &self.pool
+    /// A file system that runs its calls on `pool` for as long as the holder of the `Arc` keeps it, and no longer.
+    pub(crate) fn new(pool: &Arc<GkThreadPool>) -> Self {
+        Self { pool: Arc::downgrade(pool) }
     }
 }
 
@@ -720,12 +727,13 @@ pub(crate) mod tests {
         assert!(expected.contains(&"whole file: [104, 101, 108, 108, 111, 32, 116, 104, 101, 114, 101, 0, 0, 33]".to_owned()));
         assert_eq!(expected.len(), 28, "{expected:#?}");
 
-        // the pool of the process, and a pool of one thread that goes with its file system
-        let shared = PoolFs::new(GkThreadPool::new(2));
+        // a pool of two threads, and a pool of one thread: each file system works while its store (here, the `Arc`) lives
+        let (shared_pool, owned_pool) = (Arc::new(GkThreadPool::new(2)), Arc::new(GkThreadPool::new(1)));
+        let shared = PoolFs::new(&shared_pool);
         let (seen, waits) = block_on(async { transcript!(&shared, dir.path().join("shared"), awaited) });
         assert_eq!(seen, expected);
         assert!(waits > 0, "the calls ran on another thread");
-        let owned = PoolFs::new(GkThreadPool::new(1));
+        let owned = PoolFs::new(&owned_pool);
         let (seen, _) = block_on(async { transcript!(&owned, dir.path().join("owned"), awaited) });
         assert_eq!(seen, expected);
         // a clone uses the same pool, from any thread
@@ -738,7 +746,8 @@ pub(crate) mod tests {
     #[test]
     fn pool_fs_runs_many_calls_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let fs = PoolFs::new(GkThreadPool::new(3));
+        let pool = Arc::new(GkThreadPool::new(3));
+        let fs = PoolFs::new(&pool);
         let tasks: Vec<_> = (0..8u8)
             .map(|task| {
                 let (fs, path) = (fs.clone(), dir.path().join(format!("f{task}")));
@@ -800,13 +809,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pool_fs_runs_its_calls_on_the_pool_it_is_given() {
+    fn pool_fs_runs_its_calls_on_the_pool_of_its_owner() {
         let dir = tempfile::tempdir().unwrap();
         let pool = GkThreadPool::new(1);
         let release = block(&pool);
-        let fs = PoolFs::new(pool.clone());
-        // the file system hands back the pool it was given: the same one, not a copy of its threads
-        assert_eq!(fs.get_threadpool().stats().threads, 1);
+        let owner = Arc::new(pool.clone());
+        let fs = PoolFs::new(&owner);
         let path = dir.path().join("a");
         std::fs::write(&path, b"x").unwrap();
         let mut read = std::pin::pin!(fs.read(&path));
@@ -816,16 +824,32 @@ pub(crate) mod tests {
         release.send(()).unwrap();
         assert_eq!(block_on(read).0.unwrap(), b"x");
         // and a clone of the file system uses the same pool
-        assert_eq!(fs.clone().get_threadpool().stats().queued, 0);
+        assert_eq!(block_on(fs.clone().read(&path)).0.unwrap(), b"x");
+    }
+
+    /// The pool belongs to the store and ends with it: a `PoolFs` and its files hold no strong handle.
+    #[test]
+    fn pool_fs_does_not_keep_its_pool_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let owner = Arc::new(GkThreadPool::new(1));
+        let fs = PoolFs::new(&owner);
+        let file = block_on(fs.open(&path, OpenMode::CreateNew)).0.unwrap();
+        block_on(file.write_all_at(0, b"abc".to_vec())).0.unwrap();
+        let (fs_clone, weak) = (fs.clone(), Arc::downgrade(&owner));
+        assert_eq!(Arc::strong_count(&owner), 1, "the file system and the file hold the pool weakly");
+        drop(owner);
+        assert!(weak.upgrade().is_none(), "the pool went with its owner, though a file system and a file are left");
+        // what is left fails with an error that names the cause, whichever call it makes, and runs nothing
+        let gone = block_on(fs_clone.read(&path)).0.unwrap_err();
+        assert!(gone.to_string().contains(STORE_GONE), "{gone}");
+        assert!(block_on(file.read_exact_at(0, vec![0; 3])).0.unwrap_err().to_string().contains(STORE_GONE));
+        assert!(block_on(file.sync_all()).0.unwrap_err().to_string().contains(STORE_GONE));
+        assert_eq!(StdFs.read(&path).unwrap(), b"abc");
     }
 
     #[test]
-    fn pool_fs_runs_on_the_pool_it_holds() {
-        let given = GkThreadPool::new(3);
-        let fs = PoolFs::new(given.clone());
-        assert_eq!(fs.get_threadpool().stats().threads, 3);
-        assert_eq!(fs.clone().get_threadpool().stats().threads, 3);
-        // the pool this crate makes for a store that is given none
+    fn own_pool_has_two_named_threads() {
         let own = own_pool().unwrap();
         assert_eq!(own.stats().threads, 2);
         let worker = block_on(own.spawn(|| std::thread::current().name().map(str::to_owned))).0.unwrap();
@@ -835,13 +859,15 @@ pub(crate) mod tests {
     #[test]
     fn a_call_that_got_no_answer_is_an_io_error_with_its_reason() {
         let pool = GkThreadPool::new(1);
+        let owner = Arc::new(pool);
+        let pool = Arc::downgrade(&owner);
         let panicked = block_on(run::<()>(&pool, || panic!("a call that panics (expected in this test)"))).0.unwrap_err();
         assert_eq!(panicked.kind(), io::ErrorKind::Other);
         assert!(panicked.to_string().contains("panicked"), "{panicked}");
         // the worker goes on
         assert_eq!(block_on(run(&pool, || Ok(7))).0.unwrap(), 7);
         // a pool that was shut down cancels what it is given afterwards: the error says so
-        assert!(pool.shutdown_timeout(std::time::Duration::from_secs(30)));
+        assert!(owner.shutdown_timeout(std::time::Duration::from_secs(30)));
         let cancelled = block_on(run(&pool, || Ok(8))).0.unwrap_err();
         assert!(cancelled.to_string().contains("cancelled"), "{cancelled}");
     }
@@ -851,7 +877,8 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a");
         let pool = GkThreadPool::new(1);
-        let fs = PoolFs::new(pool.clone());
+        let owner = Arc::new(pool.clone());
+        let fs = PoolFs::new(&owner);
         let file = block_on(fs.open(&path, OpenMode::CreateNew)).0.unwrap();
         let release = block(&pool);
         let mut write = Box::pin(file.write_all_at(0, b"kept".to_vec()));
@@ -860,6 +887,7 @@ pub(crate) mod tests {
         drop(write);
         drop(file);
         drop(fs);
+        drop(owner);
         drop(pool);
         release.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -877,7 +905,8 @@ pub(crate) mod tests {
         is_send_and_sync::<PoolFs>();
         is_send_and_sync::<PoolFile>();
         let dir = tempfile::tempdir().unwrap();
-        let (fs, path) = (PoolFs::new(GkThreadPool::new(1)), dir.path().join("a"));
+        let (owner, path) = (Arc::new(GkThreadPool::new(1)), dir.path().join("a"));
+        let fs = PoolFs::new(&owner);
         is_send(&fs.read(&path));
         is_send(&fs.rename(&path, &path));
         is_send(&fs.remove_file(&path));

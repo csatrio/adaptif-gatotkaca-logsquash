@@ -3924,7 +3924,9 @@ mod tests {
             push(&frame, 15);
             run!(store.commit()).unwrap();
             drop(store);
-            let frame = run!(run!(S::open_read_only(dir.path(), options())).unwrap().frame("logs")).unwrap();
+            // the reader stays: a dataframe cannot read once its store is dropped
+            let reader = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let frame = run!(reader.frame("logs")).unwrap();
             assert_eq!((run!(frame.len()).unwrap(), run!(frame.pending_rows()).unwrap()), (16, 0));
             assert_eq!(&all_rows(&frame)[..15], &expected[..]);
     }
@@ -6873,11 +6875,14 @@ mod tests {
     struct AsyncTestFs {
         controls: TestFs,
         pool: PoolFs,
+        /// The test's file system plays the store: it owns the pool that its [`PoolFs`] runs on.
+        _owner: Arc<GkThreadPool>,
     }
 
     impl Default for AsyncTestFs {
         fn default() -> Self {
-            Self { controls: TestFs::default(), pool: PoolFs::new(GkThreadPool::new(2)) }
+            let owner = Arc::new(GkThreadPool::new(2));
+            Self { controls: TestFs::default(), pool: PoolFs::new(&owner), _owner: owner }
         }
     }
 
@@ -7297,7 +7302,8 @@ mod tests {
         is_send_and_sync::<AsyncFrameRows<'static>>();
 
         let dir = tempfile::tempdir().unwrap();
-        let (path, fs) = (dir.path().join("store"), PoolFs::new(GkThreadPool::new(2)));
+        let owner = Arc::new(GkThreadPool::new(2));
+        let (path, fs) = (dir.path().join("store"), PoolFs::new(&owner));
         is_send(&AsyncStore::create(&path, options()));
         is_send(&AsyncStore::open(&path, options()));
         is_send(&AsyncStore::open_read_only(&path, options()));
@@ -7588,7 +7594,7 @@ mod tests {
         let pool = GkThreadPool::new(3);
         let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
         assert!(!store.is_my_pool());
-        assert_eq!(store.get_threadpool().stats().threads, 3);
+        assert_eq!(store.get_threadpool().unwrap().stats().threads, 3);
         // the store works on it, and the program can spawn on it too
         block_on(store.create_frame("logs", schema())).0.unwrap();
         assert_eq!(block_on(pool.spawn(|| 5)).0.unwrap(), 5);
@@ -7601,37 +7607,67 @@ mod tests {
         assert!(!reader.is_my_pool());
         drop(reader);
         block_on(AsyncStore::builder().thread_pool(pool.clone()).build_indexes(dir.path(), options())).0.unwrap();
-        let store = block_on(AsyncStore::open_in(PoolFs::new(pool), dir.path(), options())).0.unwrap();
-        assert!(!store.is_my_pool(), "a file system of the caller's is the caller's pool");
+        // a file system of the caller's runs on whatever its caller keeps: the store holds no pool for it
+        let owner = Arc::new(pool);
+        let store = block_on(AsyncStore::open_in(PoolFs::new(&owner), dir.path(), options())).0.unwrap();
+        assert!(!store.is_my_pool());
+        assert!(store.get_threadpool().is_none());
     }
 
-    /// A store that is given none makes its own pool, and the pool lives as long as what the store handed out does.
+    /// A store that is given none makes its own pool, which belongs to the store alone: when the store is dropped the
+    /// pool goes, and what outlived the store (a dataframe) gets an error from its file calls instead of keeping the pool.
     #[test]
     fn an_async_store_without_a_pool_makes_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let store = block_on(AsyncStore::create(dir.path(), options())).0.unwrap();
         assert!(store.is_my_pool());
-        assert_eq!(store.get_threadpool().stats().threads, 2);
+        assert_eq!(store.get_threadpool().unwrap().stats().threads, 2);
         let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
         (0..5).for_each(|id| _ = push(&frame, id));
         block_on(store.commit()).0.unwrap();
-        // a dataframe outlives the handle of its store, and reads through the file system of the store, so the pool does too
-        drop(store);
-        assert_eq!(block_on(frame.row(3)).0.unwrap()[0], OwnedValue::U64(3));
-        drop(frame);
+        drop((frame, store));
         for builder in [AsyncStore::builder(), AsyncStore::builder().clone()] {
             let reader = block_on(builder.open_read_only(dir.path(), options())).0.unwrap();
             assert!(reader.is_my_pool());
             assert_eq!(block_on(block_on(reader.frame("logs")).0.unwrap().len()).0.unwrap(), 5);
         }
         assert!(block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap().is_my_pool());
-        // each store made its own: they are not one pool
+        // each store made its own: shutting one down leaves the other working
         let (first, second) = (
             block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap(),
             block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap(),
         );
-        assert!(first.get_threadpool().shutdown_timeout(std::time::Duration::from_secs(30)));
+        assert!(first.get_threadpool().unwrap().shutdown_timeout(std::time::Duration::from_secs(30)));
         assert_eq!(block_on(block_on(second.frame("logs")).0.unwrap().row(0)).0.unwrap()[0], OwnedValue::U64(0));
+    }
+
+    /// The pool is at most as old as the store: a dataframe that outlives its `AsyncStore` cannot use, or keep alive, the
+    /// pool of the store. Its file calls fail with an I/O error that says why, and the pool's threads are gone.
+    #[test]
+    fn a_pool_does_not_outlive_its_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Store::create(dir.path(), options()).unwrap();
+        let logs = writer.create_frame("logs", schema()).unwrap();
+        (0..5).for_each(|id| _ = push(&logs, id));
+        writer.commit().unwrap();
+        drop((logs, writer));
+        // the program's own handle to a pool it shares with the store
+        let program_pool = GkThreadPool::new(2);
+        for given in [None, Some(program_pool.clone())] {
+            let builder = given.map_or_else(AsyncStore::builder, |pool| AsyncStore::builder().thread_pool(pool));
+            // a fresh reader: the first row's block is not cached, so the read needs a file call
+            let reader = block_on(builder.open_read_only(dir.path(), options())).0.unwrap();
+            let frame = block_on(reader.frame("logs")).0.unwrap();
+            let own = reader.is_my_pool();
+            let weak_pool = reader.pool.as_ref().map(Arc::downgrade).unwrap();
+            assert_eq!(Arc::strong_count(reader.pool.as_ref().unwrap()), 1, "the store holds the one strong handle");
+            drop(reader);
+            assert!(weak_pool.upgrade().is_none(), "own pool: {own}: the pool went with the store, the frame is left");
+            let error = block_on(frame.row(0)).0.unwrap_err();
+            assert!(matches!(&error, Error::Io(_)) && error.to_string().contains(crate::fs::STORE_GONE), "{error}");
+        }
+        // the pool that the program shared goes on working for the program
+        assert_eq!(block_on(program_pool.spawn(|| 9)).0.unwrap(), 9);
     }
 
     /// A commit whose future is dropped while it writes left nobody to finish it or to undo it: the store keeps its
@@ -7643,7 +7679,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // a pool of its own, which the test can hold still
         let pool = GkThreadPool::new(1);
-        let store = block_on(AsyncStore::create_in(PoolFs::new(pool.clone()), dir.path(), options())).0.unwrap();
+        let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
         let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
         (0..30).for_each(|id| _ = push(&frame, id));
         block_on(store.commit()).0.unwrap();
@@ -7764,7 +7800,7 @@ mod tests {
         // a pool of its own, which the test can hold still, and a fresh reader: the first row's block is not cached, so
         // `next` awaits a file call
         let pool = GkThreadPool::new(1);
-        let reader = block_on(AsyncStore::open_read_only_in(PoolFs::new(pool.clone()), dir.path(), options())).0.unwrap();
+        let reader = block_on(AsyncStore::builder().thread_pool(pool.clone()).open_read_only(dir.path(), options())).0.unwrap();
         let frame = block_on(reader.frame("logs")).0.unwrap();
         let mut rows = frame.rows();
         let release = crate::fs::tests::block(&pool);
@@ -7785,7 +7821,7 @@ mod tests {
         use std::task::{Context, Waker};
         let dir = tempfile::tempdir().unwrap();
         let pool = GkThreadPool::new(1);
-        let store = block_on(AsyncStore::create_in(PoolFs::new(pool.clone()), dir.path(), options())).0.unwrap();
+        let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
         let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
         (0..10).for_each(|id| _ = push(&frame, id));
         let release = crate::fs::tests::block(&pool);

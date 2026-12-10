@@ -17,8 +17,12 @@ The blocking pool of `PoolFs` is now `adaptif-gatotkaca-threadpool`, and you can
   `build_indexes` make the store. Given none (and in `AsyncStore::create`, `open` and `open_read_only` as before), the
   store makes a pool for itself, 2 threads named `logsquash-io-<n>`, and `AsyncStore::is_my_pool()` is `true`; for a pool
   that was given, and for a file system of your own (`create_in` and the like), it is `false`.
-  `AsyncStore::get_threadpool()` gives the pool back. `PoolFs::new(pool)` makes the file system of a pool you hold, for
-  `create_in`, and `PoolFs::get_threadpool()` gives it back. `GkThreadPool` is re-exported at the crate root.
+  `AsyncStore::get_threadpool()` gives the pool back (`None` for a file system of your own). `GkThreadPool` is
+  re-exported at the crate root.
+- **The pool belongs to the store and ends with it.** The `AsyncStore` is the one strong owner of its pool; `PoolFs`, the
+  files and so the dataframes and cursors hold a weak handle. A dataframe that outlives its `AsyncStore` no longer keeps
+  the pool's threads alive: its file calls fail with `Error::Io` ("the store was dropped, and its thread pool with it").
+  Keep the store as long as you use its frames. (`PoolFs` has no public constructor and no `get_threadpool`.)
 - A failed file call reports why: a panic in a call is an `io::Error` ("task panicked"), a call cancelled by a pool that
   was shut down is "task was cancelled" (it was "the I/O worker stopped" for both).
 

@@ -275,8 +275,11 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
 
 - **No runtime is needed, and any works.** File calls run on a `GkThreadPool` of blocking threads
   (`adaptif-gatotkaca-threadpool`); the futures are `Send`. A store opened without a file system (`AsyncStore::create`
-  and the like) makes a pool of its own, 2 threads named `logsquash-io-<n>` (they exit when the store and its files are
-  dropped).
+  and the like) makes a pool of its own, 2 threads named `logsquash-io-<n>` (they exit when the store is dropped).
+- **The pool belongs to the store, and ends with it.** Keep the `AsyncStore` alive as long as you use its dataframes: a
+  frame, a cursor or a file holds no strong handle on the pool, so after the `AsyncStore` is dropped their file calls
+  fail with an `Error::Io` ("the store was dropped, and its thread pool with it"). A pool you gave lives on through your
+  own handles, but the store no longer uses it.
 - **`push_row` is synchronous.** It touches no file of the store's file system. It can block for milliseconds when the
   mapped pending buffer needs a new chunk file; a program with many async producers uses
   [the ingest writer](#the-ingest-writer).
@@ -287,7 +290,7 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
   `AsyncStore::builder().thread_pool(pool.clone()).open(path, options)`. `AsyncStore::open(path, options)` and the other
   constructors without a builder make a pool for the store instead (2 threads), and `store.is_my_pool()` tells which. A
   pool of your own is made with `GkThreadPool::builder().core_threads(2).max_threads(16).build()?`. `store.get_threadpool()`
-  gives the pool back. File calls wait behind whatever else a shared pool runs, so size it for both. A thread that awaits a
+  gives the pool back (`None` for a store made with a file system of your own). File calls wait behind whatever else a shared pool runs, so size it for both. A thread that awaits a
   file call keeps a queue lane of the pool until it ends (the pool's README says what that costs).
 - **Do not drop a commit half way.** The future of `commit`, `commit_if_due`, `commit_if_full`, `seal` or
   `create_frame` that is dropped while it writes (a timeout, a `select`) leaves the store unable to commit: later

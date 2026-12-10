@@ -58,7 +58,9 @@ commands) are in [README.md](README.md). This guide describes 0.6.1 and the chan
 13. **The file calls of an `AsyncStore` run on a `GkThreadPool`** (`adaptif-gatotkaca-threadpool`). To share a pool with the
     rest of the program, keep a clone and give it to the store: `AsyncStore::builder().thread_pool(pool.clone()).create(..)`
     (`open`, `open_read_only`, `build_indexes` too); `store.get_threadpool()` gives it back and `store.is_my_pool()` is
-    `false`. Without one (`AsyncStore::create(..)`, a builder without `thread_pool`) the store makes a pool of its own, 2
+    `false`. The pool belongs to the store and ends with it: **keep the `AsyncStore` alive as long as you use its
+    frames and cursors**, since a frame whose store was dropped gets an `Error::Io` ("the store was dropped") from its
+    file calls, as it gets `ReadOnly` from `push_row`. Without one (`AsyncStore::create(..)`, a builder without `thread_pool`) the store makes a pool of its own, 2
     threads, and `is_my_pool()` is `true`. The file calls wait in the pool's queue behind your own work: do not put long
     blocking work on a pool with fewer threads than both need.
 
