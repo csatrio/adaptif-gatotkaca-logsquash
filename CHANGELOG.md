@@ -15,14 +15,14 @@ The blocking pool of `PoolFs` is now `adaptif-gatotkaca-threadpool`, and you can
 - `AsyncStore::builder()` (`AsyncStoreBuilder`): `thread_pool(pool)` gives the store a `GkThreadPool` to run its file calls
   on, so that the pool can be shared with the rest of the program (keep a clone); `create`, `open`, `open_read_only` and
   `build_indexes` make the store. Given none (and in `AsyncStore::create`, `open` and `open_read_only` as before), the
-  store makes a pool for itself, 2 threads named `logsquash-io-<n>`, and `AsyncStore::is_my_pool()` is `true`; for a pool
-  that was given, and for a file system of your own (`create_in` and the like), it is `false`.
-  `AsyncStore::get_threadpool()` gives the pool back (`None` for a file system of your own). `GkThreadPool` is
-  re-exported at the crate root.
-- **The pool belongs to the store and ends with it.** The `AsyncStore` is the one strong owner of its pool; `PoolFs`, the
-  files and so the dataframes and cursors hold a weak handle. A dataframe that outlives its `AsyncStore` no longer keeps
-  the pool's threads alive: its file calls fail with `Error::Io` ("the store was dropped").
-  Keep the store as long as you use its frames. (`PoolFs` has no public constructor and no `get_threadpool`.)
+  store makes a pool for itself, 2 threads named `logsquash-io-<n>`, and holds its owner: `get_threadpool()` gives a handle
+  on which `GkThreadPool::is_my_pool()` is `true`; for a pool that was given (give a clone, keep the owner) it is `false`,
+  and `None` for a file system of your own (`create_in` and the like). `GkThreadPool` is re-exported at the crate root.
+- **The pool that a store made ends with the store**, by the thread pool's own ownership (0.3): `PoolFs`, its files and so the
+  dataframes and cursors hold clones, which are not the owner, and the store's drop (the owner's) shuts the pool down at
+  once for every clone. A dataframe that outlives its `AsyncStore` gets `Error::Io` ("task was cancelled") from its file
+  calls, and a read-only one that follows a writer "the store was dropped". Keep the store as long as you use its frames.
+  (`PoolFs` has no public constructor and no `get_threadpool`.)
 - A failed file call reports why: a panic in a call is an `io::Error` ("task panicked"), a call cancelled by a pool that
   was shut down is "task was cancelled" (it was "the I/O worker stopped" for both).
 
@@ -36,7 +36,10 @@ The blocking pool of `PoolFs` is now `adaptif-gatotkaca-threadpool`, and you can
   the thread pool gives every spawning thread a queue lane of its own and a full ring doubles.
 - The pool that a store makes for itself starts its threads when the store is made, not at the first file call. If the
   operating system gives it no thread the constructor returns `Error::Io` (the old pool then ran the calls on the calling
-  thread). Its threads exit when the last handle of the pool is dropped (the store, its dataframes and its files).
+  thread). Its threads exit when the store is dropped (the pool belongs to the store: decision 200).
+- `adaptif-gatotkaca-threadpool` 0.2.0 to **0.3.0**: only the owner of a pool can shut it down, and the owner's drop does.
+  The crate's own `is_my_pool` flag and the weak handle of the pool that the first draft needed are gone: the pool answers
+  `is_my_pool()` itself, and `PoolFs` holds a clone.
 - The minimum Rust version is **1.88** (it was 1.85), the thread pool's; raising it is a minor version bump.
 - Dependencies: `adaptif-gatotkaca-utils` 0.18.1 to 0.19.0 and the new `adaptif-gatotkaca-threadpool` 0.2.0. Utils 0.19
   removed `GkTreiberMpmc` and `FastU64Map`: the scan memos of `query.rs` use a `HashMap` with a hasher that takes the key as
@@ -63,14 +66,42 @@ The blocking pool of `PoolFs` is now `adaptif-gatotkaca-threadpool`, and you can
 - A read-only frame that follows a writer fails with `Error::Io` ("the store was dropped") when its store was dropped, instead
   of answering `len`, `count` and `rows` from its last snapshot; `Store::verify` picks up the writer's commits first;
   `commit_if_full` on a read-only store is `Error::ReadOnly` (as `commit_if_due`); `build_indexes` returns the error of its
-  last directory sync (DESIGN 16.4).
+  last directory sync (DESIGN 16.4). `Words::grow` builds its new head table once (it held two copies while the table doubled).
 - A manifest with a correct checksum but impossible values is `Error::Corrupt`: version 0, a segment file name that is not a
   plain `.seg` name (it was joined to the folder), an epoch or segment number that cannot advance. A corrupt word table
   count cannot wrap on a 32-bit target.
 
+- **Second pass (each reproduced by a failing test first):**
+  - A damaged posting count in an index file (0, or one more) gave an empty list or the first row of the next key; a list must
+    now end exactly where the next one starts (`Error::Corrupt`).
+  - A read-only open took a published length past its chunks on trust (a torn counter page): it reported a huge count of rows
+    that were never written, read as zeros. `Region::refresh` now checks it, for readers and writers.
+  - A writable open: a leftover epoch header with a zero slot count panicked (`remove_other_epochs`); a missing frame counter
+    file lost its pending rows without `pending_files_missing`; the live epoch of an interrupted commit, made again after its
+    files were lost, was not reported either.
+  - A commit that would write a manifest that `Manifest::decode` refuses (an epoch or segment number used up) fails before it
+    writes anything (`Error::Corrupt`), instead of leaving a folder that no store opens.
+  - Dates: `strftime:%s` reads a negative count (it formats one); ISO text with a signed year and `Z` (`-0001-01-01T00:00:00Z`,
+    which formatting writes) is read; a literal `.` before a long field (`%Y.%s`) is not taken for a fraction. `%Z` skips the zone
+    name and takes the text as UTC: documented.
+  - `examples/contention` with zero readers no longer panics.
+  - Known and not fixed: a kill between the row-heap and the cells publish keeps the absent row's row-heap entries as dead bytes
+    (DESIGN 14.8); a hex run already in the dictionary is stored inline, not as an ordinal (a search must encode as the insert
+    did, whatever the dictionary holds at the time); a text format is not checked to fit its column type.
+
+### Changed (breaking: limits)
+
+- A value takes at most **64 MiB** when stored: `push_row` returns `Error::ValueOutOfRange` for a bigger string or blob and
+  stores nothing; a row-heap or word-heap block target above 64 MiB is cut to it. A reader refuses a row-heap block above 128 MiB,
+  one whose size is not the distance to the next block start in the segment's table (the first starts at 0), a segment index
+  or an index file above 1 GiB, with `Error::Corrupt` and before it allocates: a crafted frame that states 4 GiB made the reader
+  reserve it. Folders that hold such a value or block (none is written by default) are no longer readable. A block whose
+  length does not fit 32 bits is an error when written, not a wrapped length.
+
 ### Changed (performance)
 
-- `Frame::search_page` without an order keeps only the rows of the page (memory of the page, not of the matches).
+- `Frame::search_page` without an order keeps only the rows of the page (memory of the page, not of the matches). With an
+  order every match is held (about 50 bytes each): documented on `search_page`, `Page` and in the README.
 - A writable open looks up the stray segment and index files in a hash set (it was quadratic in the number of segments);
   a row with no new word no longer rewrites the pending words counters.
 

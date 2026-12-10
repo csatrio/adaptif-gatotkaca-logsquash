@@ -211,7 +211,12 @@ impl SegmentIndex {
                 .get(8..12)
                 .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
                 .ok_or_else(|| Error::Corrupt("segment index file"))?;
-            let raw = crate::codec::decompress_exact(&bytes[12..], raw_len as u64, "segment index does not decompress")?;
+            let raw = crate::codec::decompress_exact(
+                &bytes[12..],
+                raw_len as u64,
+                crate::codec::MAX_INDEX_RAW_BYTES,
+                "segment index does not decompress",
+            )?;
             return Self::from_vec(raw);
         }
         Self::from_bytes(bytes)
@@ -293,6 +298,19 @@ impl SegmentIndex {
         let mut r = Reader::new(entry(lo));
         let (_, offset, count) = (r.u64()?, usize::try_from(r.u64()?).map_err(|_| Error::Corrupt("posting list"))?, r.u32()? as usize);
         let section = &self.bytes[term.post_offset..term.post_offset + term.post_len];
+        // The lists are appended one after the other in key order, so a list ends where the next one starts (the last, at the
+        // end of the section): its count must read exactly up to there. A damaged count (0, or one more) would otherwise
+        // give a shorter list, or the first row of the next key.
+        let end = if lo + 1 < term.entries {
+            let mut next = Reader::new(entry(lo + 1));
+            let (_, next_offset) = (next.u64()?, next.u64()?);
+            usize::try_from(next_offset).map_err(|_| Error::Corrupt("posting list"))?
+        } else {
+            term.post_len
+        };
+        if count == 0 || offset >= end || end > section.len() {
+            return Err(Error::Corrupt("posting list"));
+        }
         // The index file is checked against its checksum only by `verify`: every varint is at least one byte, so a
         // damaged count above the bytes left must not size the allocation (it could abort the process).
         if count > section.len().saturating_sub(offset) {
@@ -310,6 +328,9 @@ impl SegmentIndex {
                 _ => previous.checked_add(delta).ok_or_else(|| Error::Corrupt("posting list"))?,
             };
             rows.push(previous);
+        }
+        if pos != end {
+            return Err(Error::Corrupt("posting list"));
         }
         Ok(Some(rows))
     }
@@ -440,6 +461,28 @@ mod tests {
 
     fn built(frame: &DataFrame, shared: &Arc<Words>) -> SegmentIndex {
         SegmentIndex::from_vec(frame.with_inner(|i| build_index(&BufferSource::all(i), frame.schema(), shared)).unwrap()).unwrap()
+    }
+
+    /// The count of a list reads exactly up to the start of the next list (or the end of the section): a damaged count that
+    /// is 0, or one more, is `Corrupt`, not an empty list or the first row of the next key (the index is checked against its
+    /// checksum only by `verify`, not by a query).
+    #[test]
+    fn a_damaged_posting_count_is_corrupt_not_a_shorter_or_longer_list() {
+        let shared = shared();
+        let frame = frame(&shared);
+        let bytes = frame.with_inner(|i| build_index(&BufferSource::all(i), frame.schema(), &shared)).unwrap();
+        let term = *SegmentIndex::from_vec(bytes.clone()).unwrap().term(0, KIND_EQUAL).unwrap();
+        let key = u64::from_le_bytes(bytes[term.dir_offset..term.dir_offset + 8].try_into().unwrap());
+        let count_at = term.dir_offset + 16;
+        let original = u32::from_le_bytes(bytes[count_at..count_at + 4].try_into().unwrap());
+        assert_eq!(original, 10);
+        assert_eq!(SegmentIndex::from_vec(bytes.clone()).unwrap().postings(0, KIND_EQUAL, key).unwrap().unwrap().len(), 10);
+        for damaged in [0, original - 1, original + 1, u32::MAX] {
+            let mut changed = bytes.clone();
+            changed[count_at..count_at + 4].copy_from_slice(&damaged.to_le_bytes());
+            let index = SegmentIndex::from_vec(changed).unwrap();
+            assert!(matches!(index.postings(0, KIND_EQUAL, key), Err(Error::Corrupt(_))), "count {damaged}");
+        }
     }
 
     #[test]

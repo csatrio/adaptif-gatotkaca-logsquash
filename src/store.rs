@@ -539,7 +539,7 @@ impl Manifest {
             let optional = |part: Part, bytes: u64| part == Part::NONE || part.within(bytes);
             let places = frames.iter().flat_map(|frame| &frame.segments).filter_map(|segment| segment.place);
             let segments_fit =
-                { places }.all(|place| place.segment.within(pack.segments_bytes) && optional(place.index, pack.indexes_bytes));
+                places.into_iter().all(|place| place.segment.within(pack.segments_bytes) && optional(place.index, pack.indexes_bytes));
             if pack.segments_bytes < magic || pack.indexes_bytes < magic || !segments_fit || !optional(pack.table, pack.indexes_bytes) {
                 return Err(Error::Corrupt("manifest pack range"));
             }
@@ -574,7 +574,8 @@ fn decode_heap_records(records: &[u8], first: u32, committed_words: u32, mut eac
         if xxh3(comp, 0) != checksum {
             return Err(Error::Corrupt("heap block checksum"));
         }
-        let raw = crate::codec::decompress_exact(comp, u64::from(raw_len), "heap block does not decompress")?;
+        let raw =
+            crate::codec::decompress_exact(comp, u64::from(raw_len), crate::codec::MAX_BLOCK_RAW_BYTES, "heap block does not decompress")?;
         let mut pos = 0;
         for _ in 0..words {
             let len = varint::get(&raw, &mut pos)? as usize;
@@ -601,6 +602,8 @@ fn decode_heap_records(records: &[u8], first: u32, committed_words: u32, mut eac
 /// The bytes of `words` as heap blocks, as they are appended to `heap.bin`. It does no I/O. The words are borrowed from
 /// the word store, which takes no lock, so a commit compresses them while rows are pushed (DESIGN.md 14.17).
 fn encode_heap_blocks(words: &[&str], block_bytes: usize, level: i32) -> Result<Vec<u8>> {
+    // a block of more than the cap would be refused by every reader
+    let block_bytes = block_bytes.min(crate::codec::MAX_ENTRY_BYTES);
     let mut out = Vec::new();
     let mut next = 0;
     let mut compressor = Compressor::new(level)?;
@@ -685,9 +688,13 @@ impl Pending {
         words: &Arc<Words>,
         options: &StoreOptions,
         writable: bool,
+        expect_files: bool,
     ) -> Result<(Self, Option<FrameWriter>, bool)> {
+        // A writable open creates a counter file that is not there, with no rows in it: for the epoch that takes the rows
+        // (`expect_files`) every frame has one, so one that is missing was lost, with its rows.
+        let vanished = writable && expect_files && epoch.is_some_and(|epoch| !epoch.has_frame_counters(id));
         let damaged = match Self::open(epoch, id, schema, words, options) {
-            Ok((pending, writer)) => return Ok((pending, writer, false)),
+            Ok((pending, writer)) => return Ok((pending, writer, vanished)),
             Err(Error::Corrupt(_)) => true,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => true,
             Err(e) => return Err(e),
@@ -1150,10 +1157,7 @@ impl<F> Frame<F>, async trait FrameAsync {
         }
         // A store that follows a writer and was dropped can no longer pick up what the writer commits: reading on from the
         // last snapshot would show a stale count as the truth (as `len` says: a zero would look like an empty dataframe).
-        let shared = match self.shared.get() {
-            Some(store) => Some(store.upgrade().ok_or_else(|| Error::Io(std::io::Error::other(crate::fs::STORE_GONE)))?),
-            None => None,
-        };
+        let shared = self.shared.get().map(|store| store.upgrade().ok_or_else(|| Error::Io(std::io::Error::other(crate::fs::STORE_GONE)))).transpose()?;
         let mut tries = 0;
         loop {
             if let Some(shared) = &shared {
@@ -1278,7 +1282,24 @@ impl<F> Frame<F>, async trait FrameAsync {
         Ok(n)
     }
 
-    /// One page of the rows that match `query`, optionally sorted by a fixed-size column (nulls last).
+    /// One page of the rows that match `query`, optionally sorted by a fixed-size column (nulls last). `total` is the number
+    /// of matches in all, whatever the page.
+    ///
+    /// **What a page costs.**
+    /// - *Without `order_by`* the page is a window of the matches in row order: the matches are counted as the segments are
+    ///   searched and only the rows of the window are kept, so the memory is that of the page (`limit` row numbers), not of
+    ///   the matches. Every segment is still searched to the end, since `total` needs every match.
+    /// - *With `order_by`* every match is needed before the first row of the page is known: the sort column of every segment
+    ///   that holds a match is read (its blocks, not the row heap), and the row number and key of each match are in memory at
+    ///   once, about 50 bytes per match (10 million matches take about 500 MB), whatever `offset` and `limit` are. Only the
+    ///   rows up to the end of the page are put in order (a pass that finds the matches already in the order, or in its
+    ///   reverse, as a key that grows with the row number does; otherwise a selection and a sort of that part), so the sort
+    ///   is cheap, the read and the memory are not. Matches that the page cannot reach cost the same as those it can.
+    /// - Ties of the key come in row order, and a null key sorts last in both directions, so the same query on the same
+    ///   rows gives the same page.
+    ///
+    /// For a long result, page through it without an order, or narrow the query (a range on the sort column) first. The
+    /// rows are of the snapshot taken when the call starts.
     pub fn search_page(&self, query: &Query, page: &Page) -> Result<PageResult> {
         let view = aw!(self.view())?;
         let prepared = query::prepare(query, &self.schema, &self.words, &self.tokenizer)?;
@@ -1670,17 +1691,22 @@ fn open_epochs(pdir: &Path, manifest: &Manifest, options: &StoreOptions, words: 
     let next = base.next();
     if next != 0 && base.superseded_by() == 0 {
         let split = (words.word_count(), words.byte_len());
+        let mut recreated = false;
         let live = match open(next, split.0)? {
             Some(live) => Some(live),
-            // deleted by hand: the frozen epoch must not take rows again
-            None if writable => Some(Epoch::create(pdir, id, next, split.0, sizes).map(|(epoch, writer)| (epoch, Some(writer)))?),
+            // deleted by hand or lost: the frozen epoch must not take rows again
+            None if writable => {
+                recreated = true;
+                Some(Epoch::create(pdir, id, next, split.0, sizes).map(|(epoch, writer)| (epoch, Some(writer)))?)
+            }
             None => None,
         };
         if let Some((live, writer)) = live {
             live.load_words(&mut words.writer()?)?;
             // the frozen epoch gets no more words: its writer is not kept
             let epochs = Epochs { committing: Some(base), live: Some(live) };
-            return Ok(OpenedEpochs { epochs, writer, missing: false, split: Some(split) });
+            // the live epoch was made again if its files were gone (a power loss): its rows are lost, and the report says so
+            return Ok(OpenedEpochs { epochs, writer, missing: recreated, split: Some(split) });
         }
     }
     Ok(OpenedEpochs { epochs: Epochs { committing: None, live: Some(base) }, writer: base_writer, ..OpenedEpochs::default() })
@@ -2352,7 +2378,7 @@ impl<F> Store<F>, async trait StoreAsync {
                 segments.push(Arc::new(aw!(fs.open_segment(dir, segment, meta.schema.len(), start, options, home))?));
                 start += segment.rows;
             }
-            let (pending, frame_writer, lost) = Pending::open_recovering(epochs.live.as_ref(), id, &meta.schema, &words, options, writable)?;
+            let (pending, frame_writer, lost) = Pending::open_recovering(epochs.live.as_ref(), id, &meta.schema, &words, options, writable, true)?;
             recovery.pending_files_missing |= lost;
             writer_state.frames.push(frame_writer);
             recovery.pending_rows += pending.rows()?;
@@ -2361,7 +2387,7 @@ impl<F> Store<F>, async trait StoreAsync {
                 // frozen by a commit that a crash interrupted: it takes no more rows, so its writer is only asked for
                 // what the segment is written from
                 let (committing, frozen_writer, lost) =
-                    Pending::open_recovering(epochs.committing.as_ref(), id, &meta.schema, &words, options, writable)?;
+                    Pending::open_recovering(epochs.committing.as_ref(), id, &meta.schema, &words, options, writable, false)?;
                 recovery.pending_files_missing |= lost;
                 committing.freeze(frozen_writer.as_ref());
                 recovery.pending_rows += committing.rows()?;
@@ -2852,8 +2878,13 @@ impl<F: FsBase> Shared<F> {
         // under the writer token no row is pushed, so no word is published between the two
         let words = self.words.word_count();
         let word_bytes = self.words.byte_len_of(words);
-        let next = number + 1;
         let frames = self.frames.load();
+        // The numbers that a manifest holds and `Manifest::decode` accepts: a commit that would write one it refuses leaves
+        // a folder that no store opens. Refused here, before anything is written.
+        let next = number.checked_add(1).filter(|&n| n < u64::MAX).ok_or(Error::Corrupt("epoch numbers are used up"))?;
+        if frames.iter().any(|frame| frame.state.load().next_segment >= u32::MAX - 1) {
+            return Err(Error::Corrupt("segment numbers are used up"));
+        }
         let (live, epoch_writer) = if target.mapped {
             let dir = pending_dir(&self.dir, &target.pending_text);
             let (epoch, epoch_writer) = Epoch::create(&dir, store_id, next, words, self.options.chunk_sizes())?;
@@ -5851,6 +5882,113 @@ mod tests {
         }
     }
 
+    /// A leftover epoch whose header names no counter slots is damaged, not a reason to panic: the open removes it.
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn a_leftover_epoch_header_with_no_slots_does_not_panic_the_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..3).for_each(|id| _ = push(&frame, id));
+        store.commit().unwrap();
+        drop((frame, store));
+        let manifest = read_manifest(dir.path()).unwrap();
+        let mut header = Vec::new();
+        header.extend_from_slice(b"LSQCTR01");
+        header.extend_from_slice(&1u32.to_le_bytes()); // format
+        header.extend_from_slice(&0u32.to_le_bytes()); // slot count: none
+        header.extend_from_slice(&0x0102_0304_0506_0708u64.to_ne_bytes()); // byte order
+        header.resize(4096, 0);
+        let leftover = dir.path().join(format!("{}.hdr", crate::pending::epoch_prefix(manifest.store_id, manifest.epoch - 1)));
+        std::fs::write(&leftover, header).unwrap();
+        let store = Store::open(dir.path(), options()).unwrap();
+        assert_eq!(store.frame("logs").unwrap().len().unwrap(), 3);
+        assert!(!leftover.exists(), "the damaged leftover is removed");
+    }
+
+    /// A pending buffer whose counter file is gone (a power loss) has lost its rows, and the report says so: the writable open
+    /// creates the file again, which is no sign that it was there.
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn a_missing_frame_counter_is_reported_as_lost_pending_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..10).for_each(|id| _ = push(&frame, id));
+        store.commit().unwrap();
+        (10..15).for_each(|id| _ = push(&frame, id));
+        drop((frame, store));
+        let ctr: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().ends_with(".f0.ctr"))
+            .collect();
+        assert_eq!(ctr.len(), 1, "{ctr:?}");
+        std::fs::remove_file(&ctr[0]).unwrap();
+        let store = Store::open(dir.path(), options()).unwrap();
+        assert_eq!(store.frame("logs").unwrap().len().unwrap(), 10, "the pending rows are lost");
+        assert!(store.recovery().pending_files_missing, "{:?}", store.recovery());
+        // and a store that lost nothing reports nothing
+        let again = dir.path().join("again");
+        let store = Store::create(&again, options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        push(&frame, 0);
+        drop((frame, store));
+        assert!(!Store::open(&again, options()).unwrap().recovery().pending_files_missing);
+    }
+
+    /// A commit never writes a manifest that its own decoder refuses: with the numbers used up it fails before it writes
+    /// anything, and the folder still opens.
+    #[test]
+    fn a_commit_refuses_what_would_leave_an_unopenable_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..5).for_each(|id| _ = push(&frame, id));
+        store.commit().unwrap();
+        drop((frame, store));
+        let mut manifest = read_manifest(dir.path()).unwrap();
+        manifest.frames[0].next_segment = u32::MAX - 1;
+        std::fs::write(dir.path().join("manifest"), manifest.encode()).unwrap();
+        let store = Store::open(dir.path(), options()).unwrap();
+        let frame = store.frame("logs").unwrap();
+        push(&frame, 5);
+        assert!(matches!(store.commit(), Err(Error::Corrupt("segment numbers are used up"))));
+        drop((frame, store));
+        let store = Store::open(dir.path(), options()).unwrap();
+        let rows = if cfg!(feature = "mmap") { 6 } else { 5 };
+        assert_eq!(store.frame("logs").unwrap().len().unwrap(), rows, "the failed commit lost nothing: the row is in the mapped buffer");
+    }
+
+    /// The live epoch of a commit that a crash interrupted lost its files (a power loss): the rows pushed after the freeze are
+    /// gone, and the report says so.
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn a_lost_live_epoch_of_an_interrupted_commit_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..10).for_each(|id| _ = push(&frame, id));
+        store.commit().unwrap();
+        (10..15).for_each(|id| _ = push(&frame, id));
+        let _frozen = freeze(&store);
+        (15..18).for_each(|id| _ = push(&frame, id));
+        drop((frame, store));
+        let manifest = read_manifest(dir.path()).unwrap();
+        let prefix = format!("p-{:032x}-{}.words.", manifest.store_id, manifest.epoch + 1);
+        let words: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&prefix)))
+            .collect();
+        assert!(!words.is_empty(), "{words:?}");
+        words.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+        let store = Store::open(dir.path(), options()).unwrap();
+        assert_eq!(store.recovery(), RecoveryReport { pending_rows: 5, pending_files_missing: true });
+        assert_eq!(store.frame("logs").unwrap().len().unwrap(), 15);
+    }
+
     /// A manifest with a correct checksum but impossible values is `Corrupt` when it is decoded: no format 0, no segment
     /// name that leaves the folder, no epoch or segment number that cannot advance.
     #[test]
@@ -7737,13 +7875,18 @@ mod tests {
         }
     }
 
-    /// A store that is given a pool runs on it, shares it with the program and does not own it: `is_my_pool` is `false`.
+    /// Whether the store holds the owner of its pool: the pool's own answer (`GkThreadPool::is_my_pool`).
+    fn owns_pool<F: AsyncFileSystem>(store: &AsyncStore<F>) -> bool {
+        store.get_threadpool().is_some_and(GkThreadPool::is_my_pool)
+    }
+
+    /// A store that is given a pool (a clone) runs on it, shares it with the program and does not own it.
     #[test]
     fn an_async_store_given_a_pool_runs_on_it() {
         let dir = tempfile::tempdir().unwrap();
         let pool = GkThreadPool::new(3);
         let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
-        assert!(!store.is_my_pool());
+        assert!(!owns_pool(&store));
         assert_eq!(store.get_threadpool().unwrap().stats().threads, 3);
         // the store works on it, and the program can spawn on it too
         block_on(store.create_frame("logs", schema())).0.unwrap();
@@ -7751,26 +7894,27 @@ mod tests {
         drop(store);
         // the other ways in with a pool of the program's: the builder's other methods, and a file system of the caller's
         let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).open(dir.path(), options())).0.unwrap();
-        assert!(!store.is_my_pool());
+        assert!(!owns_pool(&store));
         drop(store);
         let reader = block_on(AsyncStore::builder().thread_pool(pool.clone()).open_read_only(dir.path(), options())).0.unwrap();
-        assert!(!reader.is_my_pool());
+        assert!(!owns_pool(&reader));
         drop(reader);
         block_on(AsyncStore::builder().thread_pool(pool.clone()).build_indexes(dir.path(), options())).0.unwrap();
         // a file system of the caller's runs on whatever its caller keeps: the store holds no pool for it
-        let owner = Arc::new(pool);
-        let store = block_on(AsyncStore::open_in(PoolFs::new(&owner), dir.path(), options())).0.unwrap();
-        assert!(!store.is_my_pool());
+        let store = block_on(AsyncStore::open_in(PoolFs::new(&pool), dir.path(), options())).0.unwrap();
+        assert!(!owns_pool(&store));
         assert!(store.get_threadpool().is_none());
+        // the program's owner is the one that can shut it down
+        drop(store);
+        assert!(pool.is_my_pool() && pool.shutdown_timeout(std::time::Duration::from_secs(30)));
     }
 
-    /// A store that is given none makes its own pool, which belongs to the store alone: when the store is dropped the
-    /// pool goes, and what outlived the store (a dataframe) gets an error from its file calls instead of keeping the pool.
+    /// A store that is given none makes its own pool and holds its owner.
     #[test]
     fn an_async_store_without_a_pool_makes_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let store = block_on(AsyncStore::create(dir.path(), options())).0.unwrap();
-        assert!(store.is_my_pool());
+        assert!(owns_pool(&store));
         assert_eq!(store.get_threadpool().unwrap().stats().threads, 2);
         let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
         (0..5).for_each(|id| _ = push(&frame, id));
@@ -7778,10 +7922,10 @@ mod tests {
         drop((frame, store));
         for builder in [AsyncStore::builder(), AsyncStore::builder().clone()] {
             let reader = block_on(builder.open_read_only(dir.path(), options())).0.unwrap();
-            assert!(reader.is_my_pool());
+            assert!(owns_pool(&reader));
             assert_eq!(block_on(block_on(reader.frame("logs")).0.unwrap().len()).0.unwrap(), 5);
         }
-        assert!(block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap().is_my_pool());
+        assert!(owns_pool(&block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap()));
         // each store made its own: shutting one down leaves the other working
         let (first, second) = (
             block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap(),
@@ -7791,39 +7935,61 @@ mod tests {
         assert_eq!(block_on(block_on(second.frame("logs")).0.unwrap().row(0)).0.unwrap()[0], OwnedValue::U64(0));
     }
 
-    /// The pool is at most as old as the store: a dataframe that outlives its `AsyncStore` cannot use, or keep alive, the
-    /// pool of the store. Its file calls fail with an I/O error that says why, and the pool's threads are gone.
+    /// The pool that a store made ends with the store, whatever is left of its dataframes: the owner's drop shuts it down
+    /// for every clone, and a file call of a dataframe that outlived the store is cancelled. A pool that the program gave
+    /// goes on working: the store held a clone, and the program holds the owner.
     #[test]
-    fn a_pool_does_not_outlive_its_store() {
+    fn a_pool_that_a_store_made_ends_with_the_store() {
         let dir = tempfile::tempdir().unwrap();
+        // sealed: a reader follows nobody, so a read goes straight to the file calls
         let writer = Store::create(dir.path(), options()).unwrap();
         let logs = writer.create_frame("logs", schema()).unwrap();
         (0..5).for_each(|id| _ = push(&logs, id));
-        writer.commit().unwrap();
+        writer.seal().unwrap();
         drop((logs, writer));
-        // the program's own handle to a pool it shares with the store
         let program_pool = GkThreadPool::new(2);
         for given in [None, Some(program_pool.clone())] {
             let builder = given.map_or_else(AsyncStore::builder, |pool| AsyncStore::builder().thread_pool(pool));
             // a fresh reader: the first row's block is not cached, so the read needs a file call
             let reader = block_on(builder.open_read_only(dir.path(), options())).0.unwrap();
             let frame = block_on(reader.frame("logs")).0.unwrap();
-            let own = reader.is_my_pool();
-            let weak_pool = reader.pool.as_ref().map(Arc::downgrade).unwrap();
-            assert_eq!(Arc::strong_count(reader.pool.as_ref().unwrap()), 1, "the store holds the one strong handle");
+            let (own, observer) = (owns_pool(&reader), reader.get_threadpool().unwrap().clone());
             drop(reader);
-            assert!(weak_pool.upgrade().is_none(), "own pool: {own}: the pool went with the store, the frame is left");
-            let error = block_on(frame.row(0)).0.unwrap_err();
-            assert!(matches!(&error, Error::Io(_)) && error.to_string().contains(crate::fs::STORE_GONE), "{error}");
-            // also a read that needs no file: with the pending rows mapped the reader follows a writer, and no store is left
-            // to pick up its commits (without the feature it follows nobody and answers from its snapshot)
-            if cfg!(feature = "mmap") {
-                let error = block_on(frame.len()).0.unwrap_err();
+            if own {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while observer.stats().threads != 0 {
+                    assert!(std::time::Instant::now() < deadline, "the pool of a dropped store kept its threads");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let error = block_on(frame.row(0)).0.unwrap_err();
+                assert!(matches!(&error, Error::Io(_)) && error.to_string().contains("cancelled"), "{error}");
+            } else {
+                assert_eq!(block_on(frame.row(0)).0.unwrap()[0], OwnedValue::U64(0), "a given pool keeps working");
+            }
+        }
+        assert_eq!(block_on(program_pool.spawn(|| 9)).0.unwrap(), 9);
+    }
+
+    /// A dataframe of a read-only store that follows a writer cannot pick up the writer's commits once its store is dropped:
+    /// its reads fail (with the pool of the store, or without), not answer from the last snapshot.
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn a_following_dataframe_fails_when_its_store_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Store::create(dir.path(), options()).unwrap();
+        let logs = writer.create_frame("logs", schema()).unwrap();
+        (0..5).for_each(|id| _ = push(&logs, id));
+        writer.commit().unwrap();
+        for given in [None, Some(GkThreadPool::new(2))] {
+            let builder = given.map_or_else(AsyncStore::builder, |pool| AsyncStore::builder().thread_pool(pool));
+            let reader = block_on(builder.open_read_only(dir.path(), options())).0.unwrap();
+            let frame = block_on(reader.frame("logs")).0.unwrap();
+            drop(reader);
+            for error in [block_on(frame.len()).0.unwrap_err(), block_on(frame.row(0)).0.unwrap_err()] {
                 assert!(matches!(&error, Error::Io(_)) && error.to_string().contains(crate::fs::STORE_GONE), "{error}");
             }
         }
-        // the pool that the program shared goes on working for the program
-        assert_eq!(block_on(program_pool.spawn(|| 9)).0.unwrap(), 9);
+        drop((logs, writer));
     }
 
     /// A commit whose future is dropped while it writes left nobody to finish it or to undo it: the store keeps its

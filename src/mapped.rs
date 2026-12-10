@@ -315,6 +315,13 @@ pub(crate) fn chunk_path(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The published length `len` if the mapped `chunks` hold every byte of it, else `Corrupt`. A counter page that was damaged
+/// (a torn page after a power loss) can name a length past the chunks, and a reader that took it would read rows that were
+/// never written. The writer's mapped chunks always cover what it published, and a reader loads the count after the length.
+fn covered(chunks: &[Arc<Chunk>], len: u64) -> Result<u64> {
+    if chunks.last().map_or(len == 0, |last| len <= last.end()) { Ok(len) } else { Err(Error::Corrupt("published length past its chunks")) }
+}
+
 static NEXT_REGION: AtomicU64 = AtomicU64::new(1);
 
 impl Region {
@@ -381,7 +388,7 @@ impl Region {
         let count = usize::try_from(self.counters.load(self.chunks_slot)).map_err(|_| Error::Corrupt("chunk count"))?;
         let current = self.chunks.load();
         if current.len() >= count {
-            return Ok(len);
+            return covered(&current, len);
         }
         let mut chunks: Vec<Arc<Chunk>> = current.to_vec();
         while chunks.len() < count {
@@ -409,12 +416,13 @@ impl Region {
             chunks.push(Arc::new(chunk));
         }
         if chunks.len() == current.len() {
-            return Ok(len);
+            return covered(&current, len);
         }
         // Another thread may have mapped the same chunks meanwhile: the longer list stays, and the maps of the loser
         // are dropped. Both lists are maps of the same files in the same order, so either serves every reader.
+        let covers = covered(&chunks, len);
         self.chunks.keep_longer(Arc::new(chunks));
-        Ok(len)
+        covers
     }
 
     fn map_chunk(&self, index: usize) -> Result<Chunk> {

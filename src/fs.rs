@@ -29,7 +29,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 /// How [`FileSystem::open`] opens a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,45 +387,38 @@ pub(crate) fn own_pool() -> io::Result<GkThreadPool> {
 /// Runs `job` on `pool` and returns its result. A job that got no answer (it panicked, which no call of `std::fs` is
 /// expected to do, or the pool was cancelled) is an I/O error that carries the reason, like any other.
 ///
-/// The job is **mandatory** on the pool: a call that was started and whose future was then dropped still runs, also if
-/// the last handle of the pool is dropped before a worker takes it (a write or a sync must not be lost to that).
-/// Nothing is submitted before the first poll, since this is an `async fn`.
-///
-/// `pool` is the non-owning handle that [`PoolFs`] and [`PoolFile`] keep: the store owns the pool and they only borrow it
-/// for the moment of the submission. If the store is gone, the call fails with [`STORE_GONE`] and nothing runs. The
-/// strong handle made for the submission is dropped before the wait, so a call in flight never keeps the pool alive.
-async fn run<T: Send + 'static>(pool: &Weak<GkThreadPool>, job: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
-    let handle = {
-        let pool = pool.upgrade().ok_or_else(|| io::Error::other(STORE_GONE))?;
-        pool.spawn_mandatory(job)
-    };
-    handle.await.map_err(io::Error::other)?
+/// The job is **mandatory** on the pool: a call that was started and whose future was then dropped still runs, also if the
+/// pool is shut down before a worker takes it (a write or a sync must not be lost to that). A call made after the shutdown
+/// began (the store that owned the pool was dropped) is cancelled: "task was cancelled". Nothing is submitted before the
+/// first poll, since this is an `async fn`.
+async fn run<T: Send + 'static>(pool: &GkThreadPool, job: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    pool.spawn_mandatory(job).await.map_err(io::Error::other)?
 }
 
-/// The error of a read or a file call whose store was dropped: a frame of a store that follows a writer cannot pick up its
-/// commits any more, and the pool of file calls belongs to the store and ends with it.
+/// The error of a read whose store was dropped: a frame of a store that follows a writer cannot pick up its commits any
+/// more (the file calls of a frame whose store owned the pool say "task was cancelled" instead).
 pub(crate) const STORE_GONE: &str = "the store was dropped";
 
 /// The file system of the operating system for asynchronous code: each call runs the same `std::fs` call as [`StdFs`]
 /// on a [`GkThreadPool`] of blocking threads and returns a future of its result. It needs no async runtime and works
 /// with any.
 ///
-/// - A `PoolFs` **does not own its pool**. The pool belongs to the [`AsyncStore`](crate::AsyncStore) that was built on it
-///   (`AsyncStore::builder()`, [`AsyncStore::is_my_pool`](crate::AsyncStore::is_my_pool)), and a `PoolFs` is made by the
-///   store, which gives it a weak handle: it can be named in `AsyncStore<PoolFs>` but not constructed.
-/// - The lifetime of the pool is at most that of the store. A clone of a `PoolFs`, each file it opened and so each
-///   dataframe, cursor and segment of the store use the same weak handle. When the `AsyncStore` is dropped, the pool
-///   goes (the threads of a pool that this crate made exit after the calls already started; a pool the program shares
-///   lives on through its own handles), and a call made afterwards, for instance by a dataframe that outlived its store,
-///   fails with an [`io::Error`] that says the store was dropped. Nothing keeps the pool alive past the store.
+/// - A `PoolFs` **is never the owner of its pool**: it holds a clone of the handle (`GkThreadPool::is_my_pool` is `false`
+///   on it), and a clone cannot shut the pool down. It is made by the [`AsyncStore`](crate::AsyncStore), which holds the
+///   handle that it was given or made (`AsyncStore::builder()`), so a `PoolFs` can be named in `AsyncStore<PoolFs>` but not
+///   constructed.
+/// - When the pool was made by the store, **the pool ends with the store**: the store holds its owner, and the owner's drop
+///   shuts the pool down at once for every clone. A dataframe, a cursor or a file that outlived the store then gets
+///   "task was cancelled" from its file calls (a call that was already started still runs). A pool the program gave
+///   lives on as long as the program keeps its owner.
 /// - The futures are `Send`. A call starts when its future is first polled. Dropping the future after that does not
 ///   stop the call: it still runs (also at the shutdown of the pool), and its result is dropped.
 /// - The calls wait in the queue of the pool with the rest of its work, so a pool that is shared with long-running
 ///   blocking work delays them.
 #[derive(Clone, Debug)]
 pub struct PoolFs {
-    /// Not an owner: the [`AsyncStore`](crate::AsyncStore) holds the `Arc`.
-    pool: Weak<GkThreadPool>,
+    /// A clone, never the owner.
+    pool: GkThreadPool,
 }
 
 /// An open file of [`PoolFs`]. The file closes when this is dropped and the calls already started on it are done.
@@ -433,13 +426,13 @@ pub struct PoolFs {
 pub struct PoolFile {
     /// Shared with the jobs that run on the file.
     file: Arc<StdFile>,
-    pool: Weak<GkThreadPool>,
+    pool: GkThreadPool,
 }
 
 impl PoolFs {
-    /// A file system that runs its calls on `pool` for as long as the holder of the `Arc` keeps it, and no longer.
-    pub(crate) fn new(pool: &Arc<GkThreadPool>) -> Self {
-        Self { pool: Arc::downgrade(pool) }
+    /// A file system that runs its calls on `pool`: it keeps a clone, which is not the owner whatever `pool` is.
+    pub(crate) fn new(pool: &GkThreadPool) -> Self {
+        Self { pool: pool.clone() }
     }
 }
 
@@ -828,24 +821,32 @@ pub(crate) mod tests {
         assert_eq!(block_on(fs.clone().read(&path)).0.unwrap(), b"x");
     }
 
-    /// The pool belongs to the store and ends with it: a `PoolFs` and its files hold no strong handle.
+    /// A `PoolFs` and its files hold clones, which are not the owner: the pool ends with its owner, whatever is left of them.
+    /// A call made after that is cancelled, and nothing of it runs.
     #[test]
-    fn pool_fs_does_not_keep_its_pool_alive() {
+    fn pool_fs_ends_with_the_owner_of_its_pool() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a");
-        let owner = Arc::new(GkThreadPool::new(1));
+        let owner = GkThreadPool::new(1);
         let fs = PoolFs::new(&owner);
+        assert!(owner.is_my_pool() && !fs.pool.is_my_pool(), "the file system holds a clone");
         let file = block_on(fs.open(&path, OpenMode::CreateNew)).0.unwrap();
         block_on(file.write_all_at(0, b"abc".to_vec())).0.unwrap();
-        let (fs_clone, weak) = (fs.clone(), Arc::downgrade(&owner));
-        assert_eq!(Arc::strong_count(&owner), 1, "the file system and the file hold the pool weakly");
+        // a clone cannot shut the pool down: it does nothing and says so
+        assert!(!fs.pool.shutdown_timeout(std::time::Duration::from_millis(10)));
+        assert_eq!(block_on(fs.read(&path)).0.unwrap(), b"abc");
+        let fs_clone = fs.clone();
         drop(owner);
-        assert!(weak.upgrade().is_none(), "the pool went with its owner, though a file system and a file are left");
-        // what is left fails with an error that names the cause, whichever call it makes, and runs nothing
+        // the owner's drop begins the shutdown for every handle; a call is cancelled once the last worker is gone
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while fs.pool.stats().threads != 0 {
+            assert!(std::time::Instant::now() < deadline, "the pool kept its threads after its owner went");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let gone = block_on(fs_clone.read(&path)).0.unwrap_err();
-        assert!(gone.to_string().contains(STORE_GONE), "{gone}");
-        assert!(block_on(file.read_exact_at(0, vec![0; 3])).0.unwrap_err().to_string().contains(STORE_GONE));
-        assert!(block_on(file.sync_all()).0.unwrap_err().to_string().contains(STORE_GONE));
+        assert!(gone.to_string().contains("cancelled"), "{gone}");
+        assert!(block_on(file.read_exact_at(0, vec![0; 3])).0.unwrap_err().to_string().contains("cancelled"));
+        assert!(block_on(file.sync_all()).0.unwrap_err().to_string().contains("cancelled"));
         assert_eq!(StdFs.read(&path).unwrap(), b"abc");
     }
 
@@ -860,35 +861,32 @@ pub(crate) mod tests {
     #[test]
     fn a_call_that_got_no_answer_is_an_io_error_with_its_reason() {
         let pool = GkThreadPool::new(1);
-        let owner = Arc::new(pool);
-        let pool = Arc::downgrade(&owner);
         let panicked = block_on(run::<()>(&pool, || panic!("a call that panics (expected in this test)"))).0.unwrap_err();
         assert_eq!(panicked.kind(), io::ErrorKind::Other);
         assert!(panicked.to_string().contains("panicked"), "{panicked}");
         // the worker goes on
         assert_eq!(block_on(run(&pool, || Ok(7))).0.unwrap(), 7);
         // a pool that was shut down cancels what it is given afterwards: the error says so
-        assert!(owner.shutdown_timeout(std::time::Duration::from_secs(30)));
+        assert!(pool.shutdown_timeout(std::time::Duration::from_secs(30)));
         let cancelled = block_on(run(&pool, || Ok(8))).0.unwrap_err();
         assert!(cancelled.to_string().contains("cancelled"), "{cancelled}");
     }
 
     #[test]
-    fn a_started_call_runs_when_the_last_handle_of_the_pool_goes() {
+    fn a_started_call_runs_when_the_owner_of_the_pool_goes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a");
         let pool = GkThreadPool::new(1);
-        let owner = Arc::new(pool.clone());
-        let fs = PoolFs::new(&owner);
+        let fs = PoolFs::new(&pool);
         let file = block_on(fs.open(&path, OpenMode::CreateNew)).0.unwrap();
         let release = block(&pool);
         let mut write = Box::pin(file.write_all_at(0, b"kept".to_vec()));
         assert!(write.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-        // the future, the file, the file system and the pool: nothing is left that could wait for the call
+        // the future, the file, the file system and the owner of the pool (its drop begins the shutdown): nothing is left
+        // that could wait for the call, and the call, queued as mandatory, still runs
         drop(write);
         drop(file);
         drop(fs);
-        drop(owner);
         drop(pool);
         release.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

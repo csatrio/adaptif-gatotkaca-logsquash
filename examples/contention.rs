@@ -215,8 +215,8 @@ fn main() {
             "{:>7} {:>12} {:>14} {:>14} {:>12} {:>8}",
             readers,
             per_second(outcome.reads.iter().sum()),
-            per_second(*outcome.reads.iter().min().unwrap()),
-            per_second(*outcome.reads.iter().max().unwrap()),
+            per_second(outcome.reads.iter().copied().min().unwrap_or(0)),
+            per_second(outcome.reads.iter().copied().max().unwrap_or(0)),
             per_second(outcome.pushes),
             outcome.commits
         );

@@ -230,6 +230,12 @@ for row in frame.search(&q)? { let row = row?; /* lazy row ids */ }
 let page = frame.search_page(&q, &Page { order_by: None, offset: 100, limit: 50 })?; // page.total, page.rows
 ```
 
+A page without `order_by` is a window of the matches in row order and costs memory for the page only. A page **with**
+`order_by` reads the sort column of every segment that holds a match and keeps a row number and a key for every match in
+memory (about 50 bytes each: 10 million matches take about 500 MB), whatever `offset` and `limit` are; only the rows up to the end
+of the page are put in order. Ties come in row order and nulls last. For a long result, page without an order or narrow the
+query first.
+
 Filters are AND-combined; an empty query matches every row. Search works on symbols: a UUID or a long base64/hex run
 is not a word. Find those with `equals`. Words are runs of letters and digits, so `connection_refused` is two words.
 `Store::words_with_prefix(prefix, limit)` and `lookup_word` serve autocomplete from the sealed word table.
@@ -276,19 +282,20 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
 - **No runtime is needed, and any works.** File calls run on a `GkThreadPool` of blocking threads
   (`adaptif-gatotkaca-threadpool`); the futures are `Send`. A store opened without a file system (`AsyncStore::create`
   and the like) makes a pool of its own, 2 threads named `logsquash-io-<n>` (they exit when the store is dropped).
-- **The pool belongs to the store, and ends with it.** Keep the `AsyncStore` alive as long as you use its dataframes: a
-  frame, a cursor or a file holds no strong handle on the pool, so after the `AsyncStore` is dropped their file calls
-  fail with an `Error::Io` ("the store was dropped"). A pool you gave lives on through your
-  own handles, but the store no longer uses it.
+- **The pool that the store made ends with the store.** The store holds its owner (`GkThreadPool::is_my_pool` is `true` on
+  it), and the owner's drop shuts the pool down for every clone: keep the `AsyncStore` alive as long as you use its
+  dataframes, or their file calls fail with `Error::Io` ("task was cancelled"). A read-only store that follows a writer fails
+  with "the store was dropped" at once. A pool you gave lives on while you keep its owner.
 - **`push_row` is synchronous.** It touches no file of the store's file system. It can block for milliseconds when the
   mapped pending buffer needs a new chunk file; a program with many async producers uses
   [the ingest writer](#the-ingest-writer).
 - **A call is CPU-bound between its awaits.** Compressing a commit and evaluating a query run on the task that awaits
   them; only the file calls go to the pool. Give a commit a task of its own, as a blocking program gives it a thread.
-- **Share the pool, or let the store make its own.** A `GkThreadPool` is a handle: keep a clone and the program's other
-  blocking work runs on the same threads. Give it to the store with
-  `AsyncStore::builder().thread_pool(pool.clone()).open(path, options)`. `AsyncStore::open(path, options)` and the other
-  constructors without a builder make a pool for the store instead (2 threads), and `store.is_my_pool()` tells which. A
+- **Share the pool, or let the store make its own.** A `GkThreadPool` is a handle: the program's other blocking work
+  runs on the same threads. Keep the owner (what `GkThreadPool::builder()...build()` returned) and give the store a **clone**:
+  `AsyncStore::builder().thread_pool(pool.clone()).open(path, options)`; only the owner can shut the pool down, and a clone
+  cannot. `AsyncStore::open(path, options)` and the other constructors without a builder make a pool for the store instead
+  (2 threads), and `store.get_threadpool()` hands back a handle on which `is_my_pool()` tells which. A
   pool of your own is made with `GkThreadPool::builder().core_threads(2).max_threads(16).build()?`. `store.get_threadpool()`
   gives the pool back (`None` for a store made with a file system of your own). File calls wait behind whatever else a shared pool runs, so size it for both. A thread that awaits a
   file call keeps a queue lane of the pool until it ends (the pool's README says what that costs).
@@ -619,11 +626,18 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   a POSIX record lock on one byte of the `lock` file, taken the way SQLite locks a database for writing (0.4.0); on
   Windows it is `LockFileEx` on the whole file. Writers of 0.2.2 and of 0.4.0 exclude each other. Versions up to 0.2.1
   used `flock`, which does not see either: stop those writers before upgrading. A `Frame` whose `Store` was dropped
-  can no longer write (`Error::ReadOnly`).
+  can no longer write (`Error::ReadOnly`), and a `Frame` of a read-only store that follows a writer, or of an `AsyncStore`,
+  can no longer read (`Error::Io`, "the store was dropped"): keep the store as long as you use its dataframes.
 - `seal` does not make `push_row` wait (0.4.0): from the moment a seal starts, pushes fail with `Error::ReadOnly`. If
   the seal fails, the store is writable again and no row is lost. Stop your producers before you seal, or treat
   `ReadOnly` during a seal as "this row goes to the next folder".
 - Local file systems only (or tmpfs): not NFS or other network file systems, for the folder and the `pending_dir`.
+- **A value takes at most 64 MiB** (a string as it is stored, or a blob): `push_row` fails with `Error::ValueOutOfRange` for a
+  bigger one and stores nothing, and a block target size (`row_heap_block_bytes`, the heap block size) above 64 MiB is cut
+  to it. A reader refuses (`Error::Corrupt`) a row-heap block of more than 128 MiB or whose size disagrees with the
+  segment's block table, and an index of more than 1 GiB, before it allocates anything: a damaged or crafted file cannot
+  make it reserve 4 GiB. Folders written before this with a value or a block target above the limit cannot be read; none of
+  the defaults comes near it.
 - The dictionary is bounded (64 MiB, about 2 million words). When full, `push_row` fails with `Error::DictionaryFull`
   and no row is half-written: seal this folder and create a new one.
 - A range on a `TimestampTz` column is by instant: a row at an end of the range is in it whatever its offset. `equals`

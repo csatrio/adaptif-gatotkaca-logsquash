@@ -311,7 +311,9 @@ impl Words {
         let link = (seq & 1) as usize;
         // These links were those of table `seq - 2`. A reader that still walks it is not harmed: a hit compares the
         // text, a miss is checked against the current table (lookup_from), and every link names an older word.
-        let mut heads = vec![0u32; size];
+        // Built as atomics at once (not as `u32`s that are converted): one allocation, not two live together while the table
+        // doubles. Nobody sees this table before `self.table.store` below, so its stores need no ordering of their own.
+        let heads: Box<[AtomicU32]> = (0..size).map(|_| AtomicU32::new(0)).collect();
         let mut ordinal = 0u32;
         'buckets: for bucket in &self.buckets {
             let Some(bucket) = bucket.get() else { break };
@@ -321,13 +323,13 @@ impl Words {
                 }
                 let Some(text) = slot.text.get() else { break 'buckets };
                 // oldest first, so each chain goes from newer to older words, as the chains of inserts do
-                let head = &mut heads[xxh3(text.as_bytes(), 0) as usize & (size - 1)];
-                slot.next[link].store(*head, Release);
+                let head = &heads[xxh3(text.as_bytes(), 0) as usize & (size - 1)];
+                slot.next[link].store(head.load(Relaxed), Release);
                 ordinal += 1;
-                *head = ordinal;
+                head.store(ordinal, Relaxed);
             }
         }
-        self.table.store(Table { heads: heads.into_iter().map(AtomicU32::new).collect(), seq });
+        self.table.store(Table { heads, seq });
         // only the writer stores the table, so this is the one just stored
         self.table.load()
     }

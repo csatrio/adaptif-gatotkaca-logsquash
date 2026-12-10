@@ -97,6 +97,10 @@ impl Epoch {
         match *self {}
     }
 
+    pub(crate) fn has_frame_counters(&self, _: usize) -> bool {
+        match *self {}
+    }
+
     pub(crate) fn remove_frame_files(&self, _: usize) -> Result<()> {
         match *self {}
     }

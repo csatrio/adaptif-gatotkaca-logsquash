@@ -22,13 +22,29 @@ impl Compressor {
     }
 }
 
+/// The largest value (a string as it is stored, or a blob with its length) that a row takes. A bigger one is refused when the
+/// row is pushed, so that no block of the row heap exceeds [`MAX_BLOCK_RAW_BYTES`]. Also the largest target size of a block.
+pub(crate) const MAX_ENTRY_BYTES: usize = 64 << 20;
+
+/// The largest raw size of a block of the row heap, of a segment or of the word heap: a block closes once it has reached its
+/// target size (at most [`MAX_ENTRY_BYTES`]) and holds at most one entry beyond it. A reader refuses a block that states more,
+/// so that a crafted file cannot make it reserve gigabytes.
+pub(crate) const MAX_BLOCK_RAW_BYTES: u64 = 2 * MAX_ENTRY_BYTES as u64;
+
+/// The largest raw size of an index (the segment index of a footer, or an index file): far above any real one, and a quarter of
+/// what the 32-bit length of the formats could state.
+pub(crate) const MAX_INDEX_RAW_BYTES: u64 = 1 << 30;
+
 /// Decompresses the zstd frame `comp`, whose content is `raw_len` bytes as a file says, or fails with
-/// `Error::Corrupt(what)`.
+/// `Error::Corrupt(what)`. A `raw_len` above `max_raw` fails the same way.
 ///
 /// `raw_len` comes from a header that no checksum may cover, and zstd allocates it before it decompresses: so it is
-/// compared first with the size the frame states (every frame the crate writes states it), and a damaged length fails
-/// without the allocation, which could abort the process.
-pub(crate) fn decompress_exact(comp: &[u8], raw_len: u64, what: &'static str) -> Result<Vec<u8>> {
+/// compared first with the cap and with the size the frame states (every frame the crate writes states it), and a
+/// damaged length fails without the allocation, which could abort the process.
+pub(crate) fn decompress_exact(comp: &[u8], raw_len: u64, max_raw: u64, what: &'static str) -> Result<Vec<u8>> {
+    if raw_len > max_raw {
+        return Err(Error::Corrupt(what));
+    }
     match zstd::zstd_safe::get_frame_content_size(comp) {
         Ok(Some(stated)) if stated == raw_len => {}
         _ => return Err(Error::Corrupt(what)),
@@ -132,17 +148,26 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "zstd is foreign code")]
+    fn a_raw_length_above_the_cap_is_refused() {
+        let raw = vec![7u8; 1000];
+        let comp = Compressor::new(3).unwrap().compress(&raw).unwrap();
+        assert_eq!(decompress_exact(&comp, 1000, 1000, "x").unwrap(), raw);
+        assert!(matches!(decompress_exact(&comp, 1000, 999, "x"), Err(Error::Corrupt("x"))));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "zstd is foreign code")]
     fn a_damaged_raw_length_is_corrupt_before_any_allocation() {
         let raw: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
         let comp = Compressor::new(3).unwrap().compress(&raw).unwrap();
-        assert_eq!(decompress_exact(&comp, raw.len() as u64, "x").unwrap(), raw);
+        assert_eq!(decompress_exact(&comp, raw.len() as u64, 1 << 20, "x").unwrap(), raw);
         // a high bit flipped in a header no checksum covers: would ask zstd for 4 GiB
         for wrong in [raw.len() as u64 | 0x8000_0000, raw.len() as u64 - 1, raw.len() as u64 + 1, 0, u64::MAX] {
-            assert!(matches!(decompress_exact(&comp, wrong, "x"), Err(Error::Corrupt("x"))), "{wrong}");
+            assert!(matches!(decompress_exact(&comp, wrong, u64::MAX, "x"), Err(Error::Corrupt("x"))), "{wrong}");
         }
-        assert!(matches!(decompress_exact(b"not zstd", 8, "x"), Err(Error::Corrupt("x"))));
+        assert!(matches!(decompress_exact(b"not zstd", 8, 1 << 20, "x"), Err(Error::Corrupt("x"))));
         let empty = Compressor::new(3).unwrap().compress(&[]).unwrap();
-        assert_eq!(decompress_exact(&empty, 0, "x").unwrap(), Vec::<u8>::new());
+        assert_eq!(decompress_exact(&empty, 0, 1 << 20, "x").unwrap(), Vec::<u8>::new());
     }
 
     #[test]

@@ -17,6 +17,6 @@ if [[ "$found" != "$expected" ]]; then
     echo "${found:-(no file)}"
     echo "It must be in exactly src/filebytes.rs and src/mapped.rs (AGENTS.md, \"Rules\"). Each of them"
     echo "states the rules that make its unsafe code sound; unsafe code anywhere else has no such rules. Move the"
-    echo "code into one of the three, or get the rule changed first (it is a decision: DESIGN.md section 8)."
+    echo "code into one of the two, or get the rule changed first (it is a decision: DESIGN.md section 8)."
     exit 1
 fi

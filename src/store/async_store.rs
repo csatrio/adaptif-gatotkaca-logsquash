@@ -56,21 +56,19 @@ use std::sync::Arc;
 pub struct AsyncStore<F: AsyncFileSystem = PoolFs> {
     /// Visible to the parent module for its tests.
     pub(super) store: Store<F>,
-    /// The pool that runs the file calls, **owned here and nowhere else**: the file system (`PoolFs`) and every file, dataframe
-    /// and cursor of the store hold a weak handle, so the pool lives exactly as long as this handle. Declared after `store`
-    /// so that the store is dropped first, while its pool is still there. `None` for a file system of the caller's
-    /// (`create_in` and the like), which brings whatever runs its calls.
-    pub(super) pool: Option<Arc<GkThreadPool>>,
-    /// Whether this crate made the pool of the file calls, because the builder was given none. Set when the store is
-    /// made and never changed. `false` for a pool that was given, and for a file system of your own (`create_in` and
-    /// the like).
-    is_my_pool: bool,
+    /// The handle of the pool that runs the file calls. The file system (`PoolFs`) holds a clone, never the owner. When the
+    /// store made the pool this is its owner (`GkThreadPool::is_my_pool`), and dropping the store shuts the pool down at
+    /// once for every clone. Declared after `store` so that the store is dropped first, while its pool is still there.
+    /// `None` for a file system of the caller's (`create_in` and the like), which brings whatever runs its calls.
+    pub(super) pool: Option<GkThreadPool>,
 }
 
 /// How an [`AsyncStore`] gets the pool that runs its file calls: made by [`AsyncStore::builder`], then
 /// [`thread_pool`](Self::thread_pool) to give one, and `create`, `open`, `open_read_only` or `build_indexes` to make the
 /// store. With none given the store makes a pool for itself (2 threads named `logsquash-io-<n>`, which exit when the store is
-/// dropped, after the calls already started). The pool belongs to the store and ends with it.
+/// dropped, after the calls already started): the store holds the owner of that pool. A pool that is given is the program's:
+/// give a **clone** and keep the owner (`GkThreadPool::is_my_pool` is `true` only on the owner, and only the owner can shut a
+/// pool down).
 ///
 /// ```
 /// use adaptif_gatotkaca_logsquash::{AsyncStore, GkThreadPool};
@@ -78,7 +76,8 @@ pub struct AsyncStore<F: AsyncFileSystem = PoolFs> {
 /// // a pool that the program shares with the store: keep a clone for its own blocking work
 /// let pool = GkThreadPool::builder().core_threads(2).max_threads(8).build().unwrap();
 /// let builder = AsyncStore::builder().thread_pool(pool.clone());
-/// // `builder.create(path, options).await` makes a store that has `is_my_pool() == false` and `get_threadpool()` of `pool`
+/// // `builder.create(path, options).await` makes a store whose `get_threadpool()` is a clone of `pool`: not its owner, so
+/// // the store's drop leaves the pool running for the program
 /// # drop(builder);
 /// ```
 #[derive(Clone, Debug, Default)]
@@ -87,50 +86,50 @@ pub struct AsyncStoreBuilder {
 }
 
 impl AsyncStoreBuilder {
-    /// Runs the file calls of the store on `pool`, a handle to a pool that the program may share (keep a clone). The
-    /// calls wait in its queue behind the program's own work.
+    /// Runs the file calls of the store on `pool`. Give a **clone** (`pool.clone()`) and keep the owner: the handle that the
+    /// store holds is dropped with it, and an owner's drop shuts the pool down for everyone. The calls wait in the queue of
+    /// the pool behind the program's own work.
     #[must_use]
     pub fn thread_pool(mut self, pool: GkThreadPool) -> Self {
         self.pool = Some(pool);
         self
     }
 
-    /// The file system on the pool, and whether this crate made the pool. Fails with [`Error::Io`] if the pool that the
-    /// crate makes cannot start its threads.
-    fn file_system(self) -> Result<(PoolFs, Arc<GkThreadPool>, bool)> {
-        let (pool, mine) = match self.pool {
-            Some(pool) => (pool, false),
-            None => (own_pool()?, true),
+    /// The file system on the pool, and the handle that the store keeps (the given one, or the owner of the pool that this
+    /// crate makes). Fails with [`Error::Io`] if that pool cannot start its threads.
+    fn file_system(self) -> Result<(PoolFs, GkThreadPool)> {
+        let pool = match self.pool {
+            Some(pool) => pool,
+            None => own_pool()?,
         };
-        let pool = Arc::new(pool);
-        Ok((PoolFs::new(&pool), pool, mine))
+        Ok((PoolFs::new(&pool), pool))
     }
 
     /// Creates a new, empty store in `path` (the folder is created if needed and must not hold a store yet).
     pub async fn create(self, path: impl AsRef<Path>, options: StoreOptions) -> Result<AsyncStore> {
-        let (fs, pool, mine) = self.file_system()?;
-        Ok(AsyncStore::create_in(fs, path, options).await?.owning_pool(pool, mine))
+        let (fs, pool) = self.file_system()?;
+        Ok(AsyncStore::create_in(fs, path, options).await?.holding_pool(pool))
     }
 
     /// Opens an existing store for reading and writing. See [`Store::open`]: the same errors, the same recovery of pending
     /// rows and of an interrupted commit.
     pub async fn open(self, path: impl AsRef<Path>, options: StoreOptions) -> Result<AsyncStore> {
-        let (fs, pool, mine) = self.file_system()?;
-        Ok(AsyncStore::open_in(fs, path, options).await?.owning_pool(pool, mine))
+        let (fs, pool) = self.file_system()?;
+        Ok(AsyncStore::open_in(fs, path, options).await?.holding_pool(pool))
     }
 
     /// Opens an existing store for reading only. It takes no lock, and it follows a writer that keeps its pending rows
     /// mapped, as [`Store::open_read_only`] does.
     pub async fn open_read_only(self, path: impl AsRef<Path>, options: StoreOptions) -> Result<AsyncStore> {
-        let (fs, pool, mine) = self.file_system()?;
-        Ok(AsyncStore::open_read_only_in(fs, path, options).await?.owning_pool(pool, mine))
+        let (fs, pool) = self.file_system()?;
+        Ok(AsyncStore::open_read_only_in(fs, path, options).await?.holding_pool(pool))
     }
 
     /// Builds the search indexes that are missing in the store at `path`. See [`Store::build_indexes`]. A segment is read
     /// whole before its index is built from it.
     pub async fn build_indexes(self, path: impl AsRef<Path>, options: StoreOptions) -> Result<IndexReport> {
         // the pool is the call's own: it is kept until the indexes are built
-        let (fs, _pool, _) = self.file_system()?;
+        let (fs, _pool) = self.file_system()?;
         AsyncStore::build_indexes_in(fs, path, options).await
     }
 }
@@ -165,10 +164,9 @@ impl AsyncStore {
         Self::builder().build_indexes(path, options).await
     }
 
-    /// Makes this store the owner of `pool`: the only strong handle the store side holds, so the pool ends with the store.
-    fn owning_pool(mut self, pool: Arc<GkThreadPool>, mine: bool) -> Self {
+    /// Makes this store hold `pool`: the handle it was given, or the owner of the pool that it made.
+    fn holding_pool(mut self, pool: GkThreadPool) -> Self {
         self.pool = Some(pool);
-        self.is_my_pool = mine;
         self
     }
 }
@@ -176,7 +174,7 @@ impl AsyncStore {
 impl<F: AsyncFileSystem> AsyncStore<F> {
     /// A store over a file system of the caller's: it owns no pool (the builder adds one).
     fn over(store: Store<F>) -> Self {
-        Self { store, pool: None, is_my_pool: false }
+        Self { store, pool: None }
     }
 
     /// [`AsyncStore::create`] through the file system `fs`.
@@ -201,20 +199,15 @@ impl<F: AsyncFileSystem> AsyncStore<F> {
 
     /// The pool that runs the file calls of this store: `Some` for a store made by [`AsyncStore::builder`] or the
     /// constructors without `_in`, `None` for one made with a file system of your own (`create_in` and the like). Clone it to
-    /// share it with the rest of the program (your own handle to a shared pool lives on without the store).
+    /// share it with the rest of the program: a clone is not the owner and cannot shut the pool down.
     ///
-    /// **The pool lives exactly as long as this handle** (a pool you gave keeps living through your own handles, but the
-    /// store stops using it). A dataframe, cursor or file of the store holds no strong handle on it, so when the `AsyncStore` is
-    /// dropped the file calls of what outlived it fail with an I/O error ("the store was dropped").
+    /// **Who owns the pool is the pool's own answer**: `store.get_threadpool().is_some_and(GkThreadPool::is_my_pool)` is
+    /// `true` for the pool that the store made (the builder was given none), and `false` for one that was given as a clone.
+    /// The pool that the store made ends with the store: its drop shuts the pool down for every clone, and the file calls of
+    /// a dataframe that outlived it are cancelled ("task was cancelled"). A given pool is the program's: it runs on while
+    /// the program keeps its owner.
     pub fn get_threadpool(&self) -> Option<&GkThreadPool> {
-        self.pool.as_deref()
-    }
-
-    /// Whether this crate made the pool of the file calls, because the builder was given none (`AsyncStore::create` and the
-    /// like, or a builder without [`thread_pool`](AsyncStoreBuilder::thread_pool)). `false` for a pool that was given, and
-    /// for a file system of your own (`create_in` and the like). Set when the store is made and never changed.
-    pub fn is_my_pool(&self) -> bool {
-        self.is_my_pool
+        self.pool.as_ref()
     }
 
     /// The word store shared by all dataframes.
@@ -442,7 +435,9 @@ impl<F: AsyncFileSystem> AsyncFrame<F> {
         self.frame.count(query).await
     }
 
-    /// One page of the rows that match `query`, optionally sorted by a fixed-size column (nulls last).
+    /// One page of the rows that match `query`, optionally sorted by a fixed-size column (nulls last). Without `order_by` only
+    /// the rows of the page are kept in memory; with it every match is (about 50 bytes each): see
+    /// [`Frame::search_page`](crate::Frame::search_page) for what a page costs.
     pub async fn search_page(&self, query: &Query, page: &Page) -> Result<PageResult> {
         self.frame.search_page(query, page).await
     }

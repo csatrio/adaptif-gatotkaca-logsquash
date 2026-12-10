@@ -123,6 +123,16 @@ impl Index {
                 return Err(Error::Corrupt("column block size"));
             }
         }
+        // A row-heap block is the heap from its start to the start of the next one: its size follows from the table, and
+        // a header that states another one (even with a frame that really expands to it) is refused before any
+        // allocation. The last block runs to the end of the heap, which the table does not hold: the cap bounds it.
+        let first_start_ok = heap_blocks.first().is_none_or(|(start, _)| *start == 0);
+        let sizes_ok =
+            heap_blocks.windows(2).all(|pair| pair[1].0.checked_sub(pair[0].0).is_some_and(|size| size == u64::from(pair[0].1.raw_len)));
+        let last_ok = heap_blocks.last().is_none_or(|(_, block)| u64::from(block.raw_len) <= crate::codec::MAX_BLOCK_RAW_BYTES);
+        if !first_start_ok || !sizes_ok || !last_ok {
+            return Err(Error::Corrupt("row heap block size"));
+        }
         Ok(Self { rows, block_rows, columns, column_blocks, heap_blocks })
     }
 }
@@ -145,7 +155,10 @@ impl BlockWriter {
     fn put(&mut self, raw: &[u8]) -> Result<BlockRef> {
         let comp = self.compressor.compress(raw)?;
         let offset = self.out.len() as u64;
-        let block = BlockRef { offset, comp_len: comp.len() as u32, raw_len: raw.len() as u32, checksum: xxh3(&comp, 0) };
+        // lengths the format holds in 32 bits: a block that does not fit is an error here, not a wrapped length
+        let (comp_len, raw_len) = (u32::try_from(comp.len()), u32::try_from(raw.len()));
+        let (Ok(comp_len), Ok(raw_len)) = (comp_len, raw_len) else { return Err(Error::HeapFull) };
+        let block = BlockRef { offset, comp_len, raw_len, checksum: xxh3(&comp, 0) };
         self.out.extend_from_slice(&comp);
         Ok(block)
     }
@@ -693,7 +706,7 @@ impl<F: FsBase> SegmentReader<F> {
         if xxh3(comp, 0) != block.checksum {
             return Err(Error::Corrupt("block checksum"));
         }
-        crate::codec::decompress_exact(comp, u64::from(block.raw_len), "block does not decompress")
+        crate::codec::decompress_exact(comp, u64::from(block.raw_len), crate::codec::MAX_BLOCK_RAW_BYTES, "block does not decompress")
     }
 
     /// Keeps a decoded block for reuse, under the limits of the cache (see [`StoreCache`]).
@@ -784,7 +797,7 @@ impl<F> SegmentReader<F>, async pub(crate) trait SegmentReaderAsync {
         if xxh3(&comp, 0) != checksum {
             return Err(Error::Corrupt("segment index checksum"));
         }
-        let index = Index::decode(&crate::codec::decompress_exact(&comp, u64::from(raw_len), "segment index")?)?;
+        let index = Index::decode(&crate::codec::decompress_exact(&comp, u64::from(raw_len), crate::codec::MAX_INDEX_RAW_BYTES, "segment index")?)?;
         if index.columns as usize != columns {
             return Err(Error::Corrupt("segment column count"));
         }
@@ -1446,6 +1459,26 @@ mod tests {
         for rows in [(1 << 63) + 1, u64::from(u32::MAX) + 1, u64::MAX] {
             assert!(matches!(Index::decode(&index(rows).encode()), Err(Error::Corrupt(_))), "{rows}");
         }
+    }
+
+    /// A row-heap block is the heap from its start to the start of the next block, and the last one is capped: a header
+    /// that states another size is refused whatever the frame holds (a frame that really expands to 4 GiB would pass zstd).
+    #[test]
+    fn a_row_heap_block_of_another_size_than_the_table_says_is_corrupt() {
+        let block = |raw_len: u32| BlockRef { offset: 0, comp_len: 0, raw_len, checksum: 0 };
+        let index =
+            |heap_blocks: Vec<(u64, BlockRef)>| Index { rows: 0, block_rows: 1, columns: 0, column_blocks: Vec::new(), heap_blocks };
+        let refused = |heap_blocks| matches!(Index::decode(&index(heap_blocks).encode()), Err(Error::Corrupt("row heap block size")));
+        assert!(Index::decode(&index(vec![(0, block(10)), (10, block(7))]).encode()).is_ok());
+        assert!(Index::decode(&index(Vec::new()).encode()).is_ok());
+        assert!(refused(vec![(0, block(11)), (10, block(7))]), "the first block is longer than the heap up to the next");
+        assert!(refused(vec![(0, block(9)), (10, block(7))]), "and shorter");
+        assert!(refused(vec![(5, block(10))]), "the heap starts at 0");
+        assert!(refused(vec![(10, block(10)), (0, block(10))]), "starts do not go back");
+        assert!(refused(vec![(0, block(u32::MAX))]), "the last block states 4 GiB");
+        let cap = crate::codec::MAX_BLOCK_RAW_BYTES as u32;
+        assert!(Index::decode(&index(vec![(0, block(cap))]).encode()).is_ok());
+        assert!(refused(vec![(0, block(cap + 1))]));
     }
 
     fn schema() -> Schema {

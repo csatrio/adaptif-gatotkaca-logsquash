@@ -30,9 +30,9 @@ dependencies = [
 
 [[package]]
 name = "adaptif-gatotkaca-threadpool"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45ff0254d9ade44fe344c1b5405ebb053e32ef0d71e5a58cd39404552b3ba2a2"
+checksum = "a1c332c252a005f853039bd1da5ad08e440936dccca4947b459695a8bde44489"
 dependencies = [
  "crossbeam-utils",
 ]

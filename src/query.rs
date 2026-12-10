@@ -138,7 +138,9 @@ pub struct OrderBy {
     pub descending: bool,
 }
 
-/// Which rows of the matches to return. Without `order_by` rows come in insertion order.
+/// Which rows of the matches to return. Without `order_by` rows come in insertion order, and only the rows of the page are
+/// kept in memory. With it every match is read and held (about 50 bytes each) before the page is known:
+/// see [`Frame::search_page`](crate::Frame::search_page).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Page {
     /// Sort order.

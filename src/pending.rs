@@ -109,6 +109,8 @@ pub(crate) fn remove_other_epochs(dir: &Path, store_id: u128, keep: &[u64], supe
         let prefix = epoch_prefix(store_id, epoch);
         if epoch < oldest_kept {
             match CounterFile::open(&dir.join(format!("{prefix}.hdr")), true) {
+                // a header whose slot count is damaged cannot be read (and `load` panics on a slot it does not have)
+                Ok(header) if header.slots() < HEADER_SLOTS => {}
                 Ok(header) => {
                     if header.load(SUPERSEDED) == 0 {
                         header.store(SUPERSEDED, superseded);
@@ -383,6 +385,12 @@ impl Epoch {
         (with(".ctr"), with(".cells"), with(".rheap"))
     }
 
+    /// Whether the counter file of frame `id`'s buffer exists in this epoch. A writable open creates it when it does not, so a
+    /// store asks before it opens: a missing one is a buffer that was lost.
+    pub(crate) fn has_frame_counters(&self, id: usize) -> bool {
+        self.frame_paths(id).0.exists()
+    }
+
     /// Deletes every file of the buffer of frame `id` in this epoch (its counters and the chunks of its two regions). For a
     /// writer that found them damaged or incomplete: the buffer then starts again, empty.
     pub(crate) fn remove_frame_files(&self, id: usize) -> Result<()> {
@@ -487,13 +495,16 @@ pub(crate) struct MappedFrame {
 impl MappedFrame {
     /// Rebuilds the dedup map and the row-heap block starts from the published rows (DESIGN.md 14.8): the distinct
     /// row-heap offsets of all cells, in ascending order, are exactly the entry starts, because entries are appended back
-    /// to back and every published entry belongs to a published row.
+    /// to back and every published entry belongs to a published row. One exception: a writer killed between the row-heap and
+    /// the cells publish of a row leaves that absent row's entries published, and they count as the end of the last
+    /// published entry (its length is read as the distance to the heap length). That costs a few dead bytes in the
+    /// buffer and in the segment, and a dedup entry that never matches; reads go by entry start and are unaffected.
     fn recover(&self, schema: &Schema, options: &DataFrameOptions) -> Result<EntryState> {
         let mut state = EntryState {
             dedup: HashMap::new(),
             dedup_entries: options.dedup_entries,
             block_starts: Vec::new(),
-            block_bytes: options.row_heap_block_bytes.max(1) as u64,
+            block_bytes: options.row_heap_block_bytes.clamp(1, crate::codec::MAX_ENTRY_BYTES) as u64,
             added: Vec::new(),
         };
         let rows = self.published_rows()?;
@@ -741,5 +752,45 @@ impl SegmentInput for MappedSource {
         let start = *starts.get(index).ok_or_else(|| Error::Corrupt("row heap block index"))?;
         let end = starts.get(index + 1).copied().unwrap_or(self.rheap.len());
         Ok((start, self.rheap.range(start, end)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::Column;
+    use crate::types::ColumnType;
+
+    /// A read-only open takes no published length on trust: a counter page whose magic survives but whose cells length is
+    /// past the chunks (a torn page after a power loss) is `Corrupt`, as it is for a writable open, not a huge count of
+    /// rows that were never written and read as zeros.
+    #[test]
+    #[cfg_attr(miri, ignore = "real files and memory maps")]
+    fn a_read_only_buffer_rejects_a_published_length_past_its_chunks() {
+        let words = Words::new(usize::MAX);
+        let options = DataFrameOptions::default();
+        let sizes = ChunkSizes { min: 4096, max: 16384 };
+        let numeric = Arc::new(Schema::new(vec![Column::new("n", ColumnType::U64)]).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let (epoch, mut epoch_writer) = Epoch::create(dir.path(), 9, 1, 0, sizes).unwrap();
+        let (frame, mut writer) = epoch.open_frame(0, numeric.clone(), &words, &options).unwrap().unwrap();
+        frame.push_row(writer.as_mut().unwrap(), &mut epoch_writer, &[Value::U64(7)]).unwrap();
+        drop((frame, writer, epoch, epoch_writer));
+        let ctr = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().ends_with(".f0.ctr"))
+            .unwrap();
+        let mut bytes = std::fs::read(&ctr).unwrap();
+        bytes[64..72].copy_from_slice(&(1u64 << 40).to_le_bytes()); // the cells length: 2^36 rows of 16 bytes
+        std::fs::write(&ctr, &bytes).unwrap();
+
+        let (epoch, _) = Epoch::open(dir.path(), 9, 1, 0, sizes, false).unwrap().unwrap();
+        let opened = epoch.open_frame(0, numeric, &words, &options);
+        assert!(matches!(
+            opened.map(|o| o.map(|(frame, _)| frame.published_rows())),
+            Err(Error::Corrupt(_)) | Ok(Some(Err(Error::Corrupt(_))))
+        ));
     }
 }

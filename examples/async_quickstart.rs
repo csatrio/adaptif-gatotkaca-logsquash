@@ -12,9 +12,9 @@ use std::path::Path;
 
 async fn run(dir: &Path) -> Result<(), Error> {
     // Optional: the pool that runs the file calls. Given none (`AsyncStore::create(dir, options)`), the store makes one of
-    // its own (2 threads), and `store.is_my_pool()` is true. A pool is a `GkThreadPool`, so the program can share it: keep a
-    // clone for its own blocking work. `store.get_threadpool()` gives the pool back. The pool ends with the store: keep the
-    // store as long as you use its dataframes.
+    // its own (2 threads) and owns it: `store.get_threadpool()` then has `is_my_pool()` true. A pool is a `GkThreadPool`, so the
+    // program can share it: keep the owner, give the store a clone. The pool that the store made ends with the store: keep
+    // the store as long as you use its dataframes.
     let pool = GkThreadPool::builder().core_threads(2).max_threads(8).thread_name("my-io").build()?;
 
     let schema = Schema::new(vec![

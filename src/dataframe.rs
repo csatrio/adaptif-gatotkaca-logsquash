@@ -149,9 +149,11 @@ impl RowEncoder {
             (ColumnType::String, Value::Str(text)) => {
                 let splitter = ColumnSplitter::new(column.flags.json_escapes);
                 self.tokenizer.encode_with(words, text, &splitter, entries)?;
+                entry_fits(column, entries.len() - start)?;
                 Ok(Prepared::Entry { start, end: entries.len(), dedup: true })
             }
             (ColumnType::Blob, Value::Blob(bytes)) => {
+                entry_fits(column, bytes.len())?;
                 varint::put(entries, bytes.len() as u64);
                 entries.put_slice(bytes);
                 Ok(Prepared::Entry { start, end: entries.len(), dedup: false })
@@ -159,6 +161,12 @@ impl RowEncoder {
             _ => Err(Error::TypeMismatch { column: column.name.clone() }),
         }
     }
+}
+
+/// A value whose stored form is more than `MAX_ENTRY_BYTES` is refused, so that a block of the row heap (a target size of at
+/// most that, plus one entry) never exceeds what a reader accepts. Nothing of the row is stored.
+fn entry_fits(column: &Column, bytes: usize) -> Result<()> {
+    if bytes > crate::codec::MAX_ENTRY_BYTES { Err(Error::ValueOutOfRange { column: column.name.clone() }) } else { Ok(()) }
 }
 
 /// A table of typed columns sharing a word store with other dataframes.
@@ -184,7 +192,7 @@ impl DataFrame {
             encoder: RowEncoder::new(schema.clone(), words, options.tokenizer),
             schema,
             dedup_entries: options.dedup_entries,
-            block_bytes: options.row_heap_block_bytes.max(1) as u64,
+            block_bytes: options.row_heap_block_bytes.clamp(1, crate::codec::MAX_ENTRY_BYTES) as u64,
             inner: RwLock::new(Inner { columns, ..Inner::default() }),
         }
     }
@@ -522,6 +530,20 @@ mod tests {
         assert!(frame.row_heap_len() > 2 * once);
         assert_eq!(frame.row(0).unwrap()[0], OwnedValue::Blob(blob.to_vec()));
         assert_eq!(frame.row(2).unwrap()[0], OwnedValue::Blob(vec![]));
+    }
+
+    /// A value that would take more than `MAX_ENTRY_BYTES` is refused and changes nothing: a row-heap block that big would
+    /// be refused by every reader. One at the cap is stored.
+    #[test]
+    #[cfg_attr(miri, ignore = "allocates 64 MiB")]
+    fn a_value_beyond_the_entry_cap_is_refused() {
+        let schema = Schema::new(vec![Column::new("raw", ColumnType::Blob)]).unwrap();
+        let frame = DataFrame::new(schema, words(1000));
+        let big = vec![0u8; crate::codec::MAX_ENTRY_BYTES + 1];
+        let heap_before = frame.row_heap_len();
+        assert!(matches!(frame.push_row(&[Value::Blob(&big)]), Err(Error::ValueOutOfRange { ref column }) if column == "raw"));
+        assert_eq!((frame.len(), frame.row_heap_len()), (0, heap_before));
+        assert_eq!(frame.push_row(&[Value::Blob(&big[1..])]).unwrap(), 0);
     }
 
     #[test]
