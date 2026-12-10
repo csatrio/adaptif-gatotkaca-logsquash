@@ -375,21 +375,13 @@ impl FileSystem for StdFs {
 // ---------------------------------------------------------------------------------------------------------------------
 // PoolFs
 
-/// Threads of the pool that a [`PoolFs`] makes for itself when it is given none.
+/// Threads of the pool that an [`AsyncStore`](crate::AsyncStore) makes for itself when it is given none.
 const OWN_POOL_THREADS: usize = 2;
 
-/// The pool of a [`PoolFs`] that was given none: [`OWN_POOL_THREADS`] threads, named `logsquash-io-<n>`.
-///
-/// # Panics
-///
-/// If the operating system gives no thread (the pool starts its threads when it is made).
-fn own_pool() -> GkThreadPool {
-    GkThreadPool::builder()
-        .core_threads(OWN_POOL_THREADS)
-        .max_threads(OWN_POOL_THREADS)
-        .thread_name("logsquash-io")
-        .build()
-        .expect("the threads of the I/O pool could not be started")
+/// The pool of an [`AsyncStore`](crate::AsyncStore) that was given none: [`OWN_POOL_THREADS`] threads, named
+/// `logsquash-io-<n>`. Fails if the operating system gives no thread (the pool starts its threads when it is made).
+pub(crate) fn own_pool() -> io::Result<GkThreadPool> {
+    GkThreadPool::builder().core_threads(OWN_POOL_THREADS).max_threads(OWN_POOL_THREADS).thread_name("logsquash-io").build()
 }
 
 /// Runs `job` on `pool` and returns its result. A job that got no answer (it panicked, which no call of `std::fs` is
@@ -406,12 +398,13 @@ async fn run<T: Send + 'static>(pool: &GkThreadPool, job: impl FnOnce() -> io::R
 /// on a [`GkThreadPool`] of blocking threads and returns a future of its result. It needs no async runtime and works
 /// with any.
 ///
-/// - [`PoolFs::new`] takes a pool of your own, which may be shared with the rest of the program (a pool is a handle:
-///   clone it, give the clone to [`PoolFs::new`] and keep spawning your own work on yours). Given none
-///   (`PoolFs::new(None)`, or [`PoolFs::default`]), the file system makes a pool for itself, with 2 threads named
-///   `logsquash-io-<n>`, and [`PoolFs::is_my_pool`] is `true`. [`PoolFs::get_threadpool`] gives the pool back. A clone of
-///   a `PoolFs` uses the pool of its original, and so does each file it opens; the threads of a pool that this crate made
-///   exit when the last of them is dropped (after the calls already started).
+/// - A `PoolFs` is a handle on a pool that it is given: [`PoolFs::new`]. It makes none and owns none: whether the pool
+///   was made by this crate or given by the program (and so shared with the rest of it) is the business of the
+///   [`AsyncStore`](crate::AsyncStore) (`AsyncStore::builder()`, [`AsyncStore::is_my_pool`](crate::AsyncStore::is_my_pool)),
+///   which makes its `PoolFs` from the pool it holds. [`PoolFs::get_threadpool`] gives the pool back.
+/// - A clone of a `PoolFs` uses the pool of its original, and so does each file it opens: the pool lives as long as
+///   the store, its dataframes (which may outlive the store handle) and its files do. The threads of a pool that this
+///   crate made exit when the last of them is dropped, after the calls already started.
 /// - The futures are `Send`. A call starts when its future is first polled. Dropping the future after that does not
 ///   stop the call: it still runs (also at the shutdown of the pool), and its result is dropped.
 /// - The calls wait in the queue of the pool with the rest of its work, so a pool that is shared with long-running
@@ -419,8 +412,6 @@ async fn run<T: Send + 'static>(pool: &GkThreadPool, job: impl FnOnce() -> io::R
 #[derive(Clone, Debug)]
 pub struct PoolFs {
     pool: GkThreadPool,
-    /// Whether this crate made the pool (none was given). Set when the file system is made and never changed.
-    is_my_pool: bool,
 }
 
 /// An open file of [`PoolFs`]. The file closes when this is dropped and the calls already started on it are done.
@@ -432,41 +423,15 @@ pub struct PoolFile {
 }
 
 impl PoolFs {
-    /// A file system that runs its calls on `pool` if one is given (`PoolFs::new(pool)`, or `PoolFs::new(Some(pool))`), and
-    /// on a pool that it makes for itself otherwise (`PoolFs::new(None)`, the same as [`PoolFs::default`]: 2 threads
-    /// named `logsquash-io-<n>`, which exit when the last handle of the pool is dropped). The pool you give is a handle
-    /// to a shared pool: keep a clone and use it for other work (see [`PoolFs`]). [`PoolFs::is_my_pool`] tells which.
-    ///
-    /// # Panics
-    ///
-    /// With `None`, if the operating system gives the new pool no thread.
-    pub fn new(pool: impl Into<Option<GkThreadPool>>) -> Self {
-        match pool.into() {
-            Some(pool) => Self { pool, is_my_pool: false },
-            None => Self { pool: own_pool(), is_my_pool: true },
-        }
+    /// A file system that runs its calls on `pool`. The pool is a handle to a shared pool: keep a clone and use it for
+    /// other work (see [`PoolFs`]).
+    pub fn new(pool: GkThreadPool) -> Self {
+        Self { pool }
     }
 
     /// The pool that runs the calls of this file system. Clone it to share it, or spawn on it directly.
     pub fn get_threadpool(&self) -> &GkThreadPool {
         &self.pool
-    }
-
-    /// Whether this crate made the pool, because none was given to [`PoolFs::new`]: `false` for a pool that was given.
-    /// A clone of a `PoolFs` has the value of its original.
-    pub fn is_my_pool(&self) -> bool {
-        self.is_my_pool
-    }
-}
-
-impl Default for PoolFs {
-    /// A file system with a pool of its own: `PoolFs::new(None)`.
-    ///
-    /// # Panics
-    ///
-    /// If the operating system gives the new pool no thread.
-    fn default() -> Self {
-        Self::new(None)
     }
 }
 
@@ -756,7 +721,7 @@ pub(crate) mod tests {
         assert_eq!(expected.len(), 28, "{expected:#?}");
 
         // the pool of the process, and a pool of one thread that goes with its file system
-        let shared = PoolFs::default();
+        let shared = PoolFs::new(GkThreadPool::new(2));
         let (seen, waits) = block_on(async { transcript!(&shared, dir.path().join("shared"), awaited) });
         assert_eq!(seen, expected);
         assert!(waits > 0, "the calls ran on another thread");
@@ -855,31 +820,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pool_fs_without_a_pool_makes_one_of_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a"), b"x").unwrap();
-        let (first, second) = (PoolFs::new(None), PoolFs::default());
-        for fs in [&first, &second, &PoolFs::new(Option::<GkThreadPool>::None)] {
-            assert!(fs.is_my_pool());
-            assert_eq!(fs.get_threadpool().stats().threads, 2);
-            let worker = block_on(fs.get_threadpool().spawn(|| std::thread::current().name().map(str::to_owned))).0.unwrap();
-            assert!(worker.unwrap().starts_with("logsquash-io"));
-            assert_eq!(block_on(fs.read(&dir.path().join("a"))).0.unwrap(), b"x");
-        }
-        // a clone has the pool and the flag of its original
-        let clone = first.clone();
-        assert!(clone.is_my_pool());
-        // each made its own: shutting one down leaves the other as it was
-        assert!(first.get_threadpool().shutdown_timeout(std::time::Duration::from_secs(30)));
-        assert!(block_on(clone.read(&dir.path().join("a"))).0.is_err(), "a clone shares the pool that was shut down");
-        assert_eq!(block_on(second.read(&dir.path().join("a"))).0.unwrap(), b"x");
-        // a pool that is given is used as it is, and is not ours
+    fn pool_fs_runs_on_the_pool_it_holds() {
         let given = GkThreadPool::new(3);
-        for own in [PoolFs::new(given.clone()), PoolFs::new(Some(given.clone()))] {
-            assert!(!own.is_my_pool());
-            assert!(!own.clone().is_my_pool());
-            assert_eq!(own.get_threadpool().stats().threads, 3);
-        }
+        let fs = PoolFs::new(given.clone());
+        assert_eq!(fs.get_threadpool().stats().threads, 3);
+        assert_eq!(fs.clone().get_threadpool().stats().threads, 3);
+        // the pool this crate makes for a store that is given none
+        let own = own_pool().unwrap();
+        assert_eq!(own.stats().threads, 2);
+        let worker = block_on(own.spawn(|| std::thread::current().name().map(str::to_owned))).0.unwrap();
+        assert!(worker.unwrap().starts_with("logsquash-io"));
     }
 
     #[test]

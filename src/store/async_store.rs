@@ -11,7 +11,7 @@ use super::{
     StoreLayout, StoreOptions,
 };
 use crate::error::Result;
-use crate::fs::{AsyncFileSystem, PoolFs};
+use crate::fs::{AsyncFileSystem, PoolFs, own_pool};
 use crate::ingest::{IngestOptions, IngestWriter};
 use crate::query::{Page, PageResult, Query};
 use crate::schema::Schema;
@@ -56,61 +56,146 @@ use std::sync::Arc;
 pub struct AsyncStore<F: AsyncFileSystem = PoolFs> {
     /// Visible to the parent module for its tests.
     pub(super) store: Store<F>,
+    /// Whether this crate made the pool of the file calls, because the builder was given none. Set when the store is
+    /// made and never changed. `false` for a pool that was given, and for a file system of your own (`create_in` and
+    /// the like).
+    is_my_pool: bool,
+}
+
+/// How an [`AsyncStore`] gets the pool that runs its file calls: made by [`AsyncStore::builder`], then
+/// [`thread_pool`](Self::thread_pool) to give one, and `create`, `open`, `open_read_only` or `build_indexes` to make the
+/// store. With none given the store makes a pool for itself (2 threads named `logsquash-io-<n>`, which exit when the last
+/// handle of the pool is dropped, after the calls already started).
+///
+/// ```
+/// use adaptif_gatotkaca_logsquash::{AsyncStore, GkThreadPool};
+///
+/// // a pool that the program shares with the store: keep a clone for its own blocking work
+/// let pool = GkThreadPool::builder().core_threads(2).max_threads(8).build().unwrap();
+/// let builder = AsyncStore::builder().thread_pool(pool.clone());
+/// // `builder.create(path, options).await` makes a store that has `is_my_pool() == false` and `get_threadpool()` of `pool`
+/// # drop(builder);
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct AsyncStoreBuilder {
+    pool: Option<GkThreadPool>,
+}
+
+impl AsyncStoreBuilder {
+    /// Runs the file calls of the store on `pool`, a handle to a pool that the program may share (keep a clone). The
+    /// calls wait in its queue behind the program's own work.
+    #[must_use]
+    pub fn thread_pool(mut self, pool: GkThreadPool) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    /// The file system on the pool, and whether this crate made the pool. Fails with [`Error::Io`] if the pool that the
+    /// crate makes cannot start its threads.
+    fn file_system(self) -> Result<(PoolFs, bool)> {
+        match self.pool {
+            Some(pool) => Ok((PoolFs::new(pool), false)),
+            None => Ok((PoolFs::new(own_pool()?), true)),
+        }
+    }
+
+    /// Creates a new, empty store in `path` (the folder is created if needed and must not hold a store yet).
+    pub async fn create(self, path: impl AsRef<Path>, options: StoreOptions) -> Result<AsyncStore> {
+        let (fs, mine) = self.file_system()?;
+        Ok(AsyncStore::create_in(fs, path, options).await?.made_pool(mine))
+    }
+
+    /// Opens an existing store for reading and writing. See [`Store::open`]: the same errors, the same recovery of pending
+    /// rows and of an interrupted commit.
+    pub async fn open(self, path: impl AsRef<Path>, options: StoreOptions) -> Result<AsyncStore> {
+        let (fs, mine) = self.file_system()?;
+        Ok(AsyncStore::open_in(fs, path, options).await?.made_pool(mine))
+    }
+
+    /// Opens an existing store for reading only. It takes no lock, and it follows a writer that keeps its pending rows
+    /// mapped, as [`Store::open_read_only`] does.
+    pub async fn open_read_only(self, path: impl AsRef<Path>, options: StoreOptions) -> Result<AsyncStore> {
+        let (fs, mine) = self.file_system()?;
+        Ok(AsyncStore::open_read_only_in(fs, path, options).await?.made_pool(mine))
+    }
+
+    /// Builds the search indexes that are missing in the store at `path`. See [`Store::build_indexes`]. A segment is read
+    /// whole before its index is built from it.
+    pub async fn build_indexes(self, path: impl AsRef<Path>, options: StoreOptions) -> Result<IndexReport> {
+        let (fs, _) = self.file_system()?;
+        AsyncStore::build_indexes_in(fs, path, options).await
+    }
 }
 
 impl AsyncStore {
-    /// Creates a new, empty store in `path` (the folder is created if needed and must not hold a store yet), on the
-    /// pool of the process ([`PoolFs::default`]).
+    /// How the store gets the pool that runs its file calls: see [`AsyncStoreBuilder`].
+    pub fn builder() -> AsyncStoreBuilder {
+        AsyncStoreBuilder::default()
+    }
+
+    /// Creates a new, empty store in `path` (the folder is created if needed and must not hold a store yet), on a pool
+    /// that the store makes for itself: `AsyncStore::builder().create(path, options)`.
     pub async fn create(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Self::create_in(PoolFs::default(), path, options).await
+        Self::builder().create(path, options).await
     }
 
-    /// Opens an existing store for reading and writing, on the pool of the process. See [`Store::open`]: the same
-    /// errors, the same recovery of pending rows and of an interrupted commit.
+    /// Opens an existing store for reading and writing, on a pool that the store makes for itself. See [`Store::open`]: the
+    /// same errors, the same recovery of pending rows and of an interrupted commit.
     pub async fn open(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Self::open_in(PoolFs::default(), path, options).await
+        Self::builder().open(path, options).await
     }
 
-    /// Opens an existing store for reading only, on the pool of the process. It takes no lock, and it follows a writer
-    /// that keeps its pending rows mapped, as [`Store::open_read_only`] does.
+    /// Opens an existing store for reading only, on a pool that the store makes for itself. It takes no lock, and it
+    /// follows a writer that keeps its pending rows mapped, as [`Store::open_read_only`] does.
     pub async fn open_read_only(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Self::open_read_only_in(PoolFs::default(), path, options).await
+        Self::builder().open_read_only(path, options).await
     }
 
-    /// Builds the search indexes that are missing in the store at `path`, on the pool of the process. See
+    /// Builds the search indexes that are missing in the store at `path`, on a pool that is made for the call. See
     /// [`Store::build_indexes`]. A segment is read whole before its index is built from it.
     pub async fn build_indexes(path: impl AsRef<Path>, options: StoreOptions) -> Result<IndexReport> {
-        Self::build_indexes_in(PoolFs::default(), path, options).await
+        Self::builder().build_indexes(path, options).await
     }
-}
 
-impl AsyncStore {
     /// The pool that runs the file calls of this store. Clone it to share it with the rest of the program, or give the
-    /// store a pool of your own with [`PoolFs::new`] and [`AsyncStore::create_in`] and the like.
+    /// store a pool of your own with [`AsyncStore::builder`]. The file system of the store keeps a handle on it, so the
+    /// pool lives as long as the dataframes of this store do, which may outlive this handle.
     pub fn get_threadpool(&self) -> &GkThreadPool {
         self.store.shared.fs.get_threadpool()
+    }
+
+    fn made_pool(mut self, mine: bool) -> Self {
+        self.is_my_pool = mine;
+        self
     }
 }
 
 impl<F: AsyncFileSystem> AsyncStore<F> {
     /// [`AsyncStore::create`] through the file system `fs`.
     pub async fn create_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Ok(Self { store: Store::<F>::create_in(fs, path, options).await? })
+        Ok(Self { store: Store::<F>::create_in(fs, path, options).await?, is_my_pool: false })
     }
 
     /// [`AsyncStore::open`] through the file system `fs`.
     pub async fn open_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Ok(Self { store: Store::<F>::open_in(fs, path, options).await? })
+        Ok(Self { store: Store::<F>::open_in(fs, path, options).await?, is_my_pool: false })
     }
 
     /// [`AsyncStore::open_read_only`] through the file system `fs`.
     pub async fn open_read_only_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Ok(Self { store: Store::<F>::open_read_only_in(fs, path, options).await? })
+        Ok(Self { store: Store::<F>::open_read_only_in(fs, path, options).await?, is_my_pool: false })
     }
 
     /// [`AsyncStore::build_indexes`] through the file system `fs`.
     pub async fn build_indexes_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<IndexReport> {
         Store::<F>::build_indexes_in(fs, path, options).await
+    }
+
+    /// Whether this crate made the pool of the file calls, because the builder was given none (`AsyncStore::create` and the
+    /// like, or a builder without [`thread_pool`](AsyncStoreBuilder::thread_pool)). `false` for a pool that was given, and
+    /// for a file system of your own (`create_in` and the like). Set when the store is made and never changed.
+    pub fn is_my_pool(&self) -> bool {
+        self.is_my_pool
     }
 
     /// The word store shared by all dataframes.

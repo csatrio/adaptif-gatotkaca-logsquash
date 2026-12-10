@@ -284,12 +284,11 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
   them; only the file calls go to the pool. Give a commit a task of its own, as a blocking program gives it a thread.
 - **Share the pool, or let the store make its own.** A `GkThreadPool` is a handle: keep a clone and the program's other
   blocking work runs on the same threads. Give it to the store with
-  `AsyncStore::open_in(PoolFs::new(pool.clone()), path, options)`; `PoolFs::new(None)` (and `PoolFs::default()`, and the
-  stores made without a file system) makes a pool for itself instead, and `PoolFs::is_my_pool()` tells which. A
+  `AsyncStore::builder().thread_pool(pool.clone()).open(path, options)`. `AsyncStore::open(path, options)` and the other
+  constructors without a builder make a pool for the store instead (2 threads), and `store.is_my_pool()` tells which. A
   pool of your own is made with `GkThreadPool::builder().core_threads(2).max_threads(16).build()?`. `store.get_threadpool()`
-  and `PoolFs::get_threadpool()` give the pool back. File calls wait behind whatever else a shared pool runs, so size it for
-  both. A thread that awaits a file call keeps a queue lane of the pool until it ends (the pool's README says what that
-  costs).
+  gives the pool back. File calls wait behind whatever else a shared pool runs, so size it for both. A thread that awaits a
+  file call keeps a queue lane of the pool until it ends (the pool's README says what that costs).
 - **Do not drop a commit half way.** The future of `commit`, `commit_if_due`, `commit_if_full`, `seal` or
   `create_frame` that is dropped while it writes (a timeout, a `select`) leaves the store unable to commit: later
   commits, seals and `create_frame` fail with `Error::Corrupt` until the store is opened again, which finishes the commit. Rows stay
@@ -421,7 +420,7 @@ builds `StoreOptions` with every field listed.
 | Commit by age or size | `commit_policy: CommitPolicy { max_bytes, max_age: Some(Duration::from_secs(600)) }` |
 | Searches that log text from other people cannot steer | `text_match: TextMatch::HashAndBytes` (an `equals` on a text and a `word_ci` check the text of what the index finds by hash; `word_ci` about 55 times and `equals` 6 times as slow) |
 | Many producing threads or tasks | `frame.ingest(IngestOptions::default())`, one `sender()` per producer |
-| The pool of file calls shared with the rest of the program, or sized by you | `AsyncStore::open_in(PoolFs::new(pool), ..)` (without a pool the store makes its own, 2 threads) |
+| The pool of file calls shared with the rest of the program, or sized by you | `AsyncStore::builder().thread_pool(pool).open(..)` (without a pool the store makes its own, 2 threads) |
 
 Leave `block_rows`, `segment_rows`, `zstd_level 19` and the tokenizer thresholds alone: sweeps on 775 MB of real logs
 showed no useful gain. Details: DESIGN.md section 13.
@@ -658,8 +657,8 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   was dropped while it wrote (see [Async](#async)); reads and `push_row` go on.
 - A `heap.bin` that is shorter than the manifest says, or that holds a word twice, fails to open with
   `Error::Corrupt` (0.4.0; the crate never wrote either).
-- Threads: a blocking `Store` starts none. The pool of a `PoolFs` that was given none (2 threads named `logsquash-io-<n>`)
-  starts when the `PoolFs` is made (a pool you give it is yours); each `IngestWriter` has one thread (`logsquash-ingest`). No thread commits:
+- Threads: a blocking `Store` starts none. The pool of a store that was given none (2 threads named `logsquash-io-<n>`)
+  starts when the store is made (a pool you give it is yours); each `IngestWriter` has one thread (`logsquash-ingest`). No thread commits:
   that stays with `commit_if_due`.
 - Text types are validated: out-of-range numbers, bad dates and over-precise times are errors.
 

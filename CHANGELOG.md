@@ -12,24 +12,27 @@ The blocking pool of `PoolFs` is now `adaptif-gatotkaca-threadpool`, and you can
 
 ### Added
 
-- `PoolFs::new(pool)`, with `pool` a `GkThreadPool`, `Some(pool)` or `None`: a file system that runs its calls on the pool
-  you give it, so that the pool can be shared with the rest of the program (keep a clone), or, with `None`, on a pool that
-  it makes for itself (2 threads). `PoolFs::is_my_pool()` is `true` for a pool that the crate made. `PoolFs::get_threadpool()` and `AsyncStore::get_threadpool()` give the pool back.
-  `GkThreadPool` is re-exported at the crate root.
+- `AsyncStore::builder()` (`AsyncStoreBuilder`): `thread_pool(pool)` gives the store a `GkThreadPool` to run its file calls
+  on, so that the pool can be shared with the rest of the program (keep a clone); `create`, `open`, `open_read_only` and
+  `build_indexes` make the store. Given none (and in `AsyncStore::create`, `open` and `open_read_only` as before), the
+  store makes a pool for itself, 2 threads named `logsquash-io-<n>`, and `AsyncStore::is_my_pool()` is `true`; for a pool
+  that was given, and for a file system of your own (`create_in` and the like), it is `false`.
+  `AsyncStore::get_threadpool()` gives the pool back. `PoolFs::new(pool)` makes the file system of a pool you hold, for
+  `create_in`, and `PoolFs::get_threadpool()` gives it back. `GkThreadPool` is re-exported at the crate root.
 - A failed file call reports why: a panic in a call is an `io::Error` ("task panicked"), a call cancelled by a pool that
   was shut down is "task was cancelled" (it was "the I/O worker stopped" for both).
 
 ### Changed
 
-- **Breaking:** `PoolFs::configure_default` is removed with the process-wide pool: a `PoolFs` without a pool makes its own, so
-  every store opened without a file system has its own 2 threads. Share one pool with `PoolFs::new(pool)` instead.
+- **Breaking:** `PoolFs::configure_default` and the process-wide pool are removed, and so is `Default` for `PoolFs`: the store
+  owns the pool decision (see Added). Every store made without a pool has its own 2 threads; share one pool with
+  `AsyncStore::builder().thread_pool(pool)`.
 - **Breaking:** `PoolOptions`, `PoolFs::with_threads` and `PoolFs::with_options` are removed: make the pool with
-  `GkThreadPool::builder()` (or `GkThreadPool::new(n)`) and give it to `PoolFs::new`. The `producers` limit is gone;
+  `GkThreadPool::builder()` (or `GkThreadPool::new(n)`) and give it to `AsyncStore::builder().thread_pool(..)`. The `producers` limit is gone;
   the thread pool gives every spawning thread a queue lane of its own and a full ring doubles.
-- The pool that a `PoolFs` makes for itself (2 threads, named `logsquash-io-<n>`) starts its threads when the `PoolFs` is
-  made, not at the first file call, and `PoolFs::new(None)` and `PoolFs::default()` panic if the operating system gives it no
-  thread (the old pool then ran the calls on the calling thread). Its threads exit when the last handle of the pool is
-  dropped.
+- The pool that a store makes for itself starts its threads when the store is made, not at the first file call. If the
+  operating system gives it no thread the constructor returns `Error::Io` (the old pool then ran the calls on the calling
+  thread). Its threads exit when the last handle of the pool is dropped (the store, its dataframes and its files).
 - The minimum Rust version is **1.88** (it was 1.85), the thread pool's; raising it is a minor version bump.
 - Dependencies: `adaptif-gatotkaca-utils` 0.18.1 to 0.19.0 and the new `adaptif-gatotkaca-threadpool` 0.2.0. Utils 0.19
   removed `GkTreiberMpmc` and `FastU64Map`: the scan memos of `query.rs` use a `HashMap` with a hasher that takes the key as

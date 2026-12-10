@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 mod async_store;
-pub use async_store::{AsyncFrame, AsyncFrameRows, AsyncRowIds, AsyncStore};
+pub use async_store::{AsyncFrame, AsyncFrameRows, AsyncRowIds, AsyncStore, AsyncStoreBuilder};
 
 const MANIFEST_MAGIC: &[u8; 8] = b"LSQMANI1";
 const HEAP_MAGIC: &[u8; 8] = b"LSQHEAP1";
@@ -6869,10 +6869,16 @@ mod tests {
 
     /// [`TestFs`] for an [`AsyncStore`]: the same counters, pauses and injected failures, in front of a [`PoolFs`], so the
     /// calls do suspend their task. The controls are those of the `TestFs` it derefs to.
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct AsyncTestFs {
         controls: TestFs,
         pool: PoolFs,
+    }
+
+    impl Default for AsyncTestFs {
+        fn default() -> Self {
+            Self { controls: TestFs::default(), pool: PoolFs::new(GkThreadPool::new(2)) }
+        }
     }
 
     impl std::ops::Deref for AsyncTestFs {
@@ -7291,7 +7297,7 @@ mod tests {
         is_send_and_sync::<AsyncFrameRows<'static>>();
 
         let dir = tempfile::tempdir().unwrap();
-        let (path, fs) = (dir.path().join("store"), PoolFs::default());
+        let (path, fs) = (dir.path().join("store"), PoolFs::new(GkThreadPool::new(2)));
         is_send(&AsyncStore::create(&path, options()));
         is_send(&AsyncStore::open(&path, options()));
         is_send(&AsyncStore::open_read_only(&path, options()));
@@ -7575,16 +7581,57 @@ mod tests {
         }
     }
 
-    /// The store gives back the pool it runs on: the one it was given, which the program may share.
+    /// A store that is given a pool runs on it, shares it with the program and does not own it: `is_my_pool` is `false`.
     #[test]
-    fn the_async_store_gives_back_its_pool() {
+    fn an_async_store_given_a_pool_runs_on_it() {
         let dir = tempfile::tempdir().unwrap();
         let pool = GkThreadPool::new(3);
-        let store = block_on(AsyncStore::create_in(PoolFs::new(pool.clone()), dir.path(), options())).0.unwrap();
+        let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
+        assert!(!store.is_my_pool());
         assert_eq!(store.get_threadpool().stats().threads, 3);
         // the store works on it, and the program can spawn on it too
         block_on(store.create_frame("logs", schema())).0.unwrap();
         assert_eq!(block_on(pool.spawn(|| 5)).0.unwrap(), 5);
+        drop(store);
+        // the other ways in with a pool of the program's: the builder's other methods, and a file system of the caller's
+        let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).open(dir.path(), options())).0.unwrap();
+        assert!(!store.is_my_pool());
+        drop(store);
+        let reader = block_on(AsyncStore::builder().thread_pool(pool.clone()).open_read_only(dir.path(), options())).0.unwrap();
+        assert!(!reader.is_my_pool());
+        drop(reader);
+        block_on(AsyncStore::builder().thread_pool(pool.clone()).build_indexes(dir.path(), options())).0.unwrap();
+        let store = block_on(AsyncStore::open_in(PoolFs::new(pool), dir.path(), options())).0.unwrap();
+        assert!(!store.is_my_pool(), "a file system of the caller's is the caller's pool");
+    }
+
+    /// A store that is given none makes its own pool, and the pool lives as long as what the store handed out does.
+    #[test]
+    fn an_async_store_without_a_pool_makes_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = block_on(AsyncStore::create(dir.path(), options())).0.unwrap();
+        assert!(store.is_my_pool());
+        assert_eq!(store.get_threadpool().stats().threads, 2);
+        let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
+        (0..5).for_each(|id| _ = push(&frame, id));
+        block_on(store.commit()).0.unwrap();
+        // a dataframe outlives the handle of its store, and reads through the file system of the store, so the pool does too
+        drop(store);
+        assert_eq!(block_on(frame.row(3)).0.unwrap()[0], OwnedValue::U64(3));
+        drop(frame);
+        for builder in [AsyncStore::builder(), AsyncStore::builder().clone()] {
+            let reader = block_on(builder.open_read_only(dir.path(), options())).0.unwrap();
+            assert!(reader.is_my_pool());
+            assert_eq!(block_on(block_on(reader.frame("logs")).0.unwrap().len()).0.unwrap(), 5);
+        }
+        assert!(block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap().is_my_pool());
+        // each store made its own: they are not one pool
+        let (first, second) = (
+            block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap(),
+            block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap(),
+        );
+        assert!(first.get_threadpool().shutdown_timeout(std::time::Duration::from_secs(30)));
+        assert_eq!(block_on(block_on(second.frame("logs")).0.unwrap().row(0)).0.unwrap()[0], OwnedValue::U64(0));
     }
 
     /// A commit whose future is dropped while it writes left nobody to finish it or to undo it: the store keeps its

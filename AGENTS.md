@@ -56,10 +56,11 @@ commands) are in [README.md](README.md). This guide describes 0.6.1 and the chan
     (a new chunk file of the pending buffer). With many producing tasks or threads, use the ingest writer (see
     [The ingest writer](README.md#the-ingest-writer)) instead of calling it from each.
 13. **The file calls of an `AsyncStore` run on a `GkThreadPool`** (`adaptif-gatotkaca-threadpool`). To share a pool with the
-    rest of the program, keep a clone and give the store `PoolFs::new(pool.clone())` (`AsyncStore::open_in`, `create_in`);
-    `store.get_threadpool()` gives it back. Without one (`AsyncStore::create`, `PoolFs::new(None)`, `PoolFs::default()`) the
-    file system makes a pool of its own, 2 threads, and `PoolFs::is_my_pool()` is `true`. The file calls wait in the pool's
-    queue behind your own work: do not put long blocking work on a pool with fewer threads than both need.
+    rest of the program, keep a clone and give it to the store: `AsyncStore::builder().thread_pool(pool.clone()).create(..)`
+    (`open`, `open_read_only`, `build_indexes` too); `store.get_threadpool()` gives it back and `store.is_my_pool()` is
+    `false`. Without one (`AsyncStore::create(..)`, a builder without `thread_pool`) the store makes a pool of its own, 2
+    threads, and `is_my_pool()` is `true`. The file calls wait in the pool's queue behind your own work: do not put long
+    blocking work on a pool with fewer threads than both need.
 
 ## 2. Errors
 

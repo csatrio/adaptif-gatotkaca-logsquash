@@ -69,8 +69,8 @@ pub use query::{Filter, OrderBy, Page, PageResult, Query, TextMatch};
 pub use schema::{Column, ColumnFlags, Schema};
 pub use splitter::{ColumnSplitter, DefaultSplitter, JsonEscapeSplitter, Splitter};
 pub use store::{
-    AsyncFrame, AsyncFrameRows, AsyncRowIds, AsyncStore, CacheOptions, CommitPolicy, CommitTrigger, Frame, FrameRows, IndexCache,
-    IndexReport, PendingMode, RecoveryReport, RowIds, Store, StoreLayout, StoreOptions,
+    AsyncFrame, AsyncFrameRows, AsyncRowIds, AsyncStore, AsyncStoreBuilder, CacheOptions, CommitPolicy, CommitTrigger, Frame, FrameRows,
+    IndexCache, IndexReport, PendingMode, RecoveryReport, RowIds, Store, StoreLayout, StoreOptions,
 };
 pub use tokenizer::{StreamStats, Symbol, Tokenizer, TokenizerOptions, analyze, symbols};
 pub use types::{ColumnType, OwnedValue, Value};
