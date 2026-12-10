@@ -21,7 +21,7 @@ The blocking pool of `PoolFs` is now `adaptif-gatotkaca-threadpool`, and you can
   re-exported at the crate root.
 - **The pool belongs to the store and ends with it.** The `AsyncStore` is the one strong owner of its pool; `PoolFs`, the
   files and so the dataframes and cursors hold a weak handle. A dataframe that outlives its `AsyncStore` no longer keeps
-  the pool's threads alive: its file calls fail with `Error::Io` ("the store was dropped, and its thread pool with it").
+  the pool's threads alive: its file calls fail with `Error::Io` ("the store was dropped").
   Keep the store as long as you use its frames. (`PoolFs` has no public constructor and no `get_threadpool`.)
 - A failed file call reports why: a panic in a call is an `io::Error` ("task panicked"), a call cancelled by a pool that
   was shut down is "task was cancelled" (it was "the I/O worker stopped" for both).
@@ -41,6 +41,38 @@ The blocking pool of `PoolFs` is now `adaptif-gatotkaca-threadpool`, and you can
 - Dependencies: `adaptif-gatotkaca-utils` 0.18.1 to 0.19.0 and the new `adaptif-gatotkaca-threadpool` 0.2.0. Utils 0.19
   removed `GkTreiberMpmc` and `FastU64Map`: the scan memos of `query.rs` use a `HashMap` with a hasher that takes the key as
   its hash (same behaviour). The examples run their futures with `gk_block_on` of utils 0.19.
+
+### Fixed
+
+- **Pending buffer, crash recovery:** a writer killed between the two stores of `publish`, when the row had opened a new
+  chunk file that starts exactly at the published length, left a counted chunk that a reader mapped and the next writer
+  kept; a bigger entry then made a second chunk with the same start, and no reader could open the buffer (`Corrupt`
+  "chunk start offset"; a writable open then dropped every pending row of the epoch). A chunk that starts at or past the
+  length is not mapped now.
+- Files of one dataframe's pending buffer damaged or incomplete after a power loss (a zeroed `.ctr`, a counted chunk that
+  is gone) no longer make the folder unopenable: a writable open starts that buffer again empty and reports
+  `RecoveryReport::pending_files_missing`; an epoch whose words chunk is gone counts as missing, as a damaged header does.
+  A store that only reads still reports the damage.
+- Read-only counter maps are loaded `Relaxed` plus an acquire fence, not with an acquire load (the standard allows only
+  relaxed loads on read-only memory).
+- A sealed folder opened for writing marks its leftover epoch sealed before deleting it (it did not, `keep` being empty), so a
+  reader still on it moves on.
+- Date and time text with a fraction finer than a nanosecond (`...:30.0000000001`) is a `DateParse` error; chrono skipped
+  the digits after the ninth and the column stored the value without them. `Column::format_value` names its column in a
+  `DateParse` error.
+- A read-only frame that follows a writer fails with `Error::Io` ("the store was dropped") when its store was dropped, instead
+  of answering `len`, `count` and `rows` from its last snapshot; `Store::verify` picks up the writer's commits first;
+  `commit_if_full` on a read-only store is `Error::ReadOnly` (as `commit_if_due`); `build_indexes` returns the error of its
+  last directory sync (DESIGN 16.4).
+- A manifest with a correct checksum but impossible values is `Error::Corrupt`: version 0, a segment file name that is not a
+  plain `.seg` name (it was joined to the folder), an epoch or segment number that cannot advance. A corrupt word table
+  count cannot wrap on a 32-bit target.
+
+### Changed (performance)
+
+- `Frame::search_page` without an order keeps only the rows of the page (memory of the page, not of the matches).
+- A writable open looks up the stray segment and index files in a hash set (it was quadratic in the number of segments);
+  a row with no new word no longer rewrites the pending words counters.
 
 ### Removed
 

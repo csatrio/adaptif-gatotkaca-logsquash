@@ -66,6 +66,7 @@ impl Column {
         }
         crate::datetime::format(self.ty, &self.text_format, value).map(Some).map_err(|e| match e {
             Error::TypeMismatch { .. } => Error::TypeMismatch { column: self.name.clone() },
+            Error::DateParse { reason, .. } => Error::DateParse { column: self.name.clone(), reason },
             other => other,
         })
     }

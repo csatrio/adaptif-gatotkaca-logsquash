@@ -291,7 +291,7 @@ impl SegmentIndex {
             return Ok(None);
         }
         let mut r = Reader::new(entry(lo));
-        let (_, offset, count) = (r.u64()?, r.u64()? as usize, r.u32()? as usize);
+        let (_, offset, count) = (r.u64()?, usize::try_from(r.u64()?).map_err(|_| Error::Corrupt("posting list"))?, r.u32()? as usize);
         let section = &self.bytes[term.post_offset..term.post_offset + term.post_len];
         // The index file is checked against its checksum only by `verify`: every varint is at least one byte, so a
         // damaged count above the bytes left must not size the allocation (it could abort the process).
@@ -349,7 +349,12 @@ impl WordTable {
     fn from_file(bytes: FileBytes) -> Result<Self> {
         let count = bytes.get(8..12).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize);
         match count {
-            Some(count) if bytes.starts_with(WORD_MAGIC) && bytes.len() == 12 + 4 * count + 8 => Ok(Self { bytes, count }),
+            // checked: on a 32-bit target `4 * count` of a damaged count wraps into a plausible length
+            Some(count)
+                if bytes.starts_with(WORD_MAGIC) && count.checked_mul(4).and_then(|n| n.checked_add(12 + 8)) == Some(bytes.len()) =>
+            {
+                Ok(Self { bytes, count })
+            }
             _ => Err(Error::Corrupt("word table file")),
         }
     }

@@ -13,8 +13,8 @@
 //! - Slices are bounded by the mapped capacity of their chunk, so even a wrong length cannot reach outside a mapping.
 //! - Chunk and counter files are never resized or truncated while they exist. They appear by rename, already fully
 //!   initialized, and are only deleted when no counter publishes them (or the whole epoch is over).
-//! - Counters are `AtomicU64` values at 8-aligned offsets of a page-aligned map. A read-only map only loads them, which
-//!   is allowed on read-only memory for lock-free atomics of at most 8 bytes.
+//! - Counters are `AtomicU64` values at 8-aligned offsets of a page-aligned map. A read-only map only loads them, and
+//!   only with `Relaxed` loads (then an acquire fence): the standard allows no other atomic access on read-only memory.
 //!
 //! Counters are native-endian: the files belong to one machine. A byte-order mark rejects files from another one.
 
@@ -171,9 +171,15 @@ impl CounterFile {
         self.slots
     }
 
-    /// Loads a slot with acquire ordering.
+    /// Loads a slot with acquire ordering. On a read-only map the load is `Relaxed` followed by an acquire fence: the
+    /// standard allows only (small) relaxed loads on read-only memory, and the fence gives the same ordering.
     pub(crate) fn load(&self, index: usize) -> u64 {
-        self.slot(index).load(Ordering::Acquire)
+        if self.writable {
+            return self.slot(index).load(Ordering::Acquire);
+        }
+        let value = self.slot(index).load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        value
     }
 
     /// Stores a slot with release ordering. Panics on a read-only counter file.
@@ -341,7 +347,7 @@ impl Region {
             return Ok((region, None));
         }
         let chunks = region.chunks.load();
-        // `refresh` mapped the chunks that start at or before the length. More counted ones are left by a writer
+        // `refresh` mapped the chunks that start before the length. More counted ones are left by a writer
         // killed between the two stores of `publish`: they hold only bytes of a row never published, and the cursor
         // (at the length) is before their start, so they are unpublished and deleted here.
         if region.counters.load(chunks_slot) > chunks.len() as u64 {
@@ -394,10 +400,10 @@ impl Region {
             if !ordered {
                 return Err(Error::Corrupt("chunk start offset"));
             }
-            // A chunk that starts past the length holds no published byte yet. It may never hold one: a writer killed
+            // A chunk that starts at or past the length holds no published byte yet. It may never hold one: a writer killed
             // between the two stores of `publish` leaves the count ahead, and the writer that opens next deletes that
             // chunk and makes another under the same name (see `open`). Mapped now, it would be kept in its place.
-            if chunk.start > len {
+            if chunk.start >= len {
                 break;
             }
             chunks.push(Arc::new(chunk));
@@ -843,6 +849,35 @@ mod tests {
         let len = other.refresh().unwrap();
         assert_eq!(read_all(&other, len), [0, 3, 4, 5]);
         assert_eq!(read_all(&region, region.published_len()), [0, 3, 4, 5]);
+    }
+
+    /// The same cut when the counted chunk starts exactly at the published length (the cut row opened the chunk). A writer
+    /// that kept it would put a bigger entry in a second chunk with the same start, and no reader could open the region.
+    #[test]
+    fn a_publish_cut_at_a_chunk_boundary_leaves_no_two_chunks_with_one_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (counters, region, mut w) = writer(dir.path());
+        w.append(&region, &record(0, 1000)).unwrap();
+        w.publish(&region);
+        let published = region.published_len();
+        w.append(&region, &record(1, 4000)).unwrap(); // does not fit the rest of the first chunk
+        assert_eq!(region.chunk_count(), 2);
+        counters.store(1, 2); // the count is stored, the length is not
+        drop((region, w));
+
+        let other = reader(dir.path(), SMALL);
+        assert_eq!((other.refresh().unwrap(), other.chunk_count()), (published, 1), "it holds nothing published");
+        let (region, mut w) = open_writer(&dir.path().join("r"), counters.clone());
+        assert_eq!((region.chunk_count(), counters.load(1), w.written_len()), (1, 1, published));
+        // bigger than the chunk that was cut would have been
+        for (number, payload) in [(2, 9000), (3, 10)] {
+            w.append(&region, &record(number, payload)).unwrap();
+        }
+        w.publish(&region);
+        let fresh = reader(dir.path(), SMALL);
+        let len = fresh.refresh().unwrap();
+        assert_eq!(read_all(&fresh, len), [0, 2, 3]);
+        assert_eq!(read_all(&region, region.published_len()), [0, 2, 3]);
     }
 
     #[test]

@@ -483,6 +483,10 @@ impl Manifest {
         if version > FORMAT_VERSION || r.u8()? != SPLITTER_VERSION {
             return Err(Error::UnsupportedVersion);
         }
+        if version == 0 {
+            // there is no format 0: it would be read as format 1, without the epoch and the pending buffer
+            return Err(Error::Corrupt("manifest version"));
+        }
         let sealed = r.u8()? != 0;
         let packed = match if version >= 3 { r.u8()? } else { 0 } {
             0 => false,
@@ -496,9 +500,17 @@ impl Manifest {
             let name = r.str()?;
             let schema = read_schema(&mut r)?;
             let next_segment = r.u32()?;
+            if next_segment == u32::MAX {
+                return Err(Error::Corrupt("manifest next segment number"));
+            }
             let mut segments = Vec::new();
             for _ in 0..r.varint()? {
                 let (file, rows) = (r.str()?, r.u64()?);
+                // the name is joined to the folder (and, with `.seg` made `.idx`, again): a single plain file name, or the
+                // manifest of a hostile folder would point outside it
+                if file.is_empty() || file.contains(['/', '\\']) || file == ".." || (!packed && !file.ends_with(".seg")) {
+                    return Err(Error::Corrupt("manifest segment file name"));
+                }
                 let place = if packed { Some(PackPlace { segment: part(&mut r)?, index: part(&mut r)? }) } else { None };
                 segments.push(SegmentMeta { file, rows, place });
             }
@@ -506,6 +518,10 @@ impl Manifest {
         }
         let (epoch, store_id, mapped, pending_dir) = if version >= 2 {
             let epoch = r.u64()?;
+            if epoch == u64::MAX {
+                // the next commit freezes into `epoch + 1`
+                return Err(Error::Corrupt("manifest epoch"));
+            }
             let store_id = (u128::from(r.u64()?) << 64) | u128::from(r.u64()?);
             (epoch, store_id, r.u8()? != 0, r.str()?)
         } else {
@@ -530,6 +546,11 @@ impl Manifest {
         }
         Ok(Self { sealed, heap_bytes, heap_words, frames, epoch, store_id, mapped, pending_dir, pack })
     }
+}
+
+/// The name of the index file of the segment file `file` (`Manifest::decode` made sure it ends with `.seg`).
+fn index_file_name(file: &str) -> String {
+    format!("{}.idx", file.strip_suffix(".seg").unwrap_or(file))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -651,6 +672,35 @@ impl Pending {
             return Ok((Self::mapped(frame, schema), writer));
         }
         Ok((Self::memory(schema, words, options), None))
+    }
+
+    /// [`Pending::open`] for the opening of a store. When the store is writable, files of a frame that a power loss left
+    /// damaged or incomplete (the manifest is synced, they are not) must not leave a folder that no store can open: the
+    /// frame's buffer then starts again, empty, as when its epoch is missing, and `lost` says so
+    /// (`RecoveryReport::pending_files_missing`). A store that only reads reports the error: it cannot repair.
+    fn open_recovering(
+        epoch: Option<&Arc<Epoch>>,
+        id: usize,
+        schema: &Schema,
+        words: &Arc<Words>,
+        options: &StoreOptions,
+        writable: bool,
+    ) -> Result<(Self, Option<FrameWriter>, bool)> {
+        let damaged = match Self::open(epoch, id, schema, words, options) {
+            Ok((pending, writer)) => return Ok((pending, writer, false)),
+            Err(Error::Corrupt(_)) => true,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e),
+        };
+        match epoch {
+            Some(epoch) if damaged && writable => {
+                epoch.remove_frame_files(id)?;
+                let (pending, writer) = Self::open(Some(epoch), id, schema, words, options)?;
+                Ok((pending, writer, true))
+            }
+            // unreachable without an epoch (nothing was read), and a reader cannot repair
+            _ => Self::open(epoch, id, schema, words, options).map(|(pending, writer)| (pending, writer, false)),
+        }
     }
 
     /// [`Pending::open`] for a store that only reads.
@@ -1098,7 +1148,12 @@ impl<F> Frame<F>, async trait FrameAsync {
         if !self.follows.load(Ordering::Acquire) {
             return self.snapshot();
         }
-        let shared = self.shared.get().and_then(Weak::upgrade);
+        // A store that follows a writer and was dropped can no longer pick up what the writer commits: reading on from the
+        // last snapshot would show a stale count as the truth (as `len` says: a zero would look like an empty dataframe).
+        let shared = match self.shared.get() {
+            Some(store) => Some(store.upgrade().ok_or_else(|| Error::Io(std::io::Error::other(crate::fs::STORE_GONE)))?),
+            None => None,
+        };
         let mut tries = 0;
         loop {
             if let Some(shared) = &shared {
@@ -1227,12 +1282,21 @@ impl<F> Frame<F>, async trait FrameAsync {
     pub fn search_page(&self, query: &Query, page: &Page) -> Result<PageResult> {
         let view = aw!(self.view())?;
         let prepared = query::prepare(query, &self.schema, &self.words, &self.tokenizer)?;
-        let (mut rows, mut unit): (Vec<u64>, usize) = (Vec::new(), 0);
+        let (mut rows, mut unit, mut total): (Vec<u64>, usize, u64) = (Vec::new(), 0, 0);
+        // Without an order the page is a window of the matches in row order: only the rows in the window are kept (the
+        // rest are counted), so the memory is that of the page, not of the matches. With an order every match needs its key.
+        let window = (page.offset as u64, (page.offset as u64).saturating_add(page.limit as u64));
         while let Some(found) = aw!(self.search_unit(&view, &prepared, unit))? {
-            rows.extend(found);
+            if page.order_by.is_none() {
+                let len = found.len() as u64;
+                let (from, to) = (window.0.saturating_sub(total).min(len) as usize, window.1.saturating_sub(total).min(len) as usize);
+                rows.extend_from_slice(&found[from..to]);
+            } else {
+                rows.extend_from_slice(&found);
+            }
+            total += found.len() as u64;
             unit += 1;
         }
-        let total = rows.len() as u64;
         if let Some(order) = page.order_by {
             let column = self.schema.columns().get(order.column).ok_or_else(|| Error::ColumnOutOfRange)?;
             if column.ty.is_variable() {
@@ -1269,7 +1333,10 @@ impl<F> Frame<F>, async trait FrameAsync {
             }
             rows = keyed.into_iter().map(|(_, row)| row).collect();
         }
-        Ok(PageResult { total, rows: rows.into_iter().skip(page.offset).take(page.limit).collect() })
+        // ordered rows are the first `offset + limit` of the order: the page skips `offset` of them; unordered rows are
+        // the window itself already
+        let skip = if page.order_by.is_some() { page.offset } else { 0 };
+        Ok(PageResult { total, rows: rows.into_iter().skip(skip).take(page.limit).collect() })
     }
 
     /// The cells of `column` to sort `rows` by (`None` for null), in the order of `rows`: ascending row numbers of
@@ -1882,7 +1949,7 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
             Some(place) if place.index == Part::NONE => None,
             Some(place) => Some(IndexSource::Pack(dir.join(INDEXES_FILE), place.index)),
             None => {
-                let path = dir.join(meta.file.replace(".seg", ".idx"));
+                let path = dir.join(index_file_name(&meta.file));
                 if aw!(self.exists(&path))? { Some(IndexSource::File(path)) } else { None }
             }
         };
@@ -2206,9 +2273,13 @@ impl<F> Store<F>, async trait StoreAsync {
         }
         if writable {
             // a packed folder has no file of a segment or an index: the names in its manifest are labels
-            let named = manifest.frames.iter().filter(|_| manifest.pack.is_none());
-            let known: Vec<String> =
-                named.flat_map(|f| f.segments.iter().flat_map(|s| [s.file.clone(), s.file.replace(".seg", ".idx")])).collect();
+            let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if manifest.pack.is_none() {
+                for segment in manifest.frames.iter().flat_map(|f| &f.segments) {
+                    known.insert(index_file_name(&segment.file));
+                    known.insert(segment.file.clone());
+                }
+            }
             for entry in aw!(fs.read_dir(dir))? {
                 let name = entry.to_string_lossy().into_owned();
                 let stray = (name.ends_with(".seg") || (name.ends_with(".idx") && name != "words.idx")) && !known.contains(&name);
@@ -2281,14 +2352,17 @@ impl<F> Store<F>, async trait StoreAsync {
                 segments.push(Arc::new(aw!(fs.open_segment(dir, segment, meta.schema.len(), start, options, home))?));
                 start += segment.rows;
             }
-            let (pending, frame_writer) = Pending::open(epochs.live.as_ref(), id, &meta.schema, &words, options)?;
+            let (pending, frame_writer, lost) = Pending::open_recovering(epochs.live.as_ref(), id, &meta.schema, &words, options, writable)?;
+            recovery.pending_files_missing |= lost;
             writer_state.frames.push(frame_writer);
             recovery.pending_rows += pending.rows()?;
             let mut state = FrameState::new(segments, start, meta.next_segment, pending);
             if epochs.committing.is_some() {
                 // frozen by a commit that a crash interrupted: it takes no more rows, so its writer is only asked for
                 // what the segment is written from
-                let (committing, frozen_writer) = Pending::open(epochs.committing.as_ref(), id, &meta.schema, &words, options)?;
+                let (committing, frozen_writer, lost) =
+                    Pending::open_recovering(epochs.committing.as_ref(), id, &meta.schema, &words, options, writable)?;
+                recovery.pending_files_missing |= lost;
                 committing.freeze(frozen_writer.as_ref());
                 recovery.pending_rows += committing.rows()?;
                 state.committing = Some(Arc::new(committing));
@@ -2479,6 +2553,9 @@ impl<F> Store<F>, async trait StoreAsync {
 
     /// Commits if any dataframe has at least `segment_rows` pending rows. Returns whether it committed.
     pub fn commit_if_full(&self) -> Result<bool> {
+        if self.shared.read_only {
+            return Err(Error::ReadOnly);
+        }
         let rows = self.shared.options.segment_rows as u64;
         let mut full = false;
         for frame in self.shared.frames.load().iter() {
@@ -2595,7 +2672,7 @@ impl<F> Store<F>, async trait StoreAsync {
                 continue;
             }
             for segment in &frame.segments {
-                let index_path = dir.join(segment.file.replace(".seg", ".idx"));
+                let index_path = dir.join(index_file_name(&segment.file));
                 if aw!(fs.exists(&index_path))? {
                     continue;
                 }
@@ -2611,7 +2688,8 @@ impl<F> Store<F>, async trait StoreAsync {
             aw!(fs.write_file_atomically(&table, WordTable::encode(&words)))?;
             report.word_table_written = true;
         }
-        aw!(fs.sync_dir_quietly(dir));
+        // not quiet: no commit point is behind it, and an index that is not durable is the caller's to know (DESIGN 16.4)
+        aw!(fs.sync_dir(dir))?;
         Ok(report)
     }
 
@@ -2648,6 +2726,9 @@ impl<F> Store<F>, async trait StoreAsync {
     /// Checks every stored checksum (all blocks of the heap, the segment indexes and the word table). Reads every file.
     pub fn verify(&self) -> Result<()> {
         let s = &self.shared;
+        // a store that follows a writer first picks up what the writer committed, so that the segments checked are those
+        // of the manifest that is read
+        aw!(s.refresh())?;
         let manifest = aw!(s.fs.read_manifest(&s.dir))?;
         let heap = aw!(s.fs.read_heap(&s.dir.join("heap.bin"), manifest.heap_bytes))?;
         decode_heap(&heap, manifest.heap_words, |_, _| Ok(()))?;
@@ -3210,7 +3291,7 @@ impl<F> Shared<F>, async trait SharedAsync {
         // No manifest names the file yet, so nobody reads it.
         aw!(self.fs.write_whole_file(&self.dir.join(file), segment))?;
         if let Some(index) = index {
-            aw!(self.fs.write_file_atomically(&self.dir.join(file.replace(".seg", ".idx")), index))?;
+            aw!(self.fs.write_file_atomically(&self.dir.join(index_file_name(file)), index))?;
         }
         Ok(())
     }
@@ -3221,7 +3302,7 @@ impl<F> Shared<F>, async trait SharedAsync {
     /// (`Store::open_from`).
     fn remove_segment_files(&self, file: &str) {
         let _ = aw!(self.fs.remove_file(&self.dir.join(file)));
-        let _ = aw!(self.fs.remove_file(&self.dir.join(file.replace(".seg", ".idx"))));
+        let _ = aw!(self.fs.remove_file(&self.dir.join(index_file_name(file))));
     }
 
     /// Read-only stores: picks up a commit of the writer, and follows it into the next epoch when it starts one
@@ -4738,6 +4819,11 @@ mod tests {
         assert_eq!(shown(0, 2), "21.11.2026");
         assert_eq!(shown(2, 3), "00:00:00.000000000");
         assert_eq!(schema.columns()[4].format_value(&OwnedValue::Null).unwrap(), None);
+        // a value that cannot be written names its column too
+        let rfc = Column::new("when", ColumnType::TimestampSec).text_format("builtin:rfc2822");
+        assert!(
+            matches!(rfc.format_value(&OwnedValue::TimestampSec(1_700_000_000_000)), Err(Error::DateParse { ref column, .. }) if column == "when")
+        );
 
         // a bad value names its column and adds nothing, not even the new words of the other columns
         let words_before = store.words().word_count();
@@ -5732,6 +5818,70 @@ mod tests {
         assert_eq!(reader.words_with_prefix("us", 2).unwrap(), ["user0", "user1"]);
         drop((frame, store, seen, reader));
         assert_eq!(folder_files(dir.path()), PACKED_FILES);
+    }
+
+    /// An unordered page is a window of the matches in row order, taken while they are counted: the same rows as slicing the
+    /// whole result, over segments and the pending rows, for every window that starts or ends on a unit boundary or not.
+    #[test]
+    fn an_unordered_page_is_a_window_of_the_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", search_schema(true)).unwrap();
+        let mut id = 0;
+        for batch in [13, 0, 20, 7] {
+            (0..batch).for_each(|_| {
+                push_search_row(&frame, id);
+                id += 1;
+            });
+            store.commit().unwrap();
+        }
+        (0..9).for_each(|_| {
+            push_search_row(&frame, id);
+            id += 1;
+        });
+        for query in [Query::new().word(2, "request"), Query::new().word(2, "timeout"), Query::new().word(2, "nonexistent")] {
+            let all: Vec<u64> = frame.search(&query).unwrap().map(|r| r.unwrap()).collect();
+            for offset in [0, 1, 12, 13, 14, 33, 40, 49, 60] {
+                for limit in [0, 1, 5, 13, 100] {
+                    let page = frame.search_page(&query, &Page { order_by: None, offset, limit }).unwrap();
+                    let expected: Vec<u64> = all.iter().copied().skip(offset).take(limit).collect();
+                    assert_eq!((page.total, page.rows), (all.len() as u64, expected), "offset {offset} limit {limit}");
+                }
+            }
+        }
+    }
+
+    /// A manifest with a correct checksum but impossible values is `Corrupt` when it is decoded: no format 0, no segment
+    /// name that leaves the folder, no epoch or segment number that cannot advance.
+    #[test]
+    fn a_manifest_with_impossible_values_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), StoreOptions { pending: PendingMode::Memory, ..options() }).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..5).for_each(|id| _ = push(&frame, id));
+        store.commit().unwrap();
+        drop((frame, store));
+        let good = read_manifest(dir.path()).unwrap();
+        assert_eq!(Manifest::decode(&good.encode()).unwrap(), good);
+        let refuse = |label: &str, change: fn(&mut Manifest)| {
+            let mut manifest = good.clone();
+            change(&mut manifest);
+            assert!(matches!(Manifest::decode(&manifest.encode()), Err(Error::Corrupt(_))), "{label}");
+        };
+        for name in ["/etc/hostname", "../x.seg", "a/b.seg", "a\\b.seg", "", "..", "no-suffix"] {
+            let mut manifest = good.clone();
+            manifest.frames[0].segments[0].file = name.to_owned();
+            assert!(matches!(Manifest::decode(&manifest.encode()), Err(Error::Corrupt(_))), "{name:?}");
+        }
+        refuse("epoch", |m| m.epoch = u64::MAX);
+        refuse("next segment", |m| m.frames[0].next_segment = u32::MAX);
+        // no format 0
+        let mut bytes = good.encode();
+        let body = bytes.len() - 8;
+        bytes[8..12].copy_from_slice(&0u32.to_le_bytes());
+        let sum = xxh3(&bytes[..body], 0);
+        bytes[body..].copy_from_slice(&sum.to_le_bytes());
+        assert!(matches!(Manifest::decode(&bytes), Err(Error::Corrupt("manifest version"))));
     }
 
     /// A packed manifest that names a range outside the committed length of its file, or an unknown layout, is refused
@@ -7665,6 +7815,12 @@ mod tests {
             assert!(weak_pool.upgrade().is_none(), "own pool: {own}: the pool went with the store, the frame is left");
             let error = block_on(frame.row(0)).0.unwrap_err();
             assert!(matches!(&error, Error::Io(_)) && error.to_string().contains(crate::fs::STORE_GONE), "{error}");
+            // also a read that needs no file: with the pending rows mapped the reader follows a writer, and no store is left
+            // to pick up its commits (without the feature it follows nobody and answers from its snapshot)
+            if cfg!(feature = "mmap") {
+                let error = block_on(frame.len()).0.unwrap_err();
+                assert!(matches!(&error, Error::Io(_)) && error.to_string().contains(crate::fs::STORE_GONE), "{error}");
+            }
         }
         // the pool that the program shared goes on working for the program
         assert_eq!(block_on(program_pool.spawn(|| 9)).0.unwrap(), 9);
@@ -7749,6 +7905,44 @@ mod tests {
         assert_eq!(push(&frame, 10), 10);
         store.commit().unwrap();
         store.verify().unwrap();
+    }
+
+    /// The same for the files of one dataframe: a zeroed counter file, or a chunk that its counter names and that is gone,
+    /// must not leave a folder that no store can open. A writable open starts that dataframe's buffer again and reports
+    /// it; a store that only reads reports the damage instead of guessing.
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn damaged_files_of_one_dataframe_do_not_brick_the_folder() {
+        for damage in ["zeroed counters", "missing chunk"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::create(dir.path(), options()).unwrap();
+            let frame = store.create_frame("logs", schema()).unwrap();
+            (0..10).for_each(|id| _ = push(&frame, id));
+            store.commit().unwrap();
+            (10..15).for_each(|id| _ = push(&frame, id));
+            drop((frame, store));
+            let files = |suffix: &str| -> Vec<std::path::PathBuf> {
+                let found = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().path());
+                found.filter(|path| path.to_string_lossy().contains(suffix)).collect()
+            };
+            if damage == "zeroed counters" {
+                let ctr = files(".f0.ctr");
+                assert_eq!(ctr.len(), 1, "{ctr:?}");
+                std::fs::write(&ctr[0], vec![0u8; 4096]).unwrap();
+            } else {
+                let cells = files(".f0.cells.0000");
+                assert_eq!(cells.len(), 1, "{cells:?}");
+                std::fs::remove_file(&cells[0]).unwrap();
+            }
+            assert!(Store::open_read_only(dir.path(), options()).is_err(), "{damage}: a reader cannot repair it");
+            let store = Store::open(dir.path(), options()).unwrap();
+            assert_eq!(store.recovery(), RecoveryReport { pending_rows: 0, pending_files_missing: true }, "{damage}");
+            let frame = store.frame("logs").unwrap();
+            assert_eq!(frame.len().unwrap(), 10, "{damage}: the committed rows, not the lost pending ones");
+            assert_eq!(push(&frame, 10), 10);
+            store.commit().unwrap();
+            store.verify().unwrap();
+        }
     }
 
     /// A seal that was killed after its manifest leaves the epoch of its last pending rows. A writable open of the

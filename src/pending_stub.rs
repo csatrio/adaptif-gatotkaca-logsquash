@@ -97,6 +97,10 @@ impl Epoch {
         match *self {}
     }
 
+    pub(crate) fn remove_frame_files(&self, _: usize) -> Result<()> {
+        match *self {}
+    }
+
     pub(crate) fn open_frame(
         self: &Arc<Self>,
         _: usize,

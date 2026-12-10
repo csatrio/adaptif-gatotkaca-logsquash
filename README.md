@@ -278,7 +278,7 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
   and the like) makes a pool of its own, 2 threads named `logsquash-io-<n>` (they exit when the store is dropped).
 - **The pool belongs to the store, and ends with it.** Keep the `AsyncStore` alive as long as you use its dataframes: a
   frame, a cursor or a file holds no strong handle on the pool, so after the `AsyncStore` is dropped their file calls
-  fail with an `Error::Io` ("the store was dropped, and its thread pool with it"). A pool you gave lives on through your
+  fail with an `Error::Io` ("the store was dropped"). A pool you gave lives on through your
   own handles, but the store no longer uses it.
 - **`push_row` is synchronous.** It touches no file of the store's file system. It can block for milliseconds when the
   mapped pending buffer needs a new chunk file; a program with many async producers uses

@@ -174,19 +174,24 @@ impl AsyncStore {
 }
 
 impl<F: AsyncFileSystem> AsyncStore<F> {
+    /// A store over a file system of the caller's: it owns no pool (the builder adds one).
+    fn over(store: Store<F>) -> Self {
+        Self { store, pool: None, is_my_pool: false }
+    }
+
     /// [`AsyncStore::create`] through the file system `fs`.
     pub async fn create_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Ok(Self { store: Store::<F>::create_in(fs, path, options).await?, pool: None, is_my_pool: false })
+        Ok(Self::over(Store::<F>::create_in(fs, path, options).await?))
     }
 
     /// [`AsyncStore::open`] through the file system `fs`.
     pub async fn open_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Ok(Self { store: Store::<F>::open_in(fs, path, options).await?, pool: None, is_my_pool: false })
+        Ok(Self::over(Store::<F>::open_in(fs, path, options).await?))
     }
 
     /// [`AsyncStore::open_read_only`] through the file system `fs`.
     pub async fn open_read_only_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        Ok(Self { store: Store::<F>::open_read_only_in(fs, path, options).await?, pool: None, is_my_pool: false })
+        Ok(Self::over(Store::<F>::open_read_only_in(fs, path, options).await?))
     }
 
     /// [`AsyncStore::build_indexes`] through the file system `fs`.

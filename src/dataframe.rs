@@ -76,14 +76,10 @@ pub(crate) struct Inner {
 
 /// A cell prepared for insertion.
 pub(crate) enum Prepared {
+    /// The cell, or `None` for a null.
     Cell(Option<u64>),
-    Null,
     /// A range of the scratch buffer to store in the row heap.
-    Entry {
-        start: usize,
-        end: usize,
-        dedup: bool,
-    },
+    Entry { start: usize, end: usize, dedup: bool },
 }
 
 /// Turns the values of a row into cells and row-heap entries. Shared by the in-memory buffer ([`DataFrame`]) and the
@@ -149,7 +145,7 @@ impl RowEncoder {
                 Ok(Prepared::Cell(cell::encode(ty, &column.name, &parsed.as_value())?))
             }
             (ty, _) if !ty.is_variable() => Ok(Prepared::Cell(cell::encode(ty, &column.name, value)?)),
-            (_, Value::Null) => Ok(Prepared::Null),
+            (_, Value::Null) => Ok(Prepared::Cell(None)),
             (ColumnType::String, Value::Str(text)) => {
                 let splitter = ColumnSplitter::new(column.flags.json_escapes);
                 self.tokenizer.encode_with(words, text, &splitter, entries)?;
@@ -230,7 +226,7 @@ impl DataFrame {
                     column.cells.push(cell);
                     column.nulls.push(false);
                 }
-                Prepared::Cell(None) | Prepared::Null => {
+                Prepared::Cell(None) => {
                     column.cells.push(0);
                     column.nulls.push(true);
                 }

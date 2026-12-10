@@ -402,8 +402,9 @@ async fn run<T: Send + 'static>(pool: &Weak<GkThreadPool>, job: impl FnOnce() ->
     handle.await.map_err(io::Error::other)?
 }
 
-/// The error of a file call whose store was dropped: the pool belongs to the store and ends with it.
-pub(crate) const STORE_GONE: &str = "the store was dropped, and its thread pool with it";
+/// The error of a read or a file call whose store was dropped: a frame of a store that follows a writer cannot pick up its
+/// commits any more, and the pool of file calls belongs to the store and ends with it.
+pub(crate) const STORE_GONE: &str = "the store was dropped";
 
 /// The file system of the operating system for asynchronous code: each call runs the same `std::fs` call as [`StdFs`]
 /// on a [`GkThreadPool`] of blocking threads and returns a future of its result. It needs no async runtime and works

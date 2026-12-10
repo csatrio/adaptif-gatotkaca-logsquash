@@ -100,13 +100,14 @@ fn epochs_in(dir: &Path, store_id: u128) -> Result<Vec<u64>> {
 /// them) stay and are retried at the next call. Returns whether every file was deleted.
 pub(crate) fn remove_other_epochs(dir: &Path, store_id: u128, keep: &[u64], superseded: u64) -> Result<bool> {
     let mut complete = true;
-    let oldest_kept = keep.iter().copied().min();
+    // with nothing to keep (a sealed folder), every epoch is older than all of `keep`
+    let oldest_kept = keep.iter().copied().min().unwrap_or(u64::MAX);
     for epoch in epochs_in(dir, store_id)? {
         if keep.contains(&epoch) {
             continue;
         }
         let prefix = epoch_prefix(store_id, epoch);
-        if oldest_kept.is_some_and(|kept| epoch < kept) {
+        if epoch < oldest_kept {
             match CounterFile::open(&dir.join(format!("{prefix}.hdr")), true) {
                 Ok(header) => {
                     if header.load(SUPERSEDED) == 0 {
@@ -230,7 +231,10 @@ impl Epoch {
         }
         match Self::with_header(dir, prefix, number, header, base_words, sizes, writable) {
             Ok(opened) => Ok(Some(opened)),
+            // damaged, or a chunk of the words that its counter names is gone (the counter was made durable and the
+            // chunk was not): the epoch is missing, as with a damaged header
             Err(Error::Corrupt(_)) => Ok(None),
+            Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -310,6 +314,12 @@ impl Epoch {
     /// Writer: publishes the words appended by [`Epoch::mirror_words`], which returned `written`. The caller holds the
     /// writer of the word store (see `loaded_words`).
     fn publish_words(&self, writer: &mut EpochWriter, written: u32) {
+        // a row with no new word: nothing was appended, so nothing is published (and the counters that readers poll are
+        // not written again)
+        if written == self.loaded_words.load(Ordering::Relaxed) && writer.region.written_len() == self.loaded_bytes.load(Ordering::Relaxed)
+        {
+            return;
+        }
         writer.region.publish(&self.words);
         self.loaded_words.store(written, Ordering::Relaxed);
         self.loaded_bytes.store(writer.region.written_len(), Ordering::Release);
@@ -371,6 +381,21 @@ impl Epoch {
             PathBuf::from(name)
         };
         (with(".ctr"), with(".cells"), with(".rheap"))
+    }
+
+    /// Deletes every file of the buffer of frame `id` in this epoch (its counters and the chunks of its two regions). For a
+    /// writer that found them damaged or incomplete: the buffer then starts again, empty.
+    pub(crate) fn remove_frame_files(&self, id: usize) -> Result<()> {
+        let prefix = format!("{}.f{id}.", self.prefix);
+        for entry in std::fs::read_dir(&self.dir)?.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                match std::fs::remove_file(entry.path()) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Opens the buffer of frame `id` in this epoch. A writer creates its files if they are missing, recovers the
@@ -610,7 +635,7 @@ impl MappedFrame {
         for (column, p) in prepared.iter().enumerate() {
             let (cell, null) = match *p {
                 Prepared::Cell(Some(cell)) => (cell, false),
-                Prepared::Cell(None) | Prepared::Null => (0, true),
+                Prepared::Cell(None) => (0, true),
                 Prepared::Entry { start, end, dedup } => (self.store_entry(state, rheap, &entries[start..end], dedup)? + 1, false),
             };
             row[column * 8..column * 8 + 8].copy_from_slice(&cell.to_le_bytes());

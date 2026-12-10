@@ -37,7 +37,7 @@ fn main() -> Result<(), failure::Failure> {
     let level: i32 = args.get(3).map_or(Ok(19), |s| s.parse())?;
     let dictionary_mb: usize = args.get(4).map_or(Ok(64), |s| s.parse())?;
 
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    let mut files = std::fs::read_dir(&dir)?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<PathBuf>>>()?;
     files.retain(|p| p.extension().is_some_and(|e| e == "jsonl"));
     files.sort();
     let files: Vec<PathBuf> = files.into_iter().step_by(step).collect();

@@ -149,9 +149,19 @@ fn parse_date(format: &TextFormat, text: &str) -> Result<NaiveDate> {
     }
 }
 
+/// Whether `text` has a point followed by more than nine digits: a fraction finer than a nanosecond. chrono reads only the
+/// first nine digits of a fraction and skips the rest without an error, so the check for text finer than the column's
+/// unit cannot see them (`...:30.0000000001` would store as exactly `:30`).
+fn finer_than_a_nanosecond(text: &str) -> bool {
+    text.match_indices('.').any(|(at, _)| text.as_bytes()[at + 1..].iter().take_while(|b| b.is_ascii_digit()).count() > 9)
+}
+
 /// Parses `text` as a value of the date/time column type `ty` using the column's `spec`.
 pub fn parse(ty: ColumnType, spec: &str, text: &str) -> Result<OwnedValue> {
     let format = TextFormat::parse(spec)?;
+    if !matches!(ty, ColumnType::Date) && finer_than_a_nanosecond(text) {
+        return Err(fail("finer than a nanosecond"));
+    }
     let exact = |value: Option<i64>| value.ok_or_else(|| fail("outside the range of the column"));
     match ty {
         ColumnType::Date => {
@@ -271,6 +281,26 @@ mod tests {
 
     // 2026-11-21T10:15:30Z
     const SECS: i64 = 1_795_256_130;
+
+    /// chrono skips every fraction digit after the ninth without an error; the column must not store such text as if the
+    /// digits were not there.
+    #[test]
+    fn a_fraction_finer_than_a_nanosecond_is_rejected_not_truncated() {
+        for (ty, text) in [
+            (ColumnType::TimestampNs, "2026-11-21T10:15:30.1234567891Z"),
+            (ColumnType::TimestampMs, "2026-11-21T10:15:30.0000000001Z"),
+            (ColumnType::TimestampSec, "2026-11-21 10:15:30.0000000001"),
+            (ColumnType::TimeOfDay, "10:15:30.0000000001"),
+        ] {
+            assert_eq!(reason(parse(ty, "", text)), "finer than a nanosecond", "{ty:?} {text}");
+        }
+        assert_eq!(
+            ts(ColumnType::TimestampNs, "", "2026-11-21T10:15:30.123456789Z"),
+            OwnedValue::TimestampNs(SECS * 1_000_000_000 + 123_456_789)
+        );
+        // a point that is not a fraction is none of this: day.month.year with a long year-like run stays a parse error only
+        assert_eq!(ts(ColumnType::Date, "strftime:%d.%m.%Y", "21.11.2026"), ts(ColumnType::Date, "", "2026-11-21"));
+    }
 
     #[test]
     fn iso_8601_in_its_common_shapes() {
