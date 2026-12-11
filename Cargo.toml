@@ -1,6 +1,6 @@
 [package]
 name = "adaptif-gatotkaca-logsquash"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["PT Adaptif Sinergi Dinamis"]
@@ -15,7 +15,7 @@ categories = ["compression", "database-implementations", "data-structures"]
 include = ["src/**", "examples/**", "benches/**", "Cargo.toml", "/README.md", "AGENTS.md", "CHANGELOG.md", "DESIGN.md", "LICENSE-*"]
 
 [dependencies]
-adaptif-gatotkaca-threadpool = "0.3.0"
+adaptif-gatotkaca-threadpool = "0.3.1"
 adaptif-gatotkaca-utils = "0.19.0"
 arc-swap = "1.9"
 base64 = "0.23.1"

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-11
+
 The blocking pool of `PoolFs` is now `adaptif-gatotkaca-threadpool`, and you can give the store a pool of your own
 (`DESIGN.md` decision 199). Breaking for code that sized the old pool; the on-disk format is unchanged.
 
@@ -37,7 +39,8 @@ The blocking pool of `PoolFs` is now `adaptif-gatotkaca-threadpool`, and you can
 - The pool that a store makes for itself starts its threads when the store is made, not at the first file call. If the
   operating system gives it no thread the constructor returns `Error::Io` (the old pool then ran the calls on the calling
   thread). Its threads exit when the store is dropped (the pool belongs to the store: decision 200).
-- `adaptif-gatotkaca-threadpool` 0.2.0 to **0.3.0**: only the owner of a pool can shut it down, and the owner's drop does.
+- `adaptif-gatotkaca-threadpool` 0.2.0 to **0.3.1**: only the owner of a pool can shut it down, and the owner's drop does.
+  0.3.1 adds `GkThreadPool::is_shutdown()`, which this crate does not use.
   The crate's own `is_my_pool` flag and the weak handle of the pool that the first draft needed are gone: the pool answers
   `is_my_pool()` itself, and `PoolFs` holds a clone.
 - The minimum Rust version is **1.88** (it was 1.85), the thread pool's; raising it is a minor version bump.
