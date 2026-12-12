@@ -127,15 +127,14 @@ follows it).
 
 ### Docs
 The index is `docs/README.md`. `DESIGN.md` holds the design, the measurements and the decision log (section 8). Read
-the section that covers an area before an architectural change, and update it when the design changes. How to keep
-documents: `skills/general/docs/documentation-hygiene.md`; where it differs from this section, this section applies.
-That page is written for a repository with a folder per module; this one has none, so here:
+the section that covers an area before an architectural change, and update it when the design changes. Keep documents
+by these rules; the repository has one folder for the whole crate, so:
 
 - **One decision log**: `DESIGN.md` section 8 (not a `QA.md` in `docs/`).
 - **One gotchas file**: `docs/GOTCHAS.md`, for every module (no `docs/<module>/` folders).
-- **Plans** all live in `.claude/plans/<topic>.md`, never in a module folder or a build order.
-- **Commits**: on the user's request only. An unattended relay (`docs/run/`) is such a request, for its own branch
-  only: it never pushes, tags or publishes either.
+- **Plans** all live in `temp_plans/<topic>.md` (untracked, listed in `.gitignore`), never in a module folder or a build
+  order.
+- **Commits**: on the user's request only.
 
 - **When a decision is made**, add it to the decision log in `DESIGN.md` section 8 with its reason, under the next
   number. There is no `docs/QA.md`, so that there is one log. The root `QA.md` is the record of the options behind
@@ -156,7 +155,7 @@ That page is written for a repository with a folder per module; this one has non
 ### Plans
 A plan is for work that changes the public surface or the on-disk format, has more than one phase, or needs a decision
 from the user. A bug fix, an internal refactor or a one-file change gets none. Such work gets a plan before code:
-`.claude/plans/<topic>.md`, the record of what the user and the agent agreed. Its sections, in order: `Status:`,
+`temp_plans/<topic>.md`, the record of what the user and the agent agreed. Its sections, in order: `Status:`,
 `## Decisions (user Q&A, <date>)` in the user's own words, `## Decided here` (the agent's choices, each with its reason),
 `## What the code shows`, `## Design`, `## Phases` (each verifiable, its tests named, ending with the gate), `## Risks`
 and `## Plan changes` (a dated entry for every deviation, recorded before it is acted on). Put every decision that is the
@@ -190,48 +189,6 @@ counts cut down under `cfg!(miri)`; a test Miri cannot run (real files, memory m
 proptest) carries `#[cfg_attr(miri, ignore = "<the reason>")]`. Name a module's group by `<module>::tests::`: a bare
 `<module>::` also matches tests of other modules whose names end in the word.
 
-### Skills (`skills/`): guidance inlined into a prompt
-A skill is a page of guidance pasted into a prompt (`@skills/<path>.md`) and applied by the agent that reads it, in
-the session it is already in. Nothing launches it. The pages are copies from the gatotkaca skills academy: change them
-there and apply again, not here. `skills/ACADEMY.md` records where the copies came from; `skills/rust-library.md`
-says when to use each.
-
-- A page in `skills/general/` and the page at the same path in `skills/rust/` are one lens: inline both.
-- **Every non-trivial code change**: `code-reviewer`, `silent-failure-hunter`, `pr-test-analyzer`,
-  `code-simplifier` (general and rust). A docs-only change, a typo or a one-line fix skips them.
-- **A design**: `skills/general/architecture-critic.md` to read it skeptically;
-  `skills/general/principal-architect.md` to write it for someone else to implement.
-- **By what the change touches**, add:
-
-| The change touches | Inline |
-|---|---|
-| `unsafe`, memory maps (`mapped.rs`, `filebytes.rs`) | `skills/rust/unsafe/unsafe-auditor.md` |
-| shared counters, atomics, the pending buffer and its readers | `skills/general/concurrency/shared-state-reviewer.md` + `skills/rust/concurrency/lock-free-reviewer.md` |
-| locks, the commit thread, state shared between threads or processes | `skills/general/concurrency/shared-state-reviewer.md` |
-| async code, futures, cancellation, the async store (`async_store.rs`, `fs.rs`, `maybe.rs`) | `skills/general/concurrency/async-reviewer.md` + `skills/rust/concurrency/async-reviewer.md` |
-| push, commit, search or hydration paths | `skills/general/performance/hot-path-reviewer.md` + `skills/rust/performance/hot-path-reviewer.md`, `skills/rust/performance/zero-copy-reviewer.md` |
-| a type's size or layout, memory per reader | `skills/rust/performance/memory-layout-reviewer.md` |
-| a size or speed claim | `skills/general/performance/benchmark-designer.md` + `skills/rust/performance/benchmark-designer.md` |
-| Cargo profiles, compiler flags, linker, build wrappers | `skills/rust/performance/build-profile-reviewer.md` |
-| `cfg`, features, `Cargo.toml`, platform-specific file or lock behaviour | `skills/general/platform/portability-reviewer.md` + `skills/rust/platform/portability-reviewer.md` |
-| the public surface, or a release | `skills/general/api/public-api-reviewer.md` + `skills/rust/api/public-api-reviewer.md` |
-| reading files that may be corrupt or hostile, log text as input, a trust boundary | `skills/general/security/security-auditor.md`, `skills/general/security/secure-coding-patterns.md` |
-| a reported vulnerability | `skills/general/security/finding-verifier.md` |
-| a rewrite or refactor that must not move behaviour or the on-disk format | `skills/general/testing/characterization-tests.md` + `skills/rust/testing/characterization-tests.md` |
-| a new or reshaped type | `skills/general/design/type-design-analyzer.md` + `skills/rust/design/type-design-analyzer.md` |
-| code you do not know yet | `skills/general/exploration/code-explorer.md`, then `skills/general/design/code-architect.md` |
-| a crash, hang, leak or flake with no known cause | `skills/general/debugging/root-cause-debugger.md` + `skills/rust/debugging/root-cause-debugger.md` |
-| a toolchain or dependency bump | `skills/general/upgrade/version-delta-analyst.md` + `skills/rust/upgrade/version-delta-analyst.md`, then `skills/general/upgrade/uplift-migrator.md` + `skills/rust/upgrade/uplift-migrator.md` |
-| comments and doc comments | `skills/general/review/comment-analyzer.md` |
-| a whole branch before it is merged | `skills/general/review/pr-review.md` |
-| a feature from request to done | `skills/general/workflow/feature-workflow.md` |
-| a commit, a push, a pull request, stale branches | `skills/general/workflow/commit-and-pr.md`, `skills/general/workflow/branch-cleanup.md` |
-| documents, the decision log, plans, gotchas | `skills/general/docs/documentation-hygiene.md` |
-| the rule file itself | `skills/general/meta/rule-file-improver.md` |
-| the repository set-up, formatter, linter, format hook | `skills/general/setup/repo-setup.md`, `skills/general/setup/agents-md-writer.md`, `skills/general/setup/formatter-linter-setup.md` + `skills/rust/setup/formatter-linter-setup.md` |
-
-- This file outranks every skill page. A skill says what to look for; the rules are here.
-
 ### Tools on this machine
 These are installed on every machine an agent works on. Use them instead of a slower or noisier equivalent.
 
@@ -243,7 +200,7 @@ These are installed on every machine an agent works on. Use them instead of a sl
 | One field of JSON, YAML or TOML | `jq '.<field>' <file>.json`; `yq '.<key>' <file>` (YAML or TOML) | reading the file |
 | The shape of a directory | `tree -L 2 --gitignore` | `ls -R` |
 | What changed | `git --no-pager diff --stat`, then the diff of the file you need | the whole diff |
-| A shell script | `shellcheck`; `shfmt -d -i 4 -ci` | reading it for mistakes |
+| A shell script | `just check-shell` (`shellcheck`, `shfmt`) | reading it for mistakes |
 | Any workflow | `just <recipe>` (`just --list` shows them) | retyping its commands |
 
 `rg` and `fd` skip what `.gitignore` excludes; pass `rg -uu` or `fd -u` only when you mean to search ignored and
@@ -258,17 +215,19 @@ host's flags removed (`env -u RUSTFLAGS`). A target that was only checked "build
 whose tests ran "works".
 
 ### Formatting and lint
-A hook (`.claude/settings.json` → `scripts/format_hook.sh`) formats each file as it is edited, with the formatter and
-the configuration that `just fmt` and `just check` use. So do not hand-format and do not spend a turn on layout:
-write the code and let the hook run. After an edit made through the shell, run `just fmt`.
+The formatting rules live in the `Justfile`. `just fmt` applies them and `just check` (part of `just verify`) fails on
+code that does not match them. Nothing formats a file as you edit it, so after an edit run `just fmt`. Do not hand-format
+and do not spend a turn on layout.
 
-- **Rust**: `rustfmt` (`rustfmt.toml`: edition 2024, width 140, `use_small_heuristics = "Max"`) and
-  `cargo clippy -- -D warnings`. `rust-toolchain.toml` pins the compiler. Lint preferences are crate-level attributes
-  at the top of `src/lib.rs`, and `#[rustfmt::skip]` where a table reads better unformatted (DESIGN.md section 10).
-- **Shell**: `shfmt -i 4 -ci` and `shellcheck`.
+- **Rust**: `fmt-rust` runs `cargo fmt`, configured by `rustfmt.toml` (edition 2024, width 140,
+  `use_small_heuristics = "Max"`). `check-rust` also runs `cargo clippy -- -D warnings`, with and without default
+  features. `rust-toolchain.toml` pins the compiler. Lint preferences are crate-level attributes at the top of
+  `src/lib.rs`, and `#[rustfmt::skip]` where a table reads better unformatted (DESIGN.md section 10).
+- **Shell**: `fmt-shell` runs `shfmt` with the `shfmt_flags` variable in the `Justfile` (`-i 4 -ci`), and `check-shell`
+  runs `shellcheck` and the same `shfmt` check.
 
-A format or lint rule is changed in its configuration, with the reason in the decision log. A rule silenced on one
-line carries a comment saying why.
+A format or lint rule is changed in the `Justfile` or its configuration file, with the reason in the decision log. A rule
+silenced on one line carries a comment saying why.
 
 ### Rules
 - **An explicit user request wins over these rules.** If the user asks for something a rule forbids or skips (a commit,
@@ -276,7 +235,7 @@ line carries a comment saying why.
   puts data on disk or the soundness of `unsafe` at risk, say so once before you act, then follow the user's answer.
 - **Always run `just verify` before saying work is done**, and report its real result. A change that touches only
   `.md` files needs `just fmt` instead; say in the report that `just verify` was not run.
-- Commit, tag, push and publish only when the user asks (see "Docs" for the relay).
+- Commit, tag, push and publish only when the user asks.
 - **Local only, no CI** (decision 123). Do not add CI configuration or plan any. Platform-specific behaviour is covered
   by tests that someone runs by hand on that platform.
 - **Benchmarks come from various computers, so measure your own baseline.** The numbers in `DESIGN.md`, `README.md`

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs two builds of an example alternately and compares a figure of theirs (docs/run/optimization/01-measure.md):
+# Runs two builds of an example alternately and compares a figure of theirs (docs/run/optimization/01-measure.md,
+# removed; in git history at d6fa0df):
 #   scripts/ab.sh <runs> <pre binary> <post binary> -- <arguments of the example>
 # Every run prints lines `readers=<N> ... reads_per_s=<value>`. For each N: the sorted values of both binaries, the
 # ratio of the medians (post over pre; higher is faster) and whether the two sets are separated: the second smallest

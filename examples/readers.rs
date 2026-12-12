@@ -1,5 +1,6 @@
 //! Readers alone on one store: how many reads N threads get through when nothing else runs (no writer, no committer).
-//! It is the quiet figure that a speed change of the read path is judged by (`docs/run/optimization/01-measure.md`).
+//! It is the quiet figure that a speed change of the read path is judged by (`docs/run/optimization/01-measure.md`,
+//! removed; in git history at d6fa0df).
 //!
 //! ```text
 //! cargo run --release --example readers -- <seconds> <threads,threads,..> <row|page|scan> [sealed|writable]

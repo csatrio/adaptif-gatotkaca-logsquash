@@ -89,6 +89,10 @@ export RUSTFLAGS := if os() == "macos" { "" } else if os_family() == "unix" { `c
 
 # A recipe that builds for another target starts each command with `env -u RUSTFLAGS`: mold is the host's linker.
 
+# The formatting rules. Rust's are in `rustfmt.toml`, which `cargo fmt` reads; shell's are the flags below, used by
+# `fmt-shell` and `check-shell`. Nothing else formats a file: no hook runs on edit, so run `just fmt` after an edit.
+shfmt_flags := "-i 4 -ci"
+
 fmt-rust:
     cargo fmt --all
 
@@ -104,8 +108,8 @@ test-rust:
     scripts/timebox.sh 300 "cargo test (no default features)" -- cargo test -q --no-default-features
 
 fmt-shell:
-    shfmt -w -i 4 -ci scripts
+    shfmt -w {{shfmt_flags}} scripts
 
 check-shell:
     shellcheck scripts/*.sh
-    shfmt -d -i 4 -ci scripts
+    shfmt -d {{shfmt_flags}} scripts

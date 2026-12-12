@@ -771,8 +771,8 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 - `examples/`: `quickstart.rs`, and the harnesses that measure size and speed on a corpus.
 - `benches/store.rs`: criterion benchmarks on synthetic logs.
 - `scratch/`: the local sample corpus, ignored by git. It is never committed.
-- `skills/`: vendored skill pages for agents. `scripts/`: the format hook, the source checks of `just check`, the time box
-  of `just miri` and `just loom`, and `ab.sh`, which runs two builds of an example alternately to compare a figure.
+- `scripts/`: the source checks of `just check`, the time box of `just miri` and `just loom`, and
+  `ab.sh`, which runs two builds of an example alternately to compare a figure.
 - `docs/`: the document index and gotchas.
 - `Cargo.toml` `include`: what is published. Check a change to it, or a new top-level file, with `cargo package --list`.
 
