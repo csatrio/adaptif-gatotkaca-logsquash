@@ -384,27 +384,13 @@ pub(crate) fn own_pool() -> io::Result<GkThreadPool> {
     GkThreadPool::builder().core_threads(OWN_POOL_THREADS).max_threads(OWN_POOL_THREADS).thread_name("logsquash-io").build()
 }
 
-/// A pool that runs the file calls of an [`AsyncStore`](crate::AsyncStore): a [`BlockingExecutor`] that can be cloned and
-/// shared between threads. The store keeps a clone of the pool it is given for its calls, and makes a pool of its own only
-/// for a store that is given none (`own_pool`). [`GkThreadPool`] implements it. Another engine's handle can implement it
-/// too, and then it only has to say how a pool of its own is made, or fail: the builder that makes a pool of its own is the
-/// `GkThreadPool` one, so no other type is asked for one.
-pub trait StorePool: BlockingExecutor + Clone + Send + Sync + 'static {
-    /// The pool that a store makes for itself when it is given none, whose owner the store then holds. The default fails:
-    /// such a type cannot make one.
-    fn own_pool() -> io::Result<Self>
-    where
-        Self: Sized,
-    {
-        Err(io::Error::other("this pool cannot make a pool of its own: give the store one with `thread_pool`"))
-    }
-}
+/// What a pool must be to run the file calls of an [`AsyncStore`](crate::AsyncStore): a [`BlockingExecutor`] (the interface
+/// of `adaptif-gatotkaca-threadpool`) whose handle can be cloned and shared between threads. It is implemented for every
+/// such type, so nothing has to be implemented to give a store a pool: [`GkThreadPool`] and another engine's adapter both
+/// qualify. The store makes a pool of its own (a [`GkThreadPool`]) only when it is given none.
+pub trait StorePool: BlockingExecutor + Clone + Send + Sync + 'static {}
 
-impl StorePool for GkThreadPool {
-    fn own_pool() -> io::Result<Self> {
-        own_pool()
-    }
-}
+impl<T: BlockingExecutor + Clone + Send + Sync + 'static> StorePool for T {}
 
 /// Runs `job` on `pool` and returns its result. A job that got no answer (it panicked, which no call of `std::fs` is
 /// expected to do, or the pool was cancelled) is an I/O error that carries the reason, like any other.

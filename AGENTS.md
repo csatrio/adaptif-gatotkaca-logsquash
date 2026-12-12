@@ -6,7 +6,7 @@ Instructions for coding agents (and the rules this repository holds them to). Tw
 - **Section 4:** you change this repository.
 
 Facts for people (what the crate is, how to use it, its recipes, options, column types, benchmarks, the layout and the
-commands) are in [README.md](README.md). This guide describes 0.7.0 and the changes since (`CHANGELOG.md`, "Unreleased").
+commands) are in [README.md](README.md). This guide describes 0.8.0 and the changes since (`CHANGELOG.md`, "Unreleased").
 
 ## 1. Golden rules
 
@@ -56,7 +56,7 @@ commands) are in [README.md](README.md). This guide describes 0.7.0 and the chan
     (a new chunk file of the pending buffer). With many producing tasks or threads, use the ingest writer (see
     [The ingest writer](README.md#the-ingest-writer)) instead of calling it from each.
 13. **The file calls of an `AsyncStore` run on a pool: a `StorePool`**, which is a `BlockingExecutor` of
-    `adaptif-gatotkaca-threadpool` that can be cloned (a `GkThreadPool` by default). To share a pool with the rest of the
+    `adaptif-gatotkaca-threadpool` that can be cloned (a `GkThreadPool` by default; any such type works, with nothing to implement beyond `BlockingExecutor`). To share a pool with the rest of the
     program, keep a clone and give it to the store: `AsyncStore::builder().thread_pool(pool.clone()).create(..)`
     (`open`, `open_read_only`, `build_indexes` too); `store.get_threadpool()` gives it back as the `BlockingExecutor`
     interface (`is_my_pool()` is `false` on a clone: keep the owner, only it can shut a pool down). Without one (`AsyncStore::create(..)`, a builder

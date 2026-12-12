@@ -83,11 +83,13 @@ pub struct AsyncStore<F: AsyncFileSystem = PoolFs, P = GkThreadPool> {
 #[derive(Clone, Debug)]
 pub struct AsyncStoreBuilder<P = GkThreadPool> {
     pool: Option<P>,
+    /// How the pool is made when none was given: only the builder of [`AsyncStore::builder`] can make one (a `GkThreadPool`).
+    own: fn() -> std::io::Result<P>,
 }
 
-impl<P> Default for AsyncStoreBuilder<P> {
+impl Default for AsyncStoreBuilder {
     fn default() -> Self {
-        Self { pool: None }
+        Self { pool: None, own: crate::fs::own_pool }
     }
 }
 
@@ -98,7 +100,7 @@ impl<P> AsyncStoreBuilder<P> {
     /// in the queue of the pool behind the program's own work. A pool given before replaces nothing: the last one counts.
     #[must_use]
     pub fn thread_pool<Q: StorePool>(self, pool: Q) -> AsyncStoreBuilder<Q> {
-        AsyncStoreBuilder { pool: Some(pool) }
+        AsyncStoreBuilder { pool: Some(pool), own: || Err(std::io::Error::other("no pool was given")) }
     }
 }
 
@@ -108,7 +110,7 @@ impl<P: StorePool> AsyncStoreBuilder<P> {
     fn file_system(self) -> Result<(PoolFs<P>, P)> {
         let pool = match self.pool {
             Some(pool) => pool,
-            None => P::own_pool()?,
+            None => (self.own)()?,
         };
         Ok((PoolFs::new(&pool), pool))
     }

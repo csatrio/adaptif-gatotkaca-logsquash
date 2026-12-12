@@ -7,14 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The pool is an interface now (`DESIGN.md` decision 207). Breaking for code that names a store's pool type or calls a
+## [0.8.0] - 2026-12-13
+
+The pool is an interface now (`DESIGN.md` decisions 207 and 208). Breaking for code that names a store's pool type or calls a
 `GkThreadPool` method on `get_threadpool()`; the defaults keep the other names.
 
 ### Added
 
 - `StorePool` (crate root): the bound on a pool that an `AsyncStore` takes, a `BlockingExecutor` of
-  `adaptif-gatotkaca-threadpool` that can be cloned and shared. `own_pool()` makes the pool of a store that is given none;
-  a type that cannot make one keeps the default, which fails.
+  `adaptif-gatotkaca-threadpool` that is `Clone + Send + Sync + 'static`. It is implemented for every such type (decision
+  208), so a pool of another engine needs nothing but its `BlockingExecutor` impl.
 
 ### Changed
 

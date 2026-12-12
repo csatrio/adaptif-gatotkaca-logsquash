@@ -7910,10 +7910,9 @@ mod tests {
     }
 
     /// The pool of a store is any [`StorePool`]: a type of another engine's shape, which forwards to a `GkThreadPool`, runs
-    /// a store as the `GkThreadPool` does, and a type that makes no pool of its own refuses to make one.
+    /// a store as the `GkThreadPool` does, with only `BlockingExecutor` implemented.
     #[test]
     fn an_async_store_given_another_pool_type_runs_on_it() {
-        use crate::fs::StorePool;
         use adaptif_gatotkaca_threadpool::{JoinError, JoinHandle};
 
         /// A handle of another engine's shape: it forwards every call to a `GkThreadPool`.
@@ -7941,10 +7940,7 @@ mod tests {
             }
         }
 
-        // the default `own_pool` of a type that makes no pool of its own refuses
-        impl StorePool for Forwarding {}
-
-        assert!(Forwarding::own_pool().is_err());
+        // nothing else to implement: a `BlockingExecutor` that is `Clone + Send + Sync + 'static` is a pool of a store
         let dir = tempfile::tempdir().unwrap();
         let pool = GkThreadPool::new(2);
         let store = block_on(AsyncStore::builder().thread_pool(Forwarding(pool.clone())).create(dir.path(), options())).0.unwrap();
