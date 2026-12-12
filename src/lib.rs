@@ -63,7 +63,9 @@ pub use adaptif_gatotkaca_threadpool::GkThreadPool;
 pub use dataframe::{DataFrame, DataFrameOptions, Rows};
 pub use dictionary::{ENTRY_COST_BYTES, xxh3};
 pub use error::{Error, Result};
-pub use fs::{AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode, PoolFile, PoolFs, StdFile, StdFs};
+pub use fs::{
+    AsyncFileHandle, AsyncFileSystem, FileHandle, FileStat, FileSystem, FsBase, OpenMode, PoolFile, PoolFs, StdFile, StdFs, StorePool,
+};
 pub use ingest::{IngestOptions, IngestSender, IngestWriter};
 pub use query::{Filter, OrderBy, Page, PageResult, Query, TextMatch};
 pub use schema::{Column, ColumnFlags, Schema};

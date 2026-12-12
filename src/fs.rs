@@ -24,7 +24,7 @@
 
 use crate::error::Result;
 use crate::maybe::io_impl;
-use adaptif_gatotkaca_threadpool::GkThreadPool;
+use adaptif_gatotkaca_threadpool::{BlockingExecutor, GkThreadPool};
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
@@ -384,6 +384,28 @@ pub(crate) fn own_pool() -> io::Result<GkThreadPool> {
     GkThreadPool::builder().core_threads(OWN_POOL_THREADS).max_threads(OWN_POOL_THREADS).thread_name("logsquash-io").build()
 }
 
+/// A pool that runs the file calls of an [`AsyncStore`](crate::AsyncStore): a [`BlockingExecutor`] that can be cloned and
+/// shared between threads. The store keeps a clone of the pool it is given for its calls, and makes a pool of its own only
+/// for a store that is given none (`own_pool`). [`GkThreadPool`] implements it. Another engine's handle can implement it
+/// too, and then it only has to say how a pool of its own is made, or fail: the builder that makes a pool of its own is the
+/// `GkThreadPool` one, so no other type is asked for one.
+pub trait StorePool: BlockingExecutor + Clone + Send + Sync + 'static {
+    /// The pool that a store makes for itself when it is given none, whose owner the store then holds. The default fails:
+    /// such a type cannot make one.
+    fn own_pool() -> io::Result<Self>
+    where
+        Self: Sized,
+    {
+        Err(io::Error::other("this pool cannot make a pool of its own: give the store one with `thread_pool`"))
+    }
+}
+
+impl StorePool for GkThreadPool {
+    fn own_pool() -> io::Result<Self> {
+        own_pool()
+    }
+}
+
 /// Runs `job` on `pool` and returns its result. A job that got no answer (it panicked, which no call of `std::fs` is
 /// expected to do, or the pool was cancelled) is an I/O error that carries the reason, like any other.
 ///
@@ -391,7 +413,7 @@ pub(crate) fn own_pool() -> io::Result<GkThreadPool> {
 /// pool is shut down before a worker takes it (a write or a sync must not be lost to that). A call made after the shutdown
 /// began (the store that owned the pool was dropped) is cancelled: "task was cancelled". Nothing is submitted before the
 /// first poll, since this is an `async fn`.
-async fn run<T: Send + 'static>(pool: &GkThreadPool, job: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+async fn run<P: BlockingExecutor, T: Send + 'static>(pool: &P, job: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
     pool.spawn_mandatory(job).await.map_err(io::Error::other)?
 }
 
@@ -400,13 +422,12 @@ async fn run<T: Send + 'static>(pool: &GkThreadPool, job: impl FnOnce() -> io::R
 pub(crate) const STORE_GONE: &str = "the store was dropped";
 
 /// The file system of the operating system for asynchronous code: each call runs the same `std::fs` call as [`StdFs`]
-/// on a [`GkThreadPool`] of blocking threads and returns a future of its result. It needs no async runtime and works
-/// with any.
+/// on a [`StorePool`] of blocking threads (by default a [`GkThreadPool`]) and returns a future of its result. It needs no
+/// async runtime and works with any.
 ///
-/// - A `PoolFs` **is never the owner of its pool**: it holds a clone of the handle (`GkThreadPool::is_my_pool` is `false`
-///   on it), and a clone cannot shut the pool down. It is made by the [`AsyncStore`](crate::AsyncStore), which holds the
-///   handle that it was given or made (`AsyncStore::builder()`), so a `PoolFs` can be named in `AsyncStore<PoolFs>` but not
-///   constructed.
+/// - A `PoolFs` **is never the owner of its pool**: it holds a clone of the handle (`is_my_pool` is `false` on it), and a
+///   clone cannot shut the pool down. It is made by the [`AsyncStore`](crate::AsyncStore), which holds the handle that it
+///   was given or made (`AsyncStore::builder()`), so a `PoolFs` can be named in `AsyncStore<PoolFs>` but not constructed.
 /// - When the pool was made by the store, **the pool ends with the store**: the store holds its owner, and the owner's drop
 ///   shuts the pool down at once for every clone. A dataframe, a cursor or a file that outlived the store then gets
 ///   "task was cancelled" from its file calls (a call that was already started still runs). A pool the program gave
@@ -416,32 +437,32 @@ pub(crate) const STORE_GONE: &str = "the store was dropped";
 /// - The calls wait in the queue of the pool with the rest of its work, so a pool that is shared with long-running
 ///   blocking work delays them.
 #[derive(Clone, Debug)]
-pub struct PoolFs {
+pub struct PoolFs<P = GkThreadPool> {
     /// A clone, never the owner.
-    pool: GkThreadPool,
+    pool: P,
 }
 
 /// An open file of [`PoolFs`]. The file closes when this is dropped and the calls already started on it are done.
 #[derive(Debug)]
-pub struct PoolFile {
+pub struct PoolFile<P = GkThreadPool> {
     /// Shared with the jobs that run on the file.
     file: Arc<StdFile>,
-    pool: GkThreadPool,
+    pool: P,
 }
 
-impl PoolFs {
+impl<P: StorePool> PoolFs<P> {
     /// A file system that runs its calls on `pool`: it keeps a clone, which is not the owner whatever `pool` is.
-    pub(crate) fn new(pool: &GkThreadPool) -> Self {
+    pub(crate) fn new(pool: &P) -> Self {
         Self { pool: pool.clone() }
     }
 }
 
-impl FsBase for PoolFs {
-    type File = PoolFile;
+impl<P: StorePool> FsBase for PoolFs<P> {
+    type File = PoolFile<P>;
 }
 
-impl AsyncFileSystem for PoolFs {
-    async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<PoolFile> {
+impl<P: StorePool> AsyncFileSystem for PoolFs<P> {
+    async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<PoolFile<P>> {
         let path = path.to_path_buf();
         let file = run(&self.pool, move || StdFs.open(&path, mode)).await?;
         Ok(PoolFile { file: Arc::new(file), pool: self.pool.clone() })
@@ -483,7 +504,7 @@ impl AsyncFileSystem for PoolFs {
     }
 }
 
-impl AsyncFileHandle for PoolFile {
+impl<P: StorePool> AsyncFileHandle for PoolFile<P> {
     async fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> io::Result<Vec<u8>> {
         let file = self.file.clone();
         run(&self.pool, move || file.read_exact_at(offset, buf)).await
@@ -723,11 +744,11 @@ pub(crate) mod tests {
 
         // a pool of two threads, and a pool of one thread: each file system works while its store (here, the `Arc`) lives
         let (shared_pool, owned_pool) = (Arc::new(GkThreadPool::new(2)), Arc::new(GkThreadPool::new(1)));
-        let shared = PoolFs::new(&shared_pool);
+        let shared = PoolFs::new(&*shared_pool);
         let (seen, waits) = block_on(async { transcript!(&shared, dir.path().join("shared"), awaited) });
         assert_eq!(seen, expected);
         assert!(waits > 0, "the calls ran on another thread");
-        let owned = PoolFs::new(&owned_pool);
+        let owned = PoolFs::new(&*owned_pool);
         let (seen, _) = block_on(async { transcript!(&owned, dir.path().join("owned"), awaited) });
         assert_eq!(seen, expected);
         // a clone uses the same pool, from any thread
@@ -741,7 +762,7 @@ pub(crate) mod tests {
     fn pool_fs_runs_many_calls_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let pool = Arc::new(GkThreadPool::new(3));
-        let fs = PoolFs::new(&pool);
+        let fs = PoolFs::new(&*pool);
         let tasks: Vec<_> = (0..8u8)
             .map(|task| {
                 let (fs, path) = (fs.clone(), dir.path().join(format!("f{task}")));
@@ -808,7 +829,7 @@ pub(crate) mod tests {
         let pool = GkThreadPool::new(1);
         let release = block(&pool);
         let owner = Arc::new(pool.clone());
-        let fs = PoolFs::new(&owner);
+        let fs = PoolFs::new(&*owner);
         let path = dir.path().join("a");
         std::fs::write(&path, b"x").unwrap();
         let mut read = std::pin::pin!(fs.read(&path));
@@ -861,7 +882,7 @@ pub(crate) mod tests {
     #[test]
     fn a_call_that_got_no_answer_is_an_io_error_with_its_reason() {
         let pool = GkThreadPool::new(1);
-        let panicked = block_on(run::<()>(&pool, || panic!("a call that panics (expected in this test)"))).0.unwrap_err();
+        let panicked = block_on(run::<GkThreadPool, ()>(&pool, || panic!("a call that panics (expected in this test)"))).0.unwrap_err();
         assert_eq!(panicked.kind(), io::ErrorKind::Other);
         assert!(panicked.to_string().contains("panicked"), "{panicked}");
         // the worker goes on
@@ -905,7 +926,7 @@ pub(crate) mod tests {
         is_send_and_sync::<PoolFile>();
         let dir = tempfile::tempdir().unwrap();
         let (owner, path) = (Arc::new(GkThreadPool::new(1)), dir.path().join("a"));
-        let fs = PoolFs::new(&owner);
+        let fs = PoolFs::new(&*owner);
         is_send(&fs.read(&path));
         is_send(&fs.rename(&path, &path));
         is_send(&fs.remove_file(&path));

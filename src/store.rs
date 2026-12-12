@@ -3660,7 +3660,7 @@ mod tests {
     use crate::dataframe::decode_value;
     use crate::fs::{AsyncFileSystem, PoolFile, PoolFs};
     use crate::gate::tests::block_on;
-    use adaptif_gatotkaca_threadpool::GkThreadPool;
+    use adaptif_gatotkaca_threadpool::{BlockingExecutor, GkThreadPool};
 
     fn read_manifest(dir: &Path) -> Result<Manifest> {
         StdFs.read_manifest(dir)
@@ -7170,7 +7170,7 @@ mod tests {
     impl Default for AsyncTestFs {
         fn default() -> Self {
             let owner = Arc::new(GkThreadPool::new(2));
-            Self { controls: TestFs::default(), pool: PoolFs::new(&owner), _owner: owner }
+            Self { controls: TestFs::default(), pool: PoolFs::new(&*owner), _owner: owner }
         }
     }
 
@@ -7591,7 +7591,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let owner = Arc::new(GkThreadPool::new(2));
-        let (path, fs) = (dir.path().join("store"), PoolFs::new(&owner));
+        let (path, fs) = (dir.path().join("store"), PoolFs::new(&*owner));
         is_send(&AsyncStore::create(&path, options()));
         is_send(&AsyncStore::open(&path, options()));
         is_send(&AsyncStore::open_read_only(&path, options()));
@@ -7877,7 +7877,7 @@ mod tests {
 
     /// Whether the store holds the owner of its pool: the pool's own answer (`GkThreadPool::is_my_pool`).
     fn owns_pool<F: AsyncFileSystem>(store: &AsyncStore<F>) -> bool {
-        store.get_threadpool().is_some_and(GkThreadPool::is_my_pool)
+        store.get_threadpool().is_some_and(|pool| pool.is_my_pool())
     }
 
     /// A store that is given a pool (a clone) runs on it, shares it with the program and does not own it.
@@ -7887,7 +7887,7 @@ mod tests {
         let pool = GkThreadPool::new(3);
         let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
         assert!(!owns_pool(&store));
-        assert_eq!(store.get_threadpool().unwrap().stats().threads, 3);
+        assert_eq!(store.pool_handle().unwrap().stats().threads, 3);
         // the store works on it, and the program can spawn on it too
         block_on(store.create_frame("logs", schema())).0.unwrap();
         assert_eq!(block_on(pool.spawn(|| 5)).0.unwrap(), 5);
@@ -7909,13 +7909,63 @@ mod tests {
         assert!(pool.is_my_pool() && pool.shutdown_timeout(std::time::Duration::from_secs(30)));
     }
 
+    /// The pool of a store is any [`StorePool`]: a type of another engine's shape, which forwards to a `GkThreadPool`, runs
+    /// a store as the `GkThreadPool` does, and a type that makes no pool of its own refuses to make one.
+    #[test]
+    fn an_async_store_given_another_pool_type_runs_on_it() {
+        use crate::fs::StorePool;
+        use adaptif_gatotkaca_threadpool::{JoinError, JoinHandle};
+
+        /// A handle of another engine's shape: it forwards every call to a `GkThreadPool`.
+        #[derive(Clone)]
+        struct Forwarding(GkThreadPool);
+
+        impl BlockingExecutor for Forwarding {
+            type Error = JoinError;
+            type Handle<R: Send + 'static> = JoinHandle<R>;
+
+            fn spawn<F, R>(&self, func: F) -> JoinHandle<R>
+            where
+                F: FnOnce() -> R + Send + 'static,
+                R: Send + 'static,
+            {
+                self.0.spawn(func)
+            }
+
+            fn is_my_pool(&self) -> bool {
+                self.0.is_my_pool()
+            }
+
+            fn is_shutdown(&self) -> bool {
+                self.0.is_shutdown()
+            }
+        }
+
+        // the default `own_pool` of a type that makes no pool of its own refuses
+        impl StorePool for Forwarding {}
+
+        assert!(Forwarding::own_pool().is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let pool = GkThreadPool::new(2);
+        let store = block_on(AsyncStore::builder().thread_pool(Forwarding(pool.clone())).create(dir.path(), options())).0.unwrap();
+        assert!(!store.get_threadpool().is_some_and(|handle| handle.is_my_pool()));
+        let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
+        (0..5).for_each(|id| _ = push(&frame, id));
+        block_on(store.commit()).0.unwrap();
+        drop((frame, store));
+        let reader = block_on(AsyncStore::builder().thread_pool(Forwarding(pool.clone())).open_read_only(dir.path(), options())).0.unwrap();
+        assert_eq!(block_on(block_on(reader.frame("logs")).0.unwrap().len()).0.unwrap(), 5);
+        drop(reader);
+        assert!(pool.is_my_pool() && pool.shutdown_timeout(std::time::Duration::from_secs(30)));
+    }
+
     /// A store that is given none makes its own pool and holds its owner.
     #[test]
     fn an_async_store_without_a_pool_makes_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let store = block_on(AsyncStore::create(dir.path(), options())).0.unwrap();
         assert!(owns_pool(&store));
-        assert_eq!(store.get_threadpool().unwrap().stats().threads, 2);
+        assert_eq!(store.pool_handle().unwrap().stats().threads, 2);
         let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
         (0..5).for_each(|id| _ = push(&frame, id));
         block_on(store.commit()).0.unwrap();
@@ -7931,7 +7981,7 @@ mod tests {
             block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap(),
             block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap(),
         );
-        assert!(first.get_threadpool().unwrap().shutdown_timeout(std::time::Duration::from_secs(30)));
+        assert!(first.pool_handle().unwrap().shutdown_timeout(std::time::Duration::from_secs(30)));
         assert_eq!(block_on(block_on(second.frame("logs")).0.unwrap().row(0)).0.unwrap()[0], OwnedValue::U64(0));
     }
 
@@ -7953,7 +8003,7 @@ mod tests {
             // a fresh reader: the first row's block is not cached, so the read needs a file call
             let reader = block_on(builder.open_read_only(dir.path(), options())).0.unwrap();
             let frame = block_on(reader.frame("logs")).0.unwrap();
-            let (own, observer) = (owns_pool(&reader), reader.get_threadpool().unwrap().clone());
+            let (own, observer) = (owns_pool(&reader), reader.pool_handle().unwrap().clone());
             drop(reader);
             if own {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
