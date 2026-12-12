@@ -784,16 +784,16 @@ impl<F> SegmentReader<F>, async pub(crate) trait SegmentReaderAsync {
         if len < MAGIC.len() as u64 + FOOTER_LEN {
             return Err(Error::Corrupt("segment file is too short"));
         }
-        if aw!(file.read_exact_at(base, vec![0u8; MAGIC.len()]))? != MAGIC {
+        if aw!(file.read_exact_at(vec![0u8; MAGIC.len()], base))? != MAGIC {
             return Err(Error::Corrupt("segment magic"));
         }
-        let footer = aw!(file.read_exact_at(base + (len - FOOTER_LEN), vec![0u8; FOOTER_LEN as usize]))?;
+        let footer = aw!(file.read_exact_at(vec![0u8; FOOTER_LEN as usize], base + (len - FOOTER_LEN)))?;
         let mut r = Reader::new(&footer);
         let (offset, comp_len, raw_len, checksum) = (r.u64()?, r.u32()?, r.u32()?, r.u64()?);
         if r.take(8)? != FOOTER_MAGIC || offset.checked_add(u64::from(comp_len)) != Some(len - FOOTER_LEN) {
             return Err(Error::Corrupt("segment footer"));
         }
-        let comp = aw!(file.read_exact_at(base + offset, vec![0u8; comp_len as usize]))?;
+        let comp = aw!(file.read_exact_at(vec![0u8; comp_len as usize], base + offset))?;
         if xxh3(&comp, 0) != checksum {
             return Err(Error::Corrupt("segment index checksum"));
         }
@@ -840,7 +840,7 @@ impl<F> SegmentReader<F>, async pub(crate) trait SegmentReaderAsync {
         }
         // the handle keeps the file open for this read, whatever the pool does meanwhile
         let handle = aw!(self.handle())?;
-        let comp = aw!(handle.file.read_exact_at(self.base + block.offset, vec![0u8; block.comp_len as usize]))?;
+        let comp = aw!(handle.file.read_exact_at(vec![0u8; block.comp_len as usize], self.base + block.offset))?;
         Self::unpack(block, &comp)
     }
 
@@ -1696,13 +1696,13 @@ mod tests {
     }
 
     impl FileHandle for MemFile {
-        fn read_exact_at(&self, offset: u64, mut buf: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        fn read_exact_at(&self, mut buf: Vec<u8>, offset: u64) -> std::io::Result<Vec<u8>> {
             let end = offset as usize + buf.len();
             buf.copy_from_slice(self.bytes.get(offset as usize..end).ok_or(std::io::ErrorKind::UnexpectedEof)?);
             Ok(buf)
         }
 
-        fn write_all_at(&self, _: u64, _: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        fn write_all_at(&self, _: Vec<u8>, _: u64) -> std::io::Result<Vec<u8>> {
             unsupported()
         }
 
@@ -2111,7 +2111,7 @@ mod tests {
                         let handle = reader.handle().unwrap();
                         std::thread::yield_now();
                         // the handle keeps the file open for this read, whatever the pool did meanwhile
-                        assert_eq!(handle.file.read_exact_at(8, vec![0; 4]).unwrap(), [tag; 4]);
+                        assert_eq!(handle.file.read_exact_at(vec![0; 4], 8).unwrap(), [tag; 4]);
                     }
                 });
             }
@@ -2135,7 +2135,7 @@ mod tests {
                 for _ in 0..2 {
                     scope.spawn(|| {
                         let handle = reader.handle().unwrap();
-                        assert_eq!(handle.file.read_exact_at(0, vec![0; 2]).unwrap(), [7; 2]);
+                        assert_eq!(handle.file.read_exact_at(vec![0; 2], 0).unwrap(), [7; 2]);
                     });
                 }
             });
@@ -2181,7 +2181,7 @@ mod tests {
             for (reader, tag) in readers.iter().zip([1u8, 2, 3]) {
                 scope.spawn(move || {
                     for _ in 0..rounds {
-                        assert_eq!(reader.handle().unwrap().file.read_exact_at(0, vec![0; 1]).unwrap(), [tag]);
+                        assert_eq!(reader.handle().unwrap().file.read_exact_at(vec![0; 1], 0).unwrap(), [tag]);
                     }
                 });
             }

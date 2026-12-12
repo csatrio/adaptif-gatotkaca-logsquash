@@ -20,6 +20,10 @@ The pool is an interface now (`DESIGN.md` decisions 207 and 208). Breaking for c
 
 ### Changed
 
+- **Breaking:** `FileHandle` and `AsyncFileHandle` take the buffer first and the offset last, `read_exact_at(buf, offset)` and
+  `write_all_at(data, offset)` (was `(offset, buf)`), the order of `std`'s `FileExt`, tokio and monoio, so that a file
+  of those can implement them without reordering (`DESIGN.md` decision 209). Code that implements either trait or calls
+  these methods swaps the two arguments; the results are unchanged.
 - `adaptif-gatotkaca-threadpool` is 0.4.0 (was 0.3.1).
 - `AsyncStoreBuilder::thread_pool` takes any `StorePool`, not only a `GkThreadPool`. The builder, `AsyncStore`, `PoolFs`
   and `PoolFile` take the pool type, with `GkThreadPool` as the default.

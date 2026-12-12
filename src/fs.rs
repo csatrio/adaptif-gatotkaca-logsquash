@@ -58,11 +58,11 @@ pub struct FileStat {
 pub trait FileHandle: Send + Sync + 'static {
     /// Fills `buf` with the bytes at `offset` and returns it. Fails with [`io::ErrorKind::UnexpectedEof`] if the file
     /// ends before `buf` is full.
-    fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> io::Result<Vec<u8>>;
+    fn read_exact_at(&self, buf: Vec<u8>, offset: u64) -> io::Result<Vec<u8>>;
 
     /// Writes all of `data` at `offset`, extending the file if needed. Returns `data`, so that the caller can use the
     /// buffer again.
-    fn write_all_at(&self, offset: u64, data: Vec<u8>) -> io::Result<Vec<u8>>;
+    fn write_all_at(&self, data: Vec<u8>, offset: u64) -> io::Result<Vec<u8>>;
 
     /// The length and identity of the file.
     fn stat(&self) -> io::Result<FileStat>;
@@ -181,11 +181,11 @@ pub trait FileSystem: FsBase<File: FileHandle> {
 pub trait AsyncFileHandle: Send + Sync + 'static {
     /// Fills `buf` with the bytes at `offset` and returns it. Fails with [`io::ErrorKind::UnexpectedEof`] if the file
     /// ends before `buf` is full.
-    fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> impl Future<Output = io::Result<Vec<u8>>>;
+    fn read_exact_at(&self, buf: Vec<u8>, offset: u64) -> impl Future<Output = io::Result<Vec<u8>>>;
 
     /// Writes all of `data` at `offset`, extending the file if needed. Returns `data`, so that the caller can use the
     /// buffer again.
-    fn write_all_at(&self, offset: u64, data: Vec<u8>) -> impl Future<Output = io::Result<Vec<u8>>>;
+    fn write_all_at(&self, data: Vec<u8>, offset: u64) -> impl Future<Output = io::Result<Vec<u8>>>;
 
     /// The length and identity of the file.
     fn stat(&self) -> impl Future<Output = io::Result<FileStat>>;
@@ -295,12 +295,12 @@ fn write_all_at(file: &std::fs::File, mut data: &[u8], mut offset: u64) -> io::R
 }
 
 impl FileHandle for StdFile {
-    fn read_exact_at(&self, offset: u64, mut buf: Vec<u8>) -> io::Result<Vec<u8>> {
+    fn read_exact_at(&self, mut buf: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
         read_exact_at(&self.0, &mut buf, offset)?;
         Ok(buf)
     }
 
-    fn write_all_at(&self, offset: u64, data: Vec<u8>) -> io::Result<Vec<u8>> {
+    fn write_all_at(&self, data: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
         write_all_at(&self.0, &data, offset)?;
         Ok(data)
     }
@@ -491,14 +491,14 @@ impl<P: StorePool> AsyncFileSystem for PoolFs<P> {
 }
 
 impl<P: StorePool> AsyncFileHandle for PoolFile<P> {
-    async fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> io::Result<Vec<u8>> {
+    async fn read_exact_at(&self, buf: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
         let file = self.file.clone();
-        run(&self.pool, move || file.read_exact_at(offset, buf)).await
+        run(&self.pool, move || file.read_exact_at(buf, offset)).await
     }
 
-    async fn write_all_at(&self, offset: u64, data: Vec<u8>) -> io::Result<Vec<u8>> {
+    async fn write_all_at(&self, data: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
         let file = self.file.clone();
-        run(&self.pool, move || file.write_all_at(offset, data)).await
+        run(&self.pool, move || file.write_all_at(data, offset)).await
     }
 
     async fn stat(&self) -> io::Result<FileStat> {
@@ -527,7 +527,7 @@ impl<F> F, pub(crate) trait FsExt, async trait AsyncFsExt {
     /// Writes `bytes` to a new file and syncs it.
     fn write_new_file(&self, path: &Path, bytes: Vec<u8>) -> Result<()> {
         let file = aw!(self.open(path, OpenMode::CreateNew))?;
-        aw!(file.write_all_at(0, bytes))?;
+        aw!(file.write_all_at(bytes, 0))?;
         aw!(file.sync_all())?;
         Ok(())
     }
@@ -536,7 +536,7 @@ impl<F> F, pub(crate) trait FsExt, async trait AsyncFsExt {
     /// leftover from a failed attempt is to be written over.
     fn write_whole_file(&self, path: &Path, bytes: Vec<u8>) -> Result<()> {
         let file = aw!(self.open(path, OpenMode::Create))?;
-        aw!(file.write_all_at(0, bytes))?;
+        aw!(file.write_all_at(bytes, 0))?;
         aw!(file.sync_all())?;
         Ok(())
     }
@@ -570,15 +570,15 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a");
         let file = StdFs.open(&path, OpenMode::CreateNew).unwrap();
-        assert_eq!(file.write_all_at(0, b"hello world".to_vec()).unwrap(), b"hello world");
-        file.write_all_at(6, b"there".to_vec()).unwrap();
-        file.write_all_at(13, b"!".to_vec()).unwrap(); // past the end: the gap reads as zeros
+        assert_eq!(file.write_all_at(b"hello world".to_vec(), 0).unwrap(), b"hello world");
+        file.write_all_at(b"there".to_vec(), 6).unwrap();
+        file.write_all_at(b"!".to_vec(), 13).unwrap(); // past the end: the gap reads as zeros
         file.sync_all().unwrap();
-        assert_eq!(file.read_exact_at(6, vec![0; 5]).unwrap(), b"there");
+        assert_eq!(file.read_exact_at(vec![0; 5], 6).unwrap(), b"there");
         assert_eq!(StdFs.read(&path).unwrap(), b"hello there\0\0!");
         assert_eq!(file.stat().unwrap().len, 14);
-        assert_eq!(file.read_exact_at(14, Vec::new()).unwrap(), b"");
-        let short = file.read_exact_at(10, vec![0; 5]).unwrap_err();
+        assert_eq!(file.read_exact_at(Vec::new(), 14).unwrap(), b"");
+        let short = file.read_exact_at(vec![0; 5], 10).unwrap_err();
         assert_eq!(short.kind(), io::ErrorKind::UnexpectedEof);
         file.set_len(5).unwrap();
         assert_eq!(StdFs.read(&path).unwrap(), b"hello");
@@ -587,7 +587,7 @@ pub(crate) mod tests {
         let readers: Vec<_> = (0..4u64)
             .map(|i| {
                 let file = file.clone();
-                std::thread::spawn(move || (0..200).all(|_| file.read_exact_at(i, vec![0; 1]).unwrap() == [b"hello"[i as usize]]))
+                std::thread::spawn(move || (0..200).all(|_| file.read_exact_at(vec![0; 1], i).unwrap() == [b"hello"[i as usize]]))
             })
             .collect();
         assert!(readers.into_iter().all(|t| t.join().unwrap()));
@@ -598,14 +598,14 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a");
         assert_eq!(StdFs.open(&path, OpenMode::Read).unwrap_err().kind(), io::ErrorKind::NotFound);
-        StdFs.open(&path, OpenMode::Write).unwrap().write_all_at(0, b"abc".to_vec()).unwrap();
+        StdFs.open(&path, OpenMode::Write).unwrap().write_all_at(b"abc".to_vec(), 0).unwrap();
         assert_eq!(StdFs.open(&path, OpenMode::CreateNew).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        StdFs.open(&path, OpenMode::Write).unwrap().write_all_at(1, b"X".to_vec()).unwrap();
+        StdFs.open(&path, OpenMode::Write).unwrap().write_all_at(b"X".to_vec(), 1).unwrap();
         assert_eq!(StdFs.read(&path).unwrap(), b"aXc", "Write keeps the content");
-        assert!(StdFs.open(&path, OpenMode::Read).unwrap().write_all_at(0, b"no".to_vec()).is_err());
+        assert!(StdFs.open(&path, OpenMode::Read).unwrap().write_all_at(b"no".to_vec(), 0).is_err());
         let created = StdFs.open(&path, OpenMode::Create).unwrap();
         assert_eq!(created.stat().unwrap().len, 0, "Create truncates");
-        assert_eq!(created.write_all_at(0, b"new".to_vec()).and_then(|_| created.read_exact_at(0, vec![0; 3])).unwrap(), b"new");
+        assert_eq!(created.write_all_at(b"new".to_vec(), 0).and_then(|_| created.read_exact_at(vec![0; 3], 0)).unwrap(), b"new");
     }
 
     #[test]
@@ -662,13 +662,13 @@ pub(crate) mod tests {
 
             let file = $call!(fs.open(&a, OpenMode::CreateNew)).unwrap();
             see("create again", kind($call!(fs.open(&a, OpenMode::CreateNew)).map(drop).unwrap_err()));
-            see("write returns its buffer", format!("{:?}", $call!(file.write_all_at(0, b"hello world".to_vec())).unwrap()));
-            $call!(file.write_all_at(6, b"there".to_vec())).unwrap();
-            $call!(file.write_all_at(13, b"!".to_vec())).unwrap();
+            see("write returns its buffer", format!("{:?}", $call!(file.write_all_at(b"hello world".to_vec(), 0)).unwrap()));
+            $call!(file.write_all_at(b"there".to_vec(), 6)).unwrap();
+            $call!(file.write_all_at(b"!".to_vec(), 13)).unwrap();
             $call!(file.sync_all()).unwrap();
-            see("read at 6", format!("{:?}", $call!(file.read_exact_at(6, vec![0; 5])).unwrap()));
-            see("read nothing at the end", format!("{:?}", $call!(file.read_exact_at(14, Vec::new())).unwrap()));
-            see("read past the end", kind($call!(file.read_exact_at(10, vec![0; 5])).unwrap_err()));
+            see("read at 6", format!("{:?}", $call!(file.read_exact_at(vec![0; 5], 6)).unwrap()));
+            see("read nothing at the end", format!("{:?}", $call!(file.read_exact_at(Vec::new(), 14)).unwrap()));
+            see("read past the end", kind($call!(file.read_exact_at(vec![0; 5], 10)).unwrap_err()));
             see("whole file", format!("{:?}", $call!(fs.read(&a)).unwrap()));
             let stat = $call!(file.stat()).unwrap();
             see("length", stat.len.to_string());
@@ -678,16 +678,16 @@ pub(crate) mod tests {
             see("whole file after set_len", format!("{:?}", $call!(fs.read(&a)).unwrap()));
 
             let read_only = $call!(fs.open(&a, OpenMode::Read)).unwrap();
-            see("write to a file opened for reading fails", $call!(read_only.write_all_at(0, b"no".to_vec())).is_err().to_string());
+            see("write to a file opened for reading fails", $call!(read_only.write_all_at(b"no".to_vec(), 0)).is_err().to_string());
             drop(read_only);
-            $call!($call!(fs.open(&a, OpenMode::Write)).unwrap().write_all_at(1, b"E".to_vec())).unwrap();
+            $call!($call!(fs.open(&a, OpenMode::Write)).unwrap().write_all_at(b"E".to_vec(), 1)).unwrap();
             see("Write keeps the content", format!("{:?}", $call!(fs.read(&a)).unwrap()));
             let created = $call!(fs.open(&b, OpenMode::Create)).unwrap();
-            $call!(created.write_all_at(0, b"second file".to_vec())).unwrap();
+            $call!(created.write_all_at(b"second file".to_vec(), 0)).unwrap();
             drop(created);
             let created = $call!(fs.open(&b, OpenMode::Create)).unwrap();
             see("Create truncates", $call!(created.stat()).unwrap().len.to_string());
-            $call!(created.write_all_at(0, b"b".to_vec())).unwrap();
+            $call!(created.write_all_at(b"b".to_vec(), 0)).unwrap();
             see("another file, another identity", (cfg!(unix) && $call!(created.stat()).unwrap().id == stat.id).to_string());
 
             let mut names = $call!(fs.read_dir(&sub)).unwrap();
@@ -697,8 +697,8 @@ pub(crate) mod tests {
             $call!(fs.sync_dir(&sub)).unwrap();
             see("names after the rename", format!("{:?}", $call!(fs.read_dir(&sub)).unwrap()));
             see("the renamed file", format!("{:?}", $call!(fs.read(&b)).unwrap()));
-            see("the replaced file, still open", format!("{:?}", $call!(created.read_exact_at(0, vec![0; 1])).unwrap()));
-            see("the renamed file, still open", format!("{:?}", $call!(file.read_exact_at(0, vec![0; 5])).unwrap()));
+            see("the replaced file, still open", format!("{:?}", $call!(created.read_exact_at(vec![0; 1], 0)).unwrap()));
+            see("the renamed file, still open", format!("{:?}", $call!(file.read_exact_at(vec![0; 5], 0)).unwrap()));
             $call!(fs.remove_file(&b)).unwrap();
             see("names after the removal", format!("{:?}", $call!(fs.read_dir(&sub)).unwrap()));
             see("stat of a removed file", format!("{:?}", $call!(fs.stat(&b)).unwrap()));
@@ -756,14 +756,14 @@ pub(crate) mod tests {
                     block_on(async {
                         let file = fs.open(&path, OpenMode::CreateNew).await.unwrap();
                         for at in 0..50u64 {
-                            file.write_all_at(at, vec![task; 1]).await.unwrap();
+                            file.write_all_at(vec![task; 1], at).await.unwrap();
                         }
-                        assert_eq!(file.read_exact_at(0, vec![0; 50]).await.unwrap(), vec![task; 50]);
+                        assert_eq!(file.read_exact_at(vec![0; 50], 0).await.unwrap(), vec![task; 50]);
                         // a call that was started and then dropped still runs; one never polled does not
-                        let mut started = std::pin::pin!(file.write_all_at(50, vec![task; 1]));
+                        let mut started = std::pin::pin!(file.write_all_at(vec![task; 1], 50));
                         let waker = Waker::noop();
                         let _ = started.as_mut().poll(&mut Context::from_waker(waker));
-                        drop(file.write_all_at(51, vec![task; 1]));
+                        drop(file.write_all_at(vec![task; 1], 51));
                     });
                 })
             })
@@ -838,7 +838,7 @@ pub(crate) mod tests {
         let fs = PoolFs::new(&owner);
         assert!(owner.is_my_pool() && !fs.pool.is_my_pool(), "the file system holds a clone");
         let file = block_on(fs.open(&path, OpenMode::CreateNew)).0.unwrap();
-        block_on(file.write_all_at(0, b"abc".to_vec())).0.unwrap();
+        block_on(file.write_all_at(b"abc".to_vec(), 0)).0.unwrap();
         // a clone cannot shut the pool down: it does nothing and says so
         assert!(!fs.pool.shutdown_timeout(std::time::Duration::from_millis(10)));
         assert_eq!(block_on(fs.read(&path)).0.unwrap(), b"abc");
@@ -852,7 +852,7 @@ pub(crate) mod tests {
         }
         let gone = block_on(fs_clone.read(&path)).0.unwrap_err();
         assert!(gone.to_string().contains("cancelled"), "{gone}");
-        assert!(block_on(file.read_exact_at(0, vec![0; 3])).0.unwrap_err().to_string().contains("cancelled"));
+        assert!(block_on(file.read_exact_at(vec![0; 3], 0)).0.unwrap_err().to_string().contains("cancelled"));
         assert!(block_on(file.sync_all()).0.unwrap_err().to_string().contains("cancelled"));
         assert_eq!(StdFs.read(&path).unwrap(), b"abc");
     }
@@ -887,7 +887,7 @@ pub(crate) mod tests {
         let fs = PoolFs::new(&pool);
         let file = block_on(fs.open(&path, OpenMode::CreateNew)).0.unwrap();
         let release = block(&pool);
-        let mut write = Box::pin(file.write_all_at(0, b"kept".to_vec()));
+        let mut write = Box::pin(file.write_all_at(b"kept".to_vec(), 0));
         assert!(write.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         // the future, the file, the file system and the owner of the pool (its drop begins the shutdown): nothing is left
         // that could wait for the call, and the call, queued as mandatory, still runs
@@ -923,8 +923,8 @@ pub(crate) mod tests {
         let open = fs.open(&path, OpenMode::CreateNew);
         is_send(&open);
         let file = block_on(open).0.unwrap();
-        is_send(&file.read_exact_at(0, Vec::new()));
-        is_send(&file.write_all_at(0, Vec::new()));
+        is_send(&file.read_exact_at(Vec::new(), 0));
+        is_send(&file.write_all_at(Vec::new(), 0));
         is_send(&file.stat());
         is_send(&file.set_len(0));
         is_send(&file.sync_all());

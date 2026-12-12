@@ -1827,7 +1827,7 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
     fn write_manifest(&self, dir: &Path, manifest: &Manifest) -> Result<()> {
         let tmp = dir.join("manifest.tmp");
         let file = aw!(self.open(&tmp, OpenMode::Create))?;
-        aw!(file.write_all_at(0, manifest.encode()))?;
+        aw!(file.write_all_at(manifest.encode(), 0))?;
         aw!(file.sync_all())?;
         drop(file);
         aw!(self.rename(&tmp, &dir.join("manifest")))?;
@@ -1847,7 +1847,7 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
         if aw!(file.stat())?.len < committed_bytes {
             return Err(corrupt());
         }
-        let bytes = aw!(file.read_exact_at(0, vec![0u8; usize::try_from(committed_bytes).map_err(|_| corrupt())?]))?;
+        let bytes = aw!(file.read_exact_at(vec![0u8; usize::try_from(committed_bytes).map_err(|_| corrupt())?], 0))?;
         if bytes.get(..8) != Some(HEAP_MAGIC.as_slice()) {
             return Err(corrupt());
         }
@@ -1866,7 +1866,7 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
         if aw!(file.stat())?.len < to {
             return Err(corrupt());
         }
-        Ok(aw!(file.read_exact_at(from, vec![0u8; usize::try_from(to - from).map_err(|_| corrupt())?]))?)
+        Ok(aw!(file.read_exact_at(vec![0u8; usize::try_from(to - from).map_err(|_| corrupt())?], from))?)
     }
 
     /// Reads the committed words of `heap.bin` into `words`, which must be empty, and publishes them: word `i` of the file
@@ -1905,7 +1905,7 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
         aw!(file.set_len(at))?;
         let length = at + blocks.len() as u64;
         if !blocks.is_empty() {
-            aw!(file.write_all_at(at, blocks))?;
+            aw!(file.write_all_at(blocks, at))?;
         }
         aw!(file.sync_all())?;
         Ok(length)
@@ -1998,7 +1998,7 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
             if stat.len < committed {
                 return Err(Error::Corrupt("pack file is shorter than the manifest says"));
             }
-            if aw!(file.read_exact_at(0, vec![0u8; PACK_MAGIC.len()]))? != PACK_MAGIC {
+            if aw!(file.read_exact_at(vec![0u8; PACK_MAGIC.len()], 0))? != PACK_MAGIC {
                 return Err(Error::Corrupt("pack file magic"));
             }
             id = stat.id;
@@ -2023,7 +2023,7 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
     /// Writes `bytes` at `*end` of the pack file `file` and moves `*end` past them; returns where they are.
     fn append_part(&self, file: &Self::File, end: &mut u64, bytes: Vec<u8>) -> Result<Part> {
         let part = Part { offset: *end, len: bytes.len() as u64 };
-        aw!(file.write_all_at(part.offset, bytes))?;
+        aw!(file.write_all_at(bytes, part.offset))?;
         *end += part.len;
         Ok(part)
     }
@@ -2165,7 +2165,7 @@ impl<F> Store<F>, async trait StoreAsync {
         }
         // durable before the manifest that names its 8 bytes: a manifest without its heap is a store that cannot open
         let heap = aw!(fs.open(&dir.join("heap.bin"), OpenMode::Create))?;
-        aw!(heap.write_all_at(0, HEAP_MAGIC.to_vec()))?;
+        aw!(heap.write_all_at(HEAP_MAGIC.to_vec(), 0))?;
         aw!(heap.sync_all())?;
         drop(heap);
         // the pack files of a packed folder, durable before the manifest that names their 8 bytes
@@ -2174,7 +2174,7 @@ impl<F> Store<F>, async trait StoreAsync {
             StoreLayout::Packed => {
                 for name in [SEGMENTS_FILE, INDEXES_FILE] {
                     let file = aw!(fs.open(&dir.join(name), OpenMode::Create))?;
-                    aw!(file.write_all_at(0, PACK_MAGIC.to_vec()))?;
+                    aw!(file.write_all_at(PACK_MAGIC.to_vec(), 0))?;
                     aw!(file.sync_all())?;
                 }
                 let magic = PACK_MAGIC.len() as u64;
@@ -7083,18 +7083,18 @@ mod tests {
     }
 
     impl FileHandle for TestFile {
-        fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        fn read_exact_at(&self, buf: Vec<u8>, offset: u64) -> std::io::Result<Vec<u8>> {
             self.state.reads.fetch_add(1, Ordering::SeqCst);
             if self.path.file_name().is_some_and(|name| name == "heap.bin") {
                 self.state.heap_bytes_read.fetch_add(buf.len() as u64, Ordering::SeqCst);
             }
-            self.file.read_exact_at(offset, buf)
+            self.file.read_exact_at(buf, offset)
         }
 
-        fn write_all_at(&self, offset: u64, data: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        fn write_all_at(&self, data: Vec<u8>, offset: u64) -> std::io::Result<Vec<u8>> {
             self.state.step("write", &self.path)?;
             self.state.writes.fetch_add(1, Ordering::SeqCst);
-            self.file.write_all_at(offset, data)
+            self.file.write_all_at(data, offset)
         }
 
         fn stat(&self) -> std::io::Result<crate::fs::FileStat> {
@@ -7189,18 +7189,18 @@ mod tests {
     }
 
     impl AsyncFileHandle for AsyncTestFile {
-        async fn read_exact_at(&self, offset: u64, buf: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        async fn read_exact_at(&self, buf: Vec<u8>, offset: u64) -> std::io::Result<Vec<u8>> {
             self.state.reads.fetch_add(1, Ordering::SeqCst);
             if self.state.reads_would_block.load(Ordering::SeqCst) {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
-            self.file.read_exact_at(offset, buf).await
+            self.file.read_exact_at(buf, offset).await
         }
 
-        async fn write_all_at(&self, offset: u64, data: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        async fn write_all_at(&self, data: Vec<u8>, offset: u64) -> std::io::Result<Vec<u8>> {
             self.state.step("write", &self.path)?;
             self.state.writes.fetch_add(1, Ordering::SeqCst);
-            self.file.write_all_at(offset, data).await
+            self.file.write_all_at(data, offset).await
         }
 
         async fn stat(&self) -> std::io::Result<crate::fs::FileStat> {
