@@ -297,7 +297,10 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
   cannot. `AsyncStore::open(path, options)` and the other constructors without a builder make a pool for the store instead
   (2 threads), and `store.get_threadpool()` hands back a handle on which `is_my_pool()` tells which. A
   pool of your own is made with `GkThreadPool::builder().core_threads(2).max_threads(16).build()?`. `store.get_threadpool()`
-  gives the pool back (`None` for a store made with a file system of your own). File calls wait behind whatever else a shared pool runs, so size it for both. A thread that awaits a
+  gives the pool back (`None` for a store made with a file system of your own). The pool is any `StorePool`: a
+  `BlockingExecutor` of `adaptif-gatotkaca-threadpool` that can be cloned, so another engine's handle works too. What
+  `get_threadpool()` returns is the `BlockingExecutor` interface (`spawn`, `is_my_pool`, `is_shutdown`); `stats()` and
+  `shutdown_timeout()` are the `GkThreadPool`'s, on the clone you kept. File calls wait behind whatever else a shared pool runs, so size it for both. A thread that awaits a
   file call keeps a queue lane of the pool until it ends (the pool's README says what that costs).
 - **Do not drop a commit half way.** The future of `commit`, `commit_if_due`, `commit_if_full`, `seal` or
   `create_frame` that is dropped while it writes (a timeout, a `select`) leaves the store unable to commit: later

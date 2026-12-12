@@ -55,10 +55,11 @@ commands) are in [README.md](README.md). This guide describes 0.7.0 and the chan
 12. **`push_row` is synchronous, also on an `AsyncFrame`.** It usually takes microseconds and can take milliseconds
     (a new chunk file of the pending buffer). With many producing tasks or threads, use the ingest writer (see
     [The ingest writer](README.md#the-ingest-writer)) instead of calling it from each.
-13. **The file calls of an `AsyncStore` run on a `GkThreadPool`** (`adaptif-gatotkaca-threadpool`). To share a pool with the
-    rest of the program, keep a clone and give it to the store: `AsyncStore::builder().thread_pool(pool.clone()).create(..)`
-    (`open`, `open_read_only`, `build_indexes` too); `store.get_threadpool()` gives it back (`is_my_pool()` is
-    `false` on a clone: keep the owner, only it can shut a pool down). Without one (`AsyncStore::create(..)`, a builder
+13. **The file calls of an `AsyncStore` run on a pool: a `StorePool`**, which is a `BlockingExecutor` of
+    `adaptif-gatotkaca-threadpool` that can be cloned (a `GkThreadPool` by default). To share a pool with the rest of the
+    program, keep a clone and give it to the store: `AsyncStore::builder().thread_pool(pool.clone()).create(..)`
+    (`open`, `open_read_only`, `build_indexes` too); `store.get_threadpool()` gives it back as the `BlockingExecutor`
+    interface (`is_my_pool()` is `false` on a clone: keep the owner, only it can shut a pool down). Without one (`AsyncStore::create(..)`, a builder
     without `thread_pool`) the store makes a pool of its own, 2 threads, and holds its owner (`is_my_pool()` is `true`): that
     pool ends with the store, so **keep the `AsyncStore` alive as long as you use its frames and cursors**, since a frame
     whose store was dropped gets an `Error::Io` ("task was cancelled", or "the store was dropped" for a reader that
