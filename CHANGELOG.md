@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-15
+
+### Changed
+
+- `nix` 0.31 to 0.32 (Unix, feature `fs`), so a build that also has salvo-zc (`nix` 0.32) compiles one copy.
+
 ## [0.8.0] - 2026-12-13
 
 The pool is an interface now (`DESIGN.md` decisions 207 and 208). Breaking for code that names a store's pool type or calls a

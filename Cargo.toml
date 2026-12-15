@@ -1,6 +1,6 @@
 [package]
 name = "adaptif-gatotkaca-logsquash"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.88"
 authors = ["PT Adaptif Sinergi Dinamis"]
@@ -31,7 +31,7 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zstd = "0.14.4"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", default-features = false, features = ["fs"] }
+nix = { version = "0.32.0", default-features = false, features = ["fs"] }
 
 # The identity of a lock file's handle (volume serial number and file index), without `unsafe` in this crate.
 [target.'cfg(windows)'.dependencies]
