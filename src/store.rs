@@ -1064,6 +1064,12 @@ pub struct Frame<F: FsBase = StdFs> {
     text_match: TextMatch,
     /// [`StoreOptions::tokenizer`] of the store: which words a search looks for in inline runs too.
     tokenizer: TokenizerOptions,
+    /// Set when the store is dropped: the rows its buffers had then, those of a commit under way and the pending ones,
+    /// and the bytes of both.
+    /// A dataframe that outlives its store reads no more than these. Its mapped buffers are the files of the folder,
+    /// which the next writer of this process goes on with: the counts in them grow with rows whose words this
+    /// dataframe's word store never gets.
+    left: OnceLock<(u64, u64, u64)>,
 }
 
 impl<F: FsBase> Frame<F> {
@@ -1085,12 +1091,18 @@ impl<F: FsBase> Frame<F> {
             None => 0,
         };
         let pending_rows = state.pending.rows()?;
+        // after the counts: a store that is dropped between the two leaves counts that are no smaller
+        let (committing_rows, pending_rows) = match self.left.get() {
+            Some(&(committing, pending, _)) => (committing_rows.min(committing), pending_rows.min(pending)),
+            None => (committing_rows, pending_rows),
+        };
         Ok(View { state, committing_rows, pending_rows })
     }
 
     /// Bytes the pending rows of this dataframe take (cells and row heap), including those of a commit under way.
     pub fn pending_bytes(&self) -> u64 {
-        self.state.load().buffers().map(|b| b.pending_bytes()).sum()
+        let bytes = self.state.load().buffers().map(|b| b.pending_bytes()).sum();
+        self.left.get().map_or(bytes, |&(_, _, left)| bytes.min(left))
     }
 
     /// When the oldest pending row was pushed (Unix milliseconds), or 0 if there is none.
@@ -1162,6 +1174,13 @@ impl<F> Frame<F>, async trait FrameAsync {
         loop {
             if let Some(shared) = &shared {
                 aw!(shared.refresh())?;
+                // A reload on another thread stores the epochs and then the state of each dataframe. Between the two,
+                // `refresh` finds the epochs up to date while this dataframe still has the buffers of an epoch that the
+                // writer committed and deleted: a snapshot of them is short of rows, or fails on a file that is gone
+                // (and the tries below run out while that thread is not scheduled). Wait for it instead.
+                if shared.reload.is_busy() {
+                    drop(enter!(shared.reload));
+                }
             }
             let view = self.snapshot().and_then(|view| {
                 // after the row counts: the words of those rows are published before them
@@ -1683,13 +1702,29 @@ fn open_epochs(pdir: &Path, manifest: &Manifest, options: &StoreOptions, words: 
     }
     let sizes = options.chunk_sizes();
     let id = manifest.store_id;
-    let open = |number, base_words| Epoch::open(pdir, id, number, base_words, sizes, writable);
+    // An epoch with its words loaded. A writer takes an epoch whose words are damaged as missing, like one whose header
+    // is (`Epoch::open`): it starts the epoch again, where a folder that no store can open would be left. A store that
+    // only reads reports the damage: it cannot repair.
+    let open = |number, base_words| -> Result<Option<(Arc<Epoch>, Option<EpochWriter>)>> {
+        let Some(opened) = Epoch::open(pdir, id, number, base_words, sizes, writable)? else {
+            return Ok(None);
+        };
+        if writable {
+            return Ok(opened.0.recover_words(&mut words.writer()?)?.then_some(opened));
+        }
+        opened.0.load_words(&mut words.writer()?)?;
+        Ok(Some(opened))
+    };
     let Some((base, base_writer)) = open(manifest.epoch, manifest.heap_words)? else {
         return Ok(OpenedEpochs { missing: true, ..OpenedEpochs::default() });
     };
-    base.load_words(&mut words.writer()?)?;
     let next = base.next();
     if next != 0 && base.superseded_by() == 0 {
+        if !writable {
+            // A reader loaded the words of the epoch while its writer may still have pushed rows. Once `next` is set
+            // the epoch gets no more words: all of them now, since the words of the next epoch count on from them.
+            base.load_words(&mut words.writer()?)?;
+        }
         let split = (words.word_count(), words.byte_len());
         let mut recreated = false;
         let live = match open(next, split.0)? {
@@ -1702,7 +1737,6 @@ fn open_epochs(pdir: &Path, manifest: &Manifest, options: &StoreOptions, words: 
             None => None,
         };
         if let Some((live, writer)) = live {
-            live.load_words(&mut words.writer()?)?;
             // the frozen epoch gets no more words: its writer is not kept
             let epochs = Epochs { committing: Some(base), live: Some(live) };
             // the live epoch was made again if its files were gone (a power loss): its rows are lost, and the report says so
@@ -1782,6 +1816,15 @@ impl<F: FsBase> Drop for Shared<F> {
     fn drop(&mut self) {
         let _writer = self.writer.lock().ignore_poison();
         self.writable.store(false, Ordering::Release);
+        // Their reads stop at the rows there are now (`Frame::left`). A count that cannot be read (a reader whose
+        // pending files went away) is not kept: that dataframe's reads fail the same way.
+        for frame in self.frames.load().iter() {
+            let state = frame.state.load();
+            if let (Ok(committing), Ok(pending)) = (state.committing.as_ref().map_or(Ok(0), |buffer| buffer.rows()), state.pending.rows()) {
+                let bytes = state.buffers().map(|b| b.pending_bytes()).sum();
+                let _ = frame.left.set((committing, pending, bytes));
+            }
+        }
     }
 }
 
@@ -2151,7 +2194,9 @@ impl<F> Store<F>, async trait StoreAsync {
     /// [`Store::create`] through the file system `fs`.
     pub fn create_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
         let options = options.resolved()?;
-        let dir = path.as_ref().to_path_buf();
+        // absolute against the current directory of now, like the `pending_dir`: the store opens files by this path for
+        // as long as it lives, and the process may change directory
+        let dir = std::path::absolute(path.as_ref())?;
         aw!(fs.create_dir_all(&dir))?;
         let manifest_path = dir.join("manifest");
         let already = || Error::Io(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a store exists in this folder"));
@@ -2259,6 +2304,8 @@ impl<F> Store<F>, async trait StoreAsync {
 
     fn open_with(fs: &F, dir: &Path, options: StoreOptions, writable: bool) -> Result<Self> {
         let options = options.resolved()?;
+        // absolute, as in `create_in`
+        let dir = &std::path::absolute(dir)?;
         let mut lock = if writable { Some(acquire_writer_lock(dir)?) } else { None };
         // A reader may read a manifest whose pending files the writer deletes right after, because it committed again:
         // it starts over from the new manifest (DESIGN.md decision 128). The writer lock keeps the manifest of a writer.
@@ -2414,6 +2461,7 @@ impl<F> Store<F>, async trait StoreAsync {
                     follows: follows.clone(),
                     text_match: options.text_match,
                     tokenizer: options.tokenizer.clone(),
+                    left: OnceLock::new(),
                 })
             })
             .collect();
@@ -2524,6 +2572,7 @@ impl<F> Store<F>, async trait StoreAsync {
             follows: s.follows.clone(),
             text_match: s.options.text_match,
             tokenizer: s.options.tokenizer.clone(),
+            left: OnceLock::new(),
         });
         let _ = frame.shared.set(Arc::downgrade(s));
         let mut all: Vec<Arc<Frame<F>>> = frames.to_vec();
@@ -2724,8 +2773,7 @@ impl<F> Store<F>, async trait StoreAsync {
     /// answer `None` for a word it may have.
     pub fn lookup_word(&self, word: &str) -> Result<Option<u32>> {
         let s = &self.shared;
-        aw!(s.refresh())?;
-        s.load_pending_words()?;
+        aw!(s.refresh_with_words())?;
         // through the chains of the word store, which holds every word of a sealed store too: one hash and a short
         // chain, where the sorted word table needs a binary search that compares texts
         Ok(s.words.lookup(word))
@@ -2736,8 +2784,7 @@ impl<F> Store<F>, async trait StoreAsync {
     /// Fails as [`lookup_word`](Self::lookup_word) does.
     pub fn words_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<String>> {
         let s = &self.shared;
-        aw!(s.refresh())?;
-        s.load_pending_words()?;
+        aw!(s.refresh_with_words())?;
         let words = &s.words;
         if let Some(table) = s.word_table.get() {
             return Ok(table.prefix(words, prefix, limit));
@@ -2875,8 +2922,15 @@ impl<F: FsBase> Shared<F> {
             (committed.epoch, committed.store_id)
         };
         let store_id = target.store_id;
-        // under the writer token no row is pushed, so no word is published between the two
+        // Under the writer token no row is pushed, so every row names a word below this count. A word can still be
+        // interned through `Store::words`: one below the count that no push has written into the epoch that ends is
+        // written now, so that its files hold exactly the words below the count (the base of the next epoch's
+        // ordinals); one interned later belongs to the next epoch. The writer of the words is not taken: a thread
+        // that holds one of its own may commit.
         let words = self.words.word_count();
+        if let (Some(old), Some(epoch_writer)) = (self.epochs.load().live.as_ref(), writer.epoch.as_mut()) {
+            old.sync_words(epoch_writer, &self.words, words)?;
+        }
         let word_bytes = self.words.byte_len_of(words);
         let frames = self.frames.load();
         // The numbers that a manifest holds and `Manifest::decode` accepts: a commit that would write one it refuses leaves
@@ -3168,7 +3222,11 @@ impl<F> Shared<F>, async trait SharedAsync {
             old.set_superseded_by(if frozen.seal { SEALED } else { frozen.next });
             let dir = old.dir().to_path_buf();
             drop(old);
-            let keep: Vec<u64> = live.iter().filter(|e| e.dir() == dir && frozen.store_id == old_id).map(|e| e.number()).collect();
+            // The live epoch is kept whenever it has the id of the old one, whatever its directory is called: a
+            // `pending_dir` can name the directory of the old epoch another way (`<folder>/sub/..`, a link), and two
+            // paths that differ do not say that two directories do. In a directory that is another one, no epoch has
+            // that number.
+            let keep: Vec<u64> = live.iter().filter(|_| frozen.store_id == old_id).map(|e| e.number()).collect();
             let _ = remove_other_epochs(&dir, old_id, &keep, frozen.next);
         }
         if let Some(live) = &live {
@@ -3339,29 +3397,65 @@ impl<F> Shared<F>, async trait SharedAsync {
     /// Read-only stores: picks up a commit of the writer, and follows it into the next epoch when it starts one
     /// (DESIGN.md 14.7 and 14.17). Costs a few atomic loads when nothing changed.
     fn refresh(&self) -> Result<()> {
-        if !self.follows_writer() {
-            return Ok(());
-        }
-        let epochs = self.epochs.load();
-        let reload = match epochs.base() {
-            Some(base) => base.superseded_by() != 0,
-            None => {
-                // The pending files were missing: a writer that reopens the store creates them again, and a commit names
-                // new ones (the manifest is read only in this state).
-                let committed = self.committed.load();
-                let (dir, id, number) = (pending_dir(&self.dir, &committed.pending_dir), committed.store_id, committed.epoch);
-                crate::pending::epoch_exists(&dir, id, number) || aw!(self.fs.read_manifest(&self.dir))?.epoch != number
+        // Until there is no news: a commit of the writer that ends while this reloads leaves the store on an epoch that
+        // is over again, without the rows pushed since its freeze. A writer that commits faster than this can follow
+        // is given up after the tries (the answer is then one of a moment ago, not an error).
+        for _ in 0..=READER_RETRIES {
+            if !self.follows_writer() {
+                return Ok(());
             }
-        };
-        if reload {
-            aw!(self.reload())?;
-        }
-        let epochs = self.epochs.load();
-        let starts_next = epochs.committing.is_none() && epochs.live.as_ref().is_some_and(|e| e.next() != 0 && e.superseded_by() == 0);
-        if starts_next {
-            aw!(self.advance())?;
+            let epochs = self.epochs.load();
+            let (reload, again) = match epochs.base() {
+                Some(base) => (base.superseded_by() != 0, true),
+                None => {
+                    // The pending files were missing: a writer that reopens the store creates them again, and a commit names
+                    // new ones (the manifest is read only in this state). Looked at once: if they stay missing, the
+                    // next call looks again.
+                    let committed = self.committed.load();
+                    let (dir, id, number) = (pending_dir(&self.dir, &committed.pending_dir), committed.store_id, committed.epoch);
+                    (crate::pending::epoch_exists(&dir, id, number) || aw!(self.fs.read_manifest(&self.dir))?.epoch != number, false)
+                }
+            };
+            if reload {
+                aw!(self.reload())?;
+            }
+            let epochs = self.epochs.load();
+            let starts_next = epochs.committing.is_none() && epochs.live.as_ref().is_some_and(|e| e.next() != 0 && e.superseded_by() == 0);
+            if starts_next {
+                aw!(self.advance())?;
+            }
+            if !(again && reload || starts_next) {
+                return Ok(());
+            }
+            // A round that changed nothing has no more to find: an epoch whose `next` is set and whose next epoch is not
+            // there (a copy of a folder taken during a commit, files lost with the power) stays as it is.
+            let now = self.epochs.load();
+            let same = |a: &Option<Arc<Epoch>>, b: &Option<Arc<Epoch>>| match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !reload && same(&epochs.committing, &now.committing) && same(&epochs.live, &now.live) {
+                return Ok(());
+            }
         }
         Ok(())
+    }
+
+    /// [`Shared::refresh`], then the words of the pending rows. A words file that went away between the two (the writer
+    /// committed and deleted the epoch) is not a failure: the next round finds the commit, as `Frame::view` does.
+    fn refresh_with_words(&self) -> Result<()> {
+        let mut tries = 0;
+        loop {
+            aw!(self.refresh())?;
+            match self.load_pending_words() {
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound && tries < READER_RETRIES => {
+                    tries += 1;
+                    std::thread::yield_now();
+                }
+                loaded => return loaded,
+            }
+        }
     }
 
     /// Read-only stores: the writer froze the current epoch for a commit; its buffers become the committing ones and the
@@ -3379,21 +3473,35 @@ impl<F> Shared<F>, async trait SharedAsync {
             return aw!(self.reload_gated());
         }
         let store_id = self.committed.load().store_id;
+        // A file of the two epochs that is gone once the commit is over (the writer marks the epoch superseded, then
+        // deletes its files and those of the next one if it committed again): not a failure, the manifest has the news.
+        let over = |e: &Error| matches!(e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound) && current.superseded_by() != 0;
         // The frozen epoch gets no more words: all of them, then the next epoch's words come after them.
-        let base_words = {
-            let mut words = self.words.writer()?;
-            current.load_words(&mut words)?;
-            words.word_count()
+        let loaded = self.words.writer().and_then(|mut words| current.load_words(&mut words).map(|()| words.word_count()));
+        let base_words = match loaded {
+            Ok(count) => count,
+            Err(e) if over(&e) => return aw!(self.reload_gated()),
+            Err(e) => return Err(e),
         };
         let Some((next, _)) = Epoch::open(current.dir(), store_id, number, base_words, self.options.chunk_sizes(), false)? else {
             // the commit is over and the writer deleted it already
             return aw!(self.reload_gated());
         };
         let frames = self.frames.load();
-        let pending: Vec<Arc<Pending>> = frames
+        let opened: Result<Vec<Arc<Pending>>> = frames
             .iter()
             .map(|f| Pending::open_read_only(Some(&next), f.id, &f.schema, &self.words, &self.options).map(Arc::new))
-            .collect::<Result<_>>()?;
+            .collect();
+        let pending = match opened {
+            Ok(pending) => pending,
+            Err(e) if over(&e) => return aw!(self.reload_gated()),
+            Err(e) => return Err(e),
+        };
+        if current.superseded_by() != 0 {
+            // The commit ended while the buffers were opened: the writer may have deleted the next epoch already (it
+            // committed again), and a buffer whose files are gone opens as an empty one, not as an error.
+            return aw!(self.reload_gated());
+        }
         {
             // the epochs before the buffers, under the writer of the words: their words load before any of their rows
             // show (load_pending_words takes the same writer before it reads the epochs)
@@ -3425,7 +3533,9 @@ impl<F> Shared<F>, async trait SharedAsync {
                 return Ok(());
             }
             // the writer committed again and deleted what this manifest names: start over (DESIGN.md decision 128)
-            let outdated = tries < READER_RETRIES && aw!(self.fs.read_manifest(&self.dir))?.epoch != manifest.epoch;
+            let newer = aw!(self.fs.read_manifest(&self.dir))?;
+            // a seal ends the epoch too, whatever number its manifest has
+            let outdated = tries < READER_RETRIES && (newer.epoch != manifest.epoch || newer.sealed != manifest.sealed);
             match reloaded {
                 _ if outdated => {}
                 Ok(_) => return Err(Error::Corrupt("the pending files of the manifest keep disappearing")),
@@ -3526,6 +3636,13 @@ impl<F> Shared<F>, async trait SharedAsync {
             };
             updates.push((new_segments, committing, pending));
         }
+        if let Plan::Fresh(Some(epoch)) = &plan
+            && epoch.superseded_by() != 0
+        {
+            // The writer committed again while the buffers of the manifest's epoch were opened, and may have deleted
+            // its files: a buffer whose files are gone opens as an empty one, not as an error. The manifest is outdated.
+            return Ok(false);
+        }
         // The committed words this store does not have yet, read before the writer of the words is taken (no lock is
         // held across file I/O). Only this thread adds heap words (it holds the reload gate), and a thread that loads
         // pending words meanwhile makes the store hold more than `have`: those are skipped below.
@@ -3618,6 +3735,7 @@ impl<F> Shared<F>, async trait SharedAsync {
                 follows: self.follows.clone(),
                 text_match: self.options.text_match,
                 tokenizer: self.options.tokenizer.clone(),
+                left: OnceLock::new(),
             });
             if let Some(me) = self.me.get() {
                 let _ = frame.shared.set(me.clone());
@@ -8117,6 +8235,260 @@ mod tests {
         assert_eq!(push(&frame, 10), 10);
         store.commit().unwrap();
         store.verify().unwrap();
+    }
+
+    /// Reopening with a `pending_dir` that is another spelling of the directory the pending files are in already: the
+    /// commit that switches must not delete the epoch it has just started (it did: the rows pushed after the open were
+    /// in deleted files, unseen by readers and lost at the end of the process).
+    #[cfg(feature = "mmap")]
+    fn reopen_with_another_name(first: impl Fn(&Path) -> Option<PathBuf>, second: impl Fn(&Path) -> Option<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("store");
+        let before = StoreOptions { pending_dir: first(&folder), ..options() };
+        let after = StoreOptions { pending_dir: second(&folder), ..options() };
+        {
+            let store = Store::create(&folder, before).unwrap();
+            let frame = store.create_frame("logs", schema()).unwrap();
+            (0..10).for_each(|id| _ = push(&frame, id));
+        }
+        let store = Store::open(&folder, after.clone()).unwrap();
+        assert_eq!(store.recovery(), RecoveryReport { pending_rows: 10, pending_files_missing: false });
+        let frame = store.frame("logs").unwrap();
+        (10..20).for_each(|id| _ = push(&frame, id));
+        assert_eq!(frame.len().unwrap(), 20);
+        let reader = Store::open_read_only(&folder, options()).unwrap();
+        assert_eq!(reader.frame("logs").unwrap().len().unwrap(), 20, "a reader finds the pending rows");
+        drop(reader);
+        // the process ends without a commit: the next open recovers the rows
+        drop((frame, store));
+        let store = Store::open(&folder, after).unwrap();
+        assert_eq!(store.recovery(), RecoveryReport { pending_rows: 10, pending_files_missing: false });
+        assert_eq!(store.frame("logs").unwrap().len().unwrap(), 20);
+    }
+
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn a_pending_dir_that_is_another_name_of_the_store_folder_keeps_the_pending_rows() {
+        reopen_with_another_name(|_| None, |folder| Some(folder.join("sub").join("..")));
+        reopen_with_another_name(|folder| Some(folder.join("sub").join("..")), |_| None);
+    }
+
+    /// A dataframe that outlives its store keeps the rows it had, also when the next writer of the folder (in this
+    /// process) goes on with the same mapped pending files: it used to count that writer's rows as its own and fail
+    /// with `Corrupt("unknown word ordinal")` reading them.
+    #[test]
+    fn a_frame_that_outlived_its_store_does_not_read_the_rows_of_the_next_writer() {
+        let line = |n: u64| format!("line {n} with the new word fresh{n}");
+        for pending in [PendingMode::Mapped, PendingMode::Memory] {
+            let dir = tempfile::tempdir().unwrap();
+            let options = StoreOptions { pending, ..options() };
+            let old_store = Store::create(dir.path(), options.clone()).unwrap();
+            let old = old_store.create_frame("logs", two_columns()).unwrap();
+            (0..5).for_each(|n| _ = old.push_row(&[Value::U64(n), Value::Str(&line(n))]).unwrap());
+            old_store.commit().unwrap();
+            (5..10).for_each(|n| _ = old.push_row(&[Value::U64(n), Value::Str(&line(n))]).unwrap());
+            if !options.mapped() {
+                old_store.commit().unwrap();
+            }
+            drop(old_store);
+            assert!(matches!(old.push_row(&[Value::U64(10), Value::Str("x")]), Err(Error::ReadOnly)));
+
+            let new_store = Store::open(dir.path(), options).unwrap();
+            let new = new_store.frame("logs").unwrap();
+            let bytes = old.pending_bytes();
+            (10..40).for_each(|n| assert_eq!(new.push_row(&[Value::U64(n), Value::Str(&line(n))]).unwrap(), n));
+            assert_eq!(old.pending_bytes(), bytes, "{pending:?}");
+            for round in 0..2 {
+                assert_eq!(old.len().unwrap(), 10, "{pending:?}, round {round}");
+                for n in 0..10 {
+                    assert_eq!(old.row(n).unwrap(), [OwnedValue::U64(n), OwnedValue::Str(line(n))], "{pending:?}, round {round}");
+                }
+                assert_eq!(old.count(&Query::new().word(1, "line")).unwrap(), 10, "{pending:?}, round {round}");
+                assert!(matches!(old.row(10), Err(Error::RowOutOfRange)), "{pending:?}, round {round}");
+                // the files of the old dataframe's pending rows go away; what it has mapped stays
+                new_store.commit().unwrap();
+            }
+            assert_eq!(new.len().unwrap(), 40);
+        }
+    }
+
+    fn two_columns() -> Schema {
+        Schema::new(vec![Column::new("id", ColumnType::U64), Column::new("msg", ColumnType::String).index_words()]).unwrap()
+    }
+
+    /// A chunk size that does not fit a file length is an error of the push. It used to wrap: a panic in a debug
+    /// build, and in a release build a chunk file smaller than the capacity that later rows were written into.
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn a_pending_chunk_size_past_the_file_length_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = StoreOptions { pending_chunk_min_bytes: u64::MAX, ..options() };
+        let pushed = Store::create(dir.path(), options).and_then(|store| {
+            let frame = store.create_frame("logs", two_columns())?;
+            frame.push_row(&[Value::U64(1), Value::Str("hello world")])
+        });
+        assert!(matches!(pushed, Err(Error::Io(_))), "{pushed:?}");
+    }
+
+    /// `block_rows` above what the segment index holds (32 bits) used to be written cut to its low bits, so that every
+    /// commit failed with `Corrupt("segment index")`.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_block_rows_above_32_bits_commits() {
+        for block_rows in [1usize << 32, (1 << 32) + 5] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::create(dir.path(), StoreOptions { block_rows, ..options() }).unwrap();
+            let frame = store.create_frame("logs", two_columns()).unwrap();
+            (0..20).for_each(|id| _ = frame.push_row(&[Value::U64(id), Value::Str("hello world")]).unwrap());
+            store.commit().unwrap();
+            assert_eq!(frame.count(&Query::new().word(1, "hello")).unwrap(), 20, "{block_rows}");
+            store.verify().unwrap();
+        }
+    }
+
+    /// A run of more than 64 characters that the tokenizer may store inline and does not (base64 that does not decode,
+    /// with the opaque runs switched off) is in the heap, cut into words: a phrase finds it in that form too.
+    #[test]
+    fn a_phrase_finds_a_long_run_that_was_cut_into_words() {
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let runs = [format!("{alphabet}ABx"), format!("q{alphabet}{alphabet}abcdef"), format!("yz{alphabet}")];
+        assert_eq!(runs.each_ref().map(String::len), [65, 131, 64]);
+        let no_opaque = TokenizerOptions { opaque_entropy_bits: 9.0, ..TokenizerOptions::default() };
+        for tokenizer in [no_opaque, TokenizerOptions::default()] {
+            for indexed in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Store::create(dir.path(), StoreOptions { tokenizer: tokenizer.clone(), ..options() }).unwrap();
+                let msg = Column::new("msg", ColumnType::String);
+                let schema = Schema::new(vec![if indexed { msg.index_words() } else { msg }]).unwrap();
+                let frame = store.create_frame("logs", schema).unwrap();
+                for run in &runs {
+                    frame.push_row(&[Value::Str(&format!("id {run} end"))]).unwrap();
+                }
+                frame.push_row(&[Value::Str("no id at the end")]).unwrap();
+                for committed in [false, true] {
+                    for (row, run) in runs.iter().enumerate() {
+                        let found =
+                            |text: &str| frame.search(&Query::new().phrase(0, text)).unwrap().collect::<Result<Vec<u64>>>().unwrap();
+                        let state = format!("run {row}, indexed: {indexed}, committed: {committed}, {tokenizer:?}");
+                        assert_eq!(found(run), [row as u64], "{state}");
+                        assert_eq!(found(&format!("id {run} end")), [row as u64], "{state}");
+                        assert!(found(&format!("{run} id")).is_empty(), "{state}");
+                        assert!(found(&format!("{run}y")).is_empty(), "{state}");
+                    }
+                    store.commit().unwrap();
+                }
+            }
+        }
+    }
+
+    /// Thresholds at the edge of what `TokenizerOptions` takes: the tokenizer and the search must agree on what is
+    /// stored as an inline run. A NaN base64 threshold stored runs that the search took as never inline, and an opaque
+    /// run of one character was looked for among characters and words only.
+    #[test]
+    fn words_are_found_with_tokenizer_thresholds_at_their_limits() {
+        let nan = TokenizerOptions { base64_min_len: 4, base64_entropy_bits: f64::NAN, ..TokenizerOptions::default() };
+        let one = TokenizerOptions { opaque_min_len: 1, opaque_entropy_bits: 0.0, ..TokenizerOptions::default() };
+        for (tokenizer, text, word) in [(nan, "request took long", "took"), (one.clone(), "took 7 ms", "7"), (one, "took é ms", "é")] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::create(dir.path(), StoreOptions { tokenizer, ..options() }).unwrap();
+            let frame = store.create_frame("logs", two_columns()).unwrap();
+            frame.push_row(&[Value::U64(1), Value::Str(text)]).unwrap();
+            for committed in [false, true] {
+                assert_eq!(frame.row(0).unwrap()[1], OwnedValue::Str(text.into()));
+                assert_eq!(frame.count(&Query::new().word(1, word)).unwrap(), 1, "word {word:?} in {text:?}, committed: {committed}");
+                assert_eq!(frame.count(&Query::new().phrase(1, text)).unwrap(), 1, "phrase {text:?}, committed: {committed}");
+                store.commit().unwrap();
+            }
+        }
+    }
+
+    /// The same for the words of an epoch: after a power loss the counter can name words whose pages came back as
+    /// zeros. A writable open takes the epoch as missing instead of failing with `Corrupt` for ever, and the words of
+    /// the lost rows are not left in the word store; a store that only reads reports the damage.
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn damaged_pending_words_do_not_brick_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        (0..10).for_each(|id| _ = push(&frame, id));
+        store.commit().unwrap();
+        let committed_words = store.words().word_count();
+        (10..2000).for_each(|id| _ = push(&frame, id));
+        drop((frame, store));
+        let words: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().ends_with(".words.0000"))
+            .collect();
+        assert_eq!(words.len(), 1, "{words:?}");
+        // the header page of the chunk and the start of its words survive, the rest is zeros
+        let mut bytes = std::fs::read(&words[0]).unwrap();
+        assert!(bytes.len() > 4096 + 64, "{}", bytes.len());
+        bytes[4096 + 64..].fill(0);
+        std::fs::write(&words[0], &bytes).unwrap();
+
+        assert!(matches!(Store::open_read_only(dir.path(), options()), Err(Error::Corrupt(_))), "a reader cannot repair it");
+        let store = Store::open(dir.path(), options()).unwrap();
+        assert_eq!(store.recovery(), RecoveryReport { pending_rows: 0, pending_files_missing: true });
+        assert_eq!(store.words().word_count(), committed_words, "no word of the lost rows stays");
+        assert_eq!(store.frame("logs").unwrap().len().unwrap(), 10, "the committed rows, not the lost pending ones");
+        drop(store);
+        // the epoch was started again: the next open finds nothing wrong
+        let store = Store::open(dir.path(), options()).unwrap();
+        assert_eq!(store.recovery(), RecoveryReport::default());
+        let frame = store.frame("logs").unwrap();
+        assert_eq!(push(&frame, 10), 10);
+        store.commit().unwrap();
+        store.verify().unwrap();
+        assert_eq!(all_rows(&frame).len(), 11);
+    }
+
+    /// The count of an epoch's words (its header) and the rows of a dataframe are in two files that are not synced:
+    /// after a power loss the header can come back older than the rows. Those rows name words that are lost, and they
+    /// were kept: unreadable (`Corrupt("unknown word ordinal")`) until the next rows gave their ordinals to other
+    /// words, then read, and committed, as other text. A writable open now gives such a buffer up and says so.
+    #[test]
+    #[cfg(feature = "mmap")]
+    fn pending_rows_whose_words_were_lost_are_given_up() {
+        let line = |n: u64| format!("line {n} with the new word fresh{n} and zz{n}zz");
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), options()).unwrap();
+        let frame = store.create_frame("logs", two_columns()).unwrap();
+        let other = store.create_frame("other", two_columns()).unwrap();
+        let push = |frame: &Frame, n: u64| frame.push_row(&[Value::U64(n), Value::Str(&line(n))]).unwrap();
+        (0..10).for_each(|n| _ = push(&frame, n));
+        store.commit().unwrap();
+        (10..400).for_each(|n| _ = push(&frame, n));
+        // rows of another dataframe that name only words there are at this point: they are kept
+        (0..5).for_each(|n| _ = push(&other, n));
+        let headers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "hdr"))
+            .collect();
+        assert_eq!(headers.len(), 1, "{headers:?}");
+        let at_row_400 = std::fs::read(&headers[0]).unwrap();
+        (400..800).for_each(|n| _ = push(&frame, n));
+        drop((frame, other, store));
+        // the header as it was at row 400: its count of word bytes is older than the rows
+        std::fs::write(&headers[0], &at_row_400).unwrap();
+
+        let store = Store::open(dir.path(), options()).unwrap();
+        assert_eq!(store.recovery(), RecoveryReport { pending_rows: 5, pending_files_missing: true });
+        let (frame, other) = (store.frame("logs").unwrap(), store.frame("other").unwrap());
+        assert_eq!((frame.len().unwrap(), other.len().unwrap()), (10, 5));
+        (10..20).for_each(|n| _ = push(&frame, n));
+        store.commit().unwrap();
+        store.verify().unwrap();
+        for n in 0..20 {
+            assert_eq!(frame.row(n).unwrap(), [OwnedValue::U64(n), OwnedValue::Str(line(n))]);
+        }
+        for n in 0..5 {
+            assert_eq!(other.row(n).unwrap(), [OwnedValue::U64(n), OwnedValue::Str(line(n))]);
+        }
+        drop((frame, other, store));
+        assert_eq!(Store::open(dir.path(), options()).unwrap().recovery(), RecoveryReport::default());
     }
 
     /// The same for the files of one dataframe: a zeroed counter file, or a chunk that its counter names and that is gone,

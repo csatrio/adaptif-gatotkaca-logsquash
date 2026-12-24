@@ -206,7 +206,8 @@ impl SegmentInput for Inner {
 pub(crate) fn encode_segment(data: &impl SegmentInput, options: WriteOptions) -> Result<Vec<u8>> {
     let mut writer = BlockWriter { out: MAGIC.to_vec(), compressor: Compressor::new(options.zstd_level)? };
 
-    let block_rows = options.block_rows.max(1);
+    // the index stores it in 32 bits (a segment holds at most 2^32 rows, so a larger block is no different)
+    let block_rows = options.block_rows.clamp(1, u32::MAX as usize);
     let rows = data.rows() as usize;
     let columns = data.columns();
     let mut column_blocks = Vec::new();

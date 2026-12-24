@@ -112,6 +112,12 @@ impl Gate {
         self.panicked.store(true, Ordering::Release);
     }
 
+    /// Whether somebody is inside right now: a hint, for a reader of what the gate guards that would rather wait for a
+    /// change under way than read it half-made. It may be out of date when it returns.
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
     /// Enters if nobody is inside: one compare-and-swap.
     pub fn try_enter(&self) -> Option<GateGuard<'_>> {
         let entered = self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok();

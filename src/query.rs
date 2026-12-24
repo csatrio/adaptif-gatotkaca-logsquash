@@ -239,11 +239,42 @@ pub(crate) enum QSym {
     Word(u32),
     Char(char),
     /// A run of letters and digits that the tokenizer may have stored inline: it matches that inline run by its text,
-    /// or the word of the heap if the run is one.
+    /// or the word of the heap if the run is one, or the words of the heap that the splitter cuts it into.
     Run {
         text: String,
         ordinal: Option<u32>,
+        /// The run as the tokenizer stores it when it does not store it inline and the splitter cuts it into more
+        /// than one word (a run of more than 64 characters): `Word`s and `Char`s. Empty if it is one word (`ordinal`)
+        /// or if one of its words is not in the heap. `TokenizerOptions::may_store_inline` holds for more runs than
+        /// are stored inline (a base64 run that does not decode), so both forms are looked for.
+        cut: Vec<QSym>,
     },
+}
+
+/// Whether the stored symbols start with the phrase `syms`. A `QSym::Run` takes one stored symbol (the inline run, or
+/// its one word) or the symbols of its `cut`; the first of those is never the whole run, so at most one way fits.
+fn phrase_starts(symbols: &[Sym], syms: &[QSym], runs: &Runs) -> bool {
+    let mut at = 0;
+    let same = |have: Option<&Sym>, want: &QSym| match (have, want) {
+        (Some(Sym::Word(a)), QSym::Word(b)) => a == b,
+        (Some(Sym::Char(a)), QSym::Char(b)) => a == b,
+        (Some(Sym::Word(a)), QSym::Run { ordinal, .. }) => Some(*a) == *ordinal,
+        (Some(Sym::Run(n)), QSym::Run { text, .. }) => runs.text(*n) == text.as_bytes(),
+        _ => false,
+    };
+    for want in syms {
+        if same(symbols.get(at), want) {
+            at += 1;
+        } else if let QSym::Run { cut, .. } = want
+            && !cut.is_empty()
+            && cut.iter().enumerate().all(|(i, part)| same(symbols.get(at + i), part))
+        {
+            at += cut.len();
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug)]
@@ -415,7 +446,28 @@ pub(crate) fn prepare(query: &Query, schema: &Schema, words: &Words, tokenizer: 
                     let mut chars = w.chars();
                     match (chars.next(), chars.next()) {
                         (Some(c), None) => syms.push(QSym::Char(c)),
-                        _ if inline => syms.push(QSym::Run { text: w.to_owned(), ordinal: words.lookup(w) }),
+                        _ if inline => {
+                            // the same run when the tokenizer did not store it inline: the words of the splitter
+                            let splitter = splitter_for(schema, *column);
+                            let (mut cut, mut rest) = (Vec::new(), w);
+                            while !rest.is_empty() {
+                                let (part, after) = rest.split_at(splitter.word_len(rest));
+                                let mut chars = part.chars();
+                                match (chars.next(), chars.next(), words.lookup(part)) {
+                                    (Some(c), None, _) => cut.push(QSym::Char(c)),
+                                    (_, _, Some(ordinal)) => cut.push(QSym::Word(ordinal)),
+                                    _ => {
+                                        cut.clear();
+                                        break;
+                                    }
+                                }
+                                rest = after;
+                            }
+                            if cut.len() < 2 {
+                                cut.clear(); // one word: `ordinal` is it
+                            }
+                            syms.push(QSym::Run { text: w.to_owned(), ordinal: words.lookup(w), cut });
+                        }
                         _ => match words.lookup(w) {
                             Some(o) => syms.push(QSym::Word(o)),
                             None => missing = true,
@@ -691,15 +743,7 @@ fn decide(
                 _ => false,
             })
         }
-        Prepared::Phrase { syms, .. } => symbols.windows(syms.len()).any(|window| {
-            window.iter().zip(syms).all(|(have, want)| match (have, want) {
-                (Sym::Word(a), QSym::Word(b)) => a == b,
-                (Sym::Char(a), QSym::Char(b)) => a == b,
-                (Sym::Word(a), QSym::Run { ordinal, .. }) => Some(*a) == *ordinal,
-                (Sym::Run(n), QSym::Run { text, .. }) => runs.text(*n) == text.as_bytes(),
-                _ => false,
-            })
-        }),
+        Prepared::Phrase { syms, .. } => (0..symbols.len()).any(|start| phrase_starts(&symbols[start..], syms, runs)),
         // the filters that look at no entry were answered by the caller
         Prepared::Nothing | Prepared::Equals { .. } | Prepared::Range { .. } => false,
     })

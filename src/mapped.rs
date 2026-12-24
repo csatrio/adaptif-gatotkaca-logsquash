@@ -11,6 +11,8 @@
 //! - Readers form slices only of bytes below a published length that they loaded with acquire ordering. The writer
 //!   stored that length with release ordering after writing the bytes.
 //! - Slices are bounded by the mapped capacity of their chunk, so even a wrong length cannot reach outside a mapping.
+//!   A new chunk file is `PAGE` plus its capacity long, and that sum is checked: a capacity that wrapped it would name
+//!   more bytes than the file and its map hold.
 //! - Chunk and counter files are never resized or truncated while they exist. They appear by rename, already fully
 //!   initialized, and are only deleted when no counter publishes them (or the whole epoch is over).
 //! - Counters are `AtomicU64` values at 8-aligned offsets of a page-aligned map. A read-only map only loads them, and
@@ -465,7 +467,10 @@ impl Region {
         let path = chunk_path(&self.base, index);
         // A file left by an interrupted row (never published) may still be here.
         remove_if_present(&path)?;
-        let file = create_file(&path, &header, PAGE + capacity)?;
+        // checked: a wrapped length would make a file smaller than the capacity that the chunk then writes into
+        let len =
+            PAGE.checked_add(capacity).ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "pending chunk size is too large"))?;
+        let file = create_file(&path, &header, len)?;
         let chunk = Arc::new(Chunk { map: map(&file, true)?, start, capacity });
         let mut next: Vec<Arc<Chunk>> = chunks.to_vec();
         next.push(chunk.clone());

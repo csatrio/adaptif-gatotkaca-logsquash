@@ -196,6 +196,8 @@ impl Tokenizer {
                 if let Some((variant, raw)) = try_hex(run, opts.hex_min_len) {
                     symbols.decoded(variant, &raw);
                 } else if run.len() >= opts.opaque_min_len
+                    // one character is never a run: a search for it looks at characters and words only
+                    && run.chars().nth(1).is_some()
                     && entropy_bits(run.as_bytes()) >= opts.opaque_entropy_bits
                     && words.lookup(run).is_none()
                 {
@@ -591,7 +593,9 @@ fn try_base64(run: &str, min_entropy: f64) -> Option<(u8, Vec<u8>)> {
     let body = run.trim_end_matches('=');
     let padded = body.len() != run.len();
     let (std_chars, url_chars) = (body.contains(['+', '/']), body.contains(['-', '_']));
-    if std_chars && url_chars || entropy_bits(body.as_bytes()) < min_entropy {
+    // the comparison of `may_store_inline`, so that the two agree for every threshold (a NaN is "never")
+    let random_enough = entropy_bits(body.as_bytes()) >= min_entropy;
+    if std_chars && url_chars || !random_enough {
         return None;
     }
     let variant = match (url_chars, padded) {

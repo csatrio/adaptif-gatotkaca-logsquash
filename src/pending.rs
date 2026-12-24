@@ -51,6 +51,11 @@ const CELLS_CHUNKS: usize = 1;
 const RHEAP_LEN: usize = 2;
 const RHEAP_CHUNKS: usize = 3;
 const FIRST_PUSH: usize = 4;
+/// The words of the word store when the last row was published: the rows name no ordinal from this count on. 0 in a
+/// buffer that a writer before 0.8.2 wrote alone. It is in the page of the row count, so the two come back from a power
+/// loss together, where the count of the words (the header of the epoch, another file) can come back older: recovery
+/// then knows that rows name words that were lost.
+const WORDS_NEEDED: usize = 5;
 const FRAME_SLOTS: usize = 8;
 
 /// The common start of the file names of one epoch.
@@ -176,7 +181,8 @@ pub(crate) struct Epoch {
     writable: bool,
     /// Words of the region that are in the word store: published by the writer, or loaded by a reader or by recovery.
     /// With `loaded_bytes`, it is stored only by a thread that holds the writer of the word store (`publish_words` in
-    /// a push, `load_words`), so the two change together for everyone who holds it; `has_new_words` reads one of them
+    /// a push, `load_words`) or, in a writer, the writer token (`sync_words` at a freeze, when no push runs), so the two
+    /// change together for everyone who holds it; `has_new_words` reads one of them
     /// without it, as a hint.
     loaded_words: AtomicU32,
     /// Bytes of the region that hold those words.
@@ -327,6 +333,39 @@ impl Epoch {
         self.loaded_bytes.store(writer.region.written_len(), Ordering::Release);
     }
 
+    /// Writer: appends and publishes the words of the word store below `count` that the region does not hold yet. A push
+    /// does this for the words of its row and of the rows before; this is for the freeze of a commit, which takes
+    /// `count` as the words of the epoch: a word interned through the store's public [`Words`] since the last push is in
+    /// the word store and would be missing from the region, so that everyone who counts the words from the files (a
+    /// reader, the next writer) would give the words of the next epoch the wrong ordinals. The caller holds the writer
+    /// token (no push runs) and not the writer of the words: the words below a published count are read without it,
+    /// so a thread that holds a [`WordsWriter`] of its own can commit.
+    pub(crate) fn sync_words(&self, writer: &mut EpochWriter, words: &Words, count: u32) -> Result<()> {
+        let mut written = self.loaded_words.load(Ordering::Relaxed);
+        let mut buf = BytesMut::new();
+        let mut append = || -> Result<()> {
+            while self.base_words + written < count {
+                let word = words.get(self.base_words + written).ok_or_else(|| Error::Corrupt("missing word"))?;
+                buf.clear();
+                varint::put(&mut buf, word.len() as u64);
+                buf.extend_from_slice(word.as_bytes());
+                writer.region.append(&self.words, &buf)?;
+                written += 1;
+            }
+            Ok(())
+        };
+        match append() {
+            Ok(()) => {
+                self.publish_words(writer, written);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.rollback_words(writer);
+                Err(e)
+            }
+        }
+    }
+
     fn rollback_words(&self, writer: &mut EpochWriter) -> Result<()> {
         writer.region.rollback(&self.words)
     }
@@ -341,6 +380,22 @@ impl Epoch {
     /// them, and `words` nothing staged. The `&mut WordsWriter` is the lock of the word store, which is what
     /// serializes the callers (see `loaded_words`).
     pub(crate) fn load_words(&self, words: &mut WordsWriter<'_>) -> Result<()> {
+        self.load_words_with(words, true)
+    }
+
+    /// [`Epoch::load_words`] for the recovery of a writable open: all the published words, or none. `false` if the words
+    /// are damaged (a power loss can leave pages of the region as zeros while the counter that names them was made
+    /// durable); the word store is then as it was, so the caller can take the epoch as missing and start it again,
+    /// as [`Epoch::open`] does for a damaged header.
+    pub(crate) fn recover_words(&self, words: &mut WordsWriter<'_>) -> Result<bool> {
+        match self.load_words_with(words, false) {
+            Ok(()) => Ok(true),
+            Err(Error::Corrupt(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn load_words_with(&self, words: &mut WordsWriter<'_>, keep_partial: bool) -> Result<()> {
         let len = self.words.refresh()?;
         let mut loaded_bytes = self.loaded_bytes.load(Ordering::Relaxed);
         if loaded_bytes >= len {
@@ -367,6 +422,10 @@ impl Epoch {
             Ok(())
         };
         let loaded = load();
+        if loaded.is_err() && !keep_partial {
+            words.discard();
+            return loaded;
+        }
         // Also after an error: the words before it are right, and the counts must say what the store holds. The words
         // first, so that a reader that sees the count finds them.
         words.publish();
@@ -444,6 +503,11 @@ impl Epoch {
         };
         let writer = match (cells_writer, rheap_writer) {
             (Some(cells), Some(rheap)) => {
+                // The words of the epoch are loaded (`Epoch::recover_words`). Rows that name more words than there are
+                // would be read with the words that the next rows add under those ordinals: the buffer is damaged.
+                if frame.counters.load(WORDS_NEEDED) > u64::from(words.word_count()) {
+                    return Err(Error::Corrupt("pending rows name words that were lost"));
+                }
                 let encoder = RowEncoder::new(schema, words.clone(), options.tokenizer.clone());
                 let state = frame.recover(encoder.schema(), options)?;
                 Some(FrameWriter { encoder, state, entries: BytesMut::new(), prepared: Vec::new(), row: Vec::new(), cells, rheap })
@@ -627,6 +691,11 @@ impl MappedFrame {
         // words. The commit point of the row is the cells length, stored last.
         words.publish();
         self.epoch.publish_words(epoch, mirrored);
+        // before the row: the words it may name (stored only when it changes, as the counters of the words are)
+        let words_needed = u64::from(self.epoch.base_words + mirrored);
+        if self.counters.load(WORDS_NEEDED) != words_needed {
+            self.counters.store(WORDS_NEEDED, words_needed);
+        }
         rheap.publish(&self.rheap);
         cells.publish(&self.cells);
         Ok(number)

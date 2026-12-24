@@ -420,7 +420,9 @@ impl WordsWriter<'_> {
     /// Makes room for `additional` more words at once (before loading many), so the table is not rebuilt on the way.
     pub fn reserve(&mut self, additional: u32) {
         let len = self.words.len.load(Relaxed);
-        let need = len as usize + self.state.staged.len() + additional as usize;
+        // no more than the store takes: a table for words that `intern` refuses is memory for nothing (32 GiB for
+        // `u32::MAX` more words)
+        let need = (len as usize + self.state.staged.len() + additional as usize).min(self.words.max_entries).min(u32::MAX as usize);
         if need > self.state.table.capacity() {
             self.state.table = self.words.grow(&self.state.table, len, need);
         }
@@ -551,6 +553,16 @@ mod tests {
             }
         }
         assert_eq!(["", "a", &"x".repeat(127), &"x".repeat(128), &"x".repeat(16_384)].map(entry_len), [1, 2, 128, 130, 16_387]);
+    }
+
+    /// `reserve` makes a table for no more words than the store takes (it made one for `u32::MAX` more words: 32 GiB).
+    #[test]
+    fn reserve_is_bounded_by_the_limit_of_the_store() {
+        let words = Words::new(10 * ENTRY_COST_BYTES);
+        let mut writer = words.writer().unwrap();
+        writer.reserve(u32::MAX);
+        assert!(writer.state.table.capacity() < 1 << 16, "{}", writer.state.table.capacity());
+        assert_eq!(writer.intern("ab").unwrap(), 0);
     }
 
     #[test]

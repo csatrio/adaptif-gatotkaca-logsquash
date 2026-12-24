@@ -7,6 +7,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `Store::path` returns the folder as an absolute path (it returned the path as it was given).
+
+### Fixed
+
+- **A reader opened while the writer commits could show rows with the words of other rows.**
+  `Store::open_read_only` loaded the pending words of the epoch the manifest names and then looked whether a commit had
+  frozen it; rows pushed between the two left it short of words, and it numbered the words of the next epoch from the
+  wrong count. It failed with `Corrupt("the word store and the pending words disagree")`, or read rows with other
+  rows' words and later failed for good with `Corrupt("heap word ordinal")` (about 1 open in 100 under 24 opening
+  threads). It now loads the words of a frozen epoch again before it counts.
+- A word interned through `Store::words` (a `WordsWriter`, a `Tokenizer` or a `DataFrame` on the store's words) and
+  not by a `push_row`, before a commit: the commit counted it as a word of the pending epoch that ends, whose files did
+  not hold it. A reader that opened during that commit, and a writer that opened after the commit failed or its process
+  was killed, gave the words pushed after it ordinals one too low: rows read as other text, and the reader failed for
+  good after the commit. The commit now writes such words into the epoch first (without the writer of the words: a
+  thread that holds a `WordsWriter` of the store can still commit).
+- A read-only store that follows a writer: `lookup_word`, `words_with_prefix`, `frame` and, rarely, a read of a
+  dataframe failed once with `Io(NotFound)` when a commit ended between two of its steps and deleted the pending files
+  it was about to map. It now picks up the commit.
+- A read-only store that follows a writer and is used by several threads: while one thread took over a commit of the
+  writer, a call on another thread could fail with `Io(NotFound)`, or answer without rows that were pushed (and partly
+  committed) before the call began: a `len` too small, a count or search that missed rows, for that one call. The same
+  when the writer committed again while the store reloaded. A read now waits for a reload under way, a reload onto an
+  epoch that ended meanwhile starts over, and a refresh goes on until there is no news (64 rounds at most: a writer
+  that commits faster than a reader can follow gets an answer of a moment ago).
+- A store created or opened with a relative path broke when the process changed its current directory: `push_row`
+  failed with `Io(NotFound)` as soon as it needed a new pending file (the row was not stored), and every commit and
+  seal with "heap.bin is missing". The path is made absolute at the open, as a relative `pending_dir` already was.
+- **Pending rows lost** when a store was opened for writing with a `pending_dir` that names, in another way, the
+  directory its pending files are in already (the store folder as `<folder>/sub/..` or through a link, or leaving such
+  a `pending_dir` for none). The commit that switches the directory compared the two paths as text, took the directory
+  for another one and deleted the pending files it had just started: rows pushed after that open were not seen by
+  readers and were gone when the process ended without a commit (`pending_files_missing`). The live files are kept now.
+- **Pending rows read as other text after a power loss.** The count of an epoch's pending words and the rows of a
+  dataframe are in two files that are not synced, so the words can come back older than the rows. Rows that named the
+  lost words were kept: `Corrupt("unknown word ordinal")` at first, and once later rows had given those ordinals to new
+  words, read and committed with those words in their text, which `verify` passed. Each pending buffer now records how
+  many words its rows may name (a slot of its counter file that was unused, so no format change: `DESIGN.md` decision
+  210), and a writable open gives up a buffer that names more words than were recovered and reports it
+  (`pending_files_missing`). Buffers written before this release are not checked.
+- A folder that no writer could open after a power loss: when pages of an epoch's pending words came back as zeros
+  while the counter still named them, every `Store::open` failed with `Error::Corrupt` ("pending word ordinal") until
+  the pending files were deleted by hand. A writable open now takes such an epoch as missing, as it does for a damaged
+  header: the pending rows are lost and reported (`RecoveryReport::pending_files_missing`), and the committed rows
+  stay. `Store::open_read_only` still returns `Corrupt`.
+- A dataframe that outlived its store (`PendingMode::Mapped`) counted the rows that the next writer of the folder, opened
+  in the same process, pushed into the same pending files, and failed reading them with `Corrupt("unknown word
+  ordinal")`, though nothing was damaged. It now keeps the rows it had when its store was dropped.
+- `phrase` did not find a run of more than 64 letters and digits that is in the heap, cut into words, when the
+  tokenizer options say that it may be an inline run (a base64-looking run that does not decode). With the default
+  thresholds every such run is an opaque inline run, so it needs `opaque_min_len` or `opaque_entropy_bits` set stricter
+  than the base64 ones. A phrase now looks for both forms of the run.
+- `WordsWriter::reserve` made a table for as many words as it was asked for, whatever the limit of the store:
+  `reserve(u32::MAX)` took 32 GiB. It is bounded by the limit now.
+- Date and time text (`Column::text_format`, `datetime::parse` and `format`):
+  - The first 0.85 s of a `TimestampNs` column (counts from `i64::MIN` to `i64::MIN + 854,775,807`) formatted and did not
+    parse ("outside the range of the column").
+  - A strftime pattern with a literal point before fields of digits and an `f` anywhere (`%Y.%m%d%H%M%S%.3f`,
+    `ref.%Y%m%d%H%M%S`) refused the text it wrote itself as "finer than a nanosecond".
+  - `strftime:%s%.f` (and `%.3f`, `%.6f`, `%.9f`) before 1970: a millisecond before it was written `-1.999`, and no
+    negative count was read. It is written `-0.001` now and reads back. Other patterns that hold `%s` still do not read a
+    negative count (chrono does not).
+  - `strftime:%+` took a fraction of more than nine digits and stored it cut to nanoseconds, where every other format
+    refuses such text ("finer than a nanosecond").
+  - `Column::format_value` of a `TimestampTz` whose instant is inside the range of chrono and whose local time is
+    outside it panicked in chrono; it returns `Error::DateParse` now. No stored value reaches it (a `TimestampTz` holds
+    48 bits of milliseconds).
+- Options at the edge of their types, none of them a value a program would choose:
+  - `pending_chunk_min_bytes` above `u64::MAX - 4096` made the length of a chunk file wrap: a panic in a debug build, and
+    in a release build a file smaller than the capacity that pushes then wrote into (memory outside the map). `push_row`
+    now returns `Error::Io` (invalid input).
+  - `block_rows` above `u32::MAX` was written to the segment index cut to 32 bits, so every commit and seal failed with
+    `Corrupt("segment index")`. It is now taken as `u32::MAX` (a segment holds at most 2^32 rows).
+  - `TokenizerOptions::base64_entropy_bits` set to NaN stored base64-looking runs inline that `word` and `phrase` then
+    did not look for. A NaN now means "never", as it did for `opaque_entropy_bits`.
+  - `opaque_min_len` of 1 (or 2 with a two-byte character) with an entropy threshold the run met stored a word of one
+    character as an inline run, where no search found it. One character is never stored as a run now. Folders written
+    with such options keep the runs they have.
+
 ## [0.8.1] - 2026-12-15
 
 ### Changed

@@ -97,6 +97,14 @@ impl Epoch {
         match *self {}
     }
 
+    pub(crate) fn recover_words(&self, _: &mut WordsWriter<'_>) -> Result<bool> {
+        match *self {}
+    }
+
+    pub(crate) fn sync_words(&self, _: &mut EpochWriter, _: &Words, _: u32) -> Result<()> {
+        match *self {}
+    }
+
     pub(crate) fn has_frame_counters(&self, _: usize) -> bool {
         match *self {}
     }
