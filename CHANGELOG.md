@@ -18,6 +18,11 @@ version has opened it for writing** (`Error::UnsupportedVersion` on its pending 
   other text or as zeros, committed that way, and passed `verify`. `Store::open` now gives such a buffer up and reports
   it (`RecoveryReport::pending_files_missing`); `Store::open_read_only` returns `Error::Corrupt`. A pending row-heap
   file with damaged bytes no longer makes every commit fail for good either: the buffer is given up at the open.
+- After a power loss during or after a commit that failed (two pending epochs), a writable open no longer shows rows
+  under other numbers: when the rows frozen by that commit are lost or fewer, the rows pushed after them are given up
+  too (each pending buffer records the row it starts at, `DESIGN.md` decision 212). `pending_files_missing` is now
+  also set when the counters of a dataframe came back older than its rows, and when the link to the epoch that took
+  the rows of a commit under way was lost with them.
 
 ### Changed
 

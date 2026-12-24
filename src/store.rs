@@ -715,6 +715,29 @@ impl Pending {
         Self::open(epoch, id, schema, words, options).map(|(pending, _)| pending)
     }
 
+    /// The number of the dataframe's row that is the first of this buffer, if it is mapped and records it.
+    fn first_row(&self) -> Option<u64> {
+        match &self.buffer {
+            Buffer::Memory(_) => None,
+            Buffer::Mapped(frame) => frame.first_row(),
+        }
+    }
+
+    /// Writer: records the first row of a mapped buffer (see `pending::FIRST_ROW`).
+    fn set_first_row(&self, row: u64) {
+        if let Buffer::Mapped(frame) = &self.buffer {
+            frame.set_first_row(row);
+        }
+    }
+
+    /// Whether the open of a writer found rows in this buffer that its counters do not publish (lost with the power).
+    fn had_unpublished_rows(&self) -> bool {
+        match &self.buffer {
+            Buffer::Memory(_) => false,
+            Buffer::Mapped(frame) => frame.had_unpublished_rows(),
+        }
+    }
+
     /// Rows that can be read (all rows for the writer; the published rows for a reader).
     fn rows(&self) -> Result<u64> {
         match &self.buffer {
@@ -2392,6 +2415,11 @@ impl<F> Store<F>, async trait StoreAsync {
             }
         }
         recovery.pending_files_missing = opened.missing || copy;
+        if writable && !copy && let Some(live) = opened.epochs.live.as_ref() {
+            // Epochs after the live one are leftovers of a commit that never linked them, and are deleted below. With
+            // rows in them, the link was lost instead (the header of the epoch came back as it was before the commit).
+            recovery.pending_files_missing |= crate::pending::later_epoch_has_rows(&pdir, manifest.store_id, live.number());
+        }
         let mut epochs = opened.epochs;
         let mut writer_state = WriterState { frames: Vec::new(), epoch: opened.writer };
         if writable && in_use && !copy && epochs.live.is_none() {
@@ -2425,21 +2453,42 @@ impl<F> Store<F>, async trait StoreAsync {
                 segments.push(Arc::new(aw!(fs.open_segment(dir, segment, meta.schema.len(), start, options, home))?));
                 start += segment.rows;
             }
-            let (pending, frame_writer, lost) = Pending::open_recovering(epochs.live.as_ref(), id, &meta.schema, &words, options, writable, true)?;
-            recovery.pending_files_missing |= lost;
+            // The buffer frozen by a commit that a crash interrupted comes first: the rows of the live buffer are
+            // numbered after its rows. It takes no more rows, so its writer is only asked for what the segment is
+            // written from.
+            let mut committing = None;
+            let mut before = start;
+            if epochs.committing.is_some() {
+                let (frozen, frozen_writer, lost) =
+                    Pending::open_recovering(epochs.committing.as_ref(), id, &meta.schema, &words, options, writable, false)?;
+                recovery.pending_files_missing |= lost || frozen.had_unpublished_rows();
+                frozen.freeze(frozen_writer.as_ref());
+                before += frozen.rows()?;
+                recovery.pending_rows += frozen.rows()?;
+                committing = Some(Arc::new(frozen));
+            }
+            let (mut pending, mut frame_writer, lost) =
+                Pending::open_recovering(epochs.live.as_ref(), id, &meta.schema, &words, options, writable, true)?;
+            recovery.pending_files_missing |= lost || pending.had_unpublished_rows();
+            if writable && let Some(live) = epochs.live.as_ref() {
+                if pending.first_row().is_some_and(|first| first != before) {
+                    // The rows before this buffer are not the ones it was made after: the frozen buffer was lost or came
+                    // back from a power loss with fewer rows. Its rows would be shown under the numbers of those: they
+                    // are given up too, and the report says so.
+                    drop((pending, frame_writer));
+                    live.remove_frame_files(id)?;
+                    (pending, frame_writer) = Pending::open(Some(live), id, &meta.schema, &words, options)?;
+                    recovery.pending_files_missing = true;
+                }
+                if pending.rows()? == 0 {
+                    // a buffer made by this open (or an empty one)
+                    pending.set_first_row(before);
+                }
+            }
             writer_state.frames.push(frame_writer);
             recovery.pending_rows += pending.rows()?;
             let mut state = FrameState::new(segments, start, meta.next_segment, pending);
-            if epochs.committing.is_some() {
-                // frozen by a commit that a crash interrupted: it takes no more rows, so its writer is only asked for
-                // what the segment is written from
-                let (committing, frozen_writer, lost) =
-                    Pending::open_recovering(epochs.committing.as_ref(), id, &meta.schema, &words, options, writable, false)?;
-                recovery.pending_files_missing |= lost;
-                committing.freeze(frozen_writer.as_ref());
-                recovery.pending_rows += committing.rows()?;
-                state.committing = Some(Arc::new(committing));
-            }
+            state.committing = committing;
             states.push(state);
         }
         let writer = Arc::new(Mutex::new(writer_state));
@@ -2556,6 +2605,7 @@ impl<F> Store<F>, async trait StoreAsync {
             }
             let live = s.epochs.load().live.clone();
             let (pending, frame_writer) = Pending::open(live.as_ref(), id, &schema, &s.words, &s.options)?;
+            pending.set_first_row(0);
             writer.frames.truncate(id);
             writer.frames.push(frame_writer);
             pending
@@ -2939,6 +2989,15 @@ impl<F: FsBase> Shared<F> {
         if frames.iter().any(|frame| frame.state.load().next_segment >= u32::MAX - 1) {
             return Err(Error::Corrupt("segment numbers are used up"));
         }
+        // the rows of each dataframe before its new buffer: under the writer token, none is pushed meanwhile
+        let firsts: Vec<u64> = frames
+            .iter()
+            .map(|frame| {
+                let state = frame.state.load();
+                let frozen = state.committing.as_ref().map_or(Ok(0), |buffer| buffer.rows())?;
+                Ok(state.committed_rows + frozen + state.pending.rows()?)
+            })
+            .collect::<Result<_>>()?;
         let (live, epoch_writer) = if target.mapped {
             let dir = pending_dir(&self.dir, &target.pending_text);
             let (epoch, epoch_writer) = Epoch::create(&dir, store_id, next, words, self.options.chunk_sizes())?;
@@ -2959,6 +3018,7 @@ impl<F: FsBase> Shared<F> {
                 return Err(e);
             }
         };
+        opened.iter().zip(&firsts).for_each(|((pending, _), first)| pending.set_first_row(*first));
         // From here on nothing fails.
         let old = self.epochs.load().live.clone();
         if link {

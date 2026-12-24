@@ -671,7 +671,9 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   store follows a writer only in that mode; with `PendingMode::Memory` it sees what was committed when it was opened.
   After a power loss the next `Store::open` checks the pending files against checksums kept beside their lengths:
   rows whose bytes did not reach the disk are given up and reported (`recovery().pending_files_missing`), not read as
-  something else; a store that only reads returns `Error::Corrupt` for them. Pending files written by 0.8.1 or older
+  something else, and the rows that are kept are the first ones of each dataframe, under their own numbers. The report
+  is set for every loss the open can see; rows whose counters came back older, with nothing after them in the files
+  that tells (a row of zeros, rows in a file that never reached the directory), are lost without it; a store that only reads returns `Error::Corrupt` for them. Pending files written by 0.8.1 or older
   have no checksums and are taken as they are until their next commit.
 - The pending files of this version (those with checksums) are refused by 0.8.1 and older with
   `Error::UnsupportedVersion`: an older writer would add rows without the checksums. So a folder that is not sealed

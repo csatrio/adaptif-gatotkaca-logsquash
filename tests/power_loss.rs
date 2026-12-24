@@ -5,8 +5,14 @@
 //! writable open showed rows with other values than were pushed, and committed them.
 #![cfg(all(not(gk_loom), feature = "mmap", unix))]
 
-use adaptif_gatotkaca_logsquash::{Column, ColumnType, OwnedValue, Schema, Store, StoreOptions, Value};
+use adaptif_gatotkaca_logsquash::{
+    Column, ColumnType, FileStat, FileSystem, FsBase, OpenMode, OwnedValue, Schema, StdFile, StdFs, Store, StoreOptions, Value,
+};
+use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PAGE: usize = 4096;
 
@@ -143,4 +149,125 @@ fn the_last_pending_word_across_a_page_that_was_lost_reads_with_nul_bytes() {
         assert_eq!(frame.value(n, 0).unwrap(), OwnedValue::Str(long_word(n)), "row {n} of {rows}, {report:?}");
     }
     assert!(rows == 100 || report.pending_files_missing, "{rows} rows, {report:?}");
+}
+
+/// `StdFs` whose `rename` fails on demand (the manifest of a commit).
+#[derive(Clone, Default)]
+struct RenameFs {
+    fail: Arc<AtomicBool>,
+}
+
+impl FsBase for RenameFs {
+    type File = StdFile;
+}
+
+impl FileSystem for RenameFs {
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<StdFile> {
+        StdFs.open(path, mode)
+    }
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        StdFs.read(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(io::Error::other("injected"));
+        }
+        StdFs.rename(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        StdFs.remove_file(path)
+    }
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        StdFs.create_dir_all(path)
+    }
+    fn read_dir(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        StdFs.read_dir(dir)
+    }
+    fn stat(&self, path: &Path) -> io::Result<Option<FileStat>> {
+        StdFs.stat(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        StdFs.sync_dir(dir)
+    }
+}
+
+/// Two epochs after a commit that failed: 20 committed rows, rows 20..60 frozen in the epoch the manifest names, rows
+/// 60..80 in the next one. Returns the folder and the header of the frozen epoch as it was before the commit.
+fn frozen_and_live() -> (tempfile::TempDir, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = RenameFs::default();
+    let store = Store::create_in(fs.clone(), dir.path(), opts()).unwrap();
+    let frame = store.create_frame("f", Schema::new(vec![Column::new("id", ColumnType::U64)]).unwrap()).unwrap();
+    (0..20).for_each(|n| _ = frame.push_row(&[Value::U64(n)]).unwrap());
+    store.commit().unwrap();
+    (20..60).for_each(|n| _ = frame.push_row(&[Value::U64(n)]).unwrap());
+    let header = std::fs::read(pending_file(dir.path(), ".hdr")).unwrap();
+    fs.fail.store(true, Ordering::SeqCst);
+    store.commit().unwrap_err();
+    fs.fail.store(false, Ordering::SeqCst);
+    (60..80).for_each(|n| _ = frame.push_row(&[Value::U64(n)]).unwrap());
+    (dir, header)
+}
+
+/// What a writable open shows: (row number, value) of the rows that are not their own number, the count, the report.
+fn ids(dir: &Path) -> (Vec<(u64, OwnedValue)>, u64, bool) {
+    let store = Store::open(dir, opts()).unwrap();
+    let frame = store.frame("f").unwrap();
+    let rows = frame.len().unwrap();
+    let wrong = (0..rows).map(|n| (n, frame.value(n, 0).unwrap())).filter(|(n, value)| *value != OwnedValue::U64(*n)).collect();
+    (wrong, rows, store.recovery().pending_files_missing)
+}
+
+/// The counter file of the FROZEN epoch is gone (it never reached the directory): its 40 rows are lost. The rows of the
+/// next epoch used to stay and move down to their numbers (row 20 read 60), with no report; the buffer of the next
+/// epoch records the row it starts at now (DESIGN.md decision 212), and is given up with them.
+#[test]
+fn a_lost_counter_file_of_the_frozen_epoch_moves_the_later_rows_down_without_a_report() {
+    let (dir, _) = frozen_and_live();
+    std::fs::remove_file(pending_file(dir.path(), ".f0.ctr")).unwrap();
+    let (wrong, rows, missing) = ids(dir.path());
+    assert!(missing, "{rows} rows of 80 and no report; rows under another number: {:?}", wrong.first());
+    assert!(wrong.is_empty(), "{rows} rows, {} under another number, the first: {:?}", wrong.len(), wrong.first());
+}
+
+/// The same with a damaged file of the frozen epoch (its cells chunk is gone). It was reported, but what was lost was
+/// not a suffix: the 20 rows of the next epoch were shown as rows 20..40.
+#[test]
+fn a_damaged_buffer_of_the_frozen_epoch_moves_the_later_rows_down() {
+    let (dir, _) = frozen_and_live();
+    std::fs::remove_file(pending_file(dir.path(), ".f0.cells.0000")).unwrap();
+    let (wrong, rows, missing) = ids(dir.path());
+    assert!(missing);
+    assert!(wrong.is_empty(), "{rows} rows, {} under another number, the first: {:?}", wrong.len(), wrong.first());
+}
+
+/// The header of the frozen epoch comes back as it was before the freeze stored `next` in it: the open takes the epoch
+/// as the live one and deletes the files of the next epoch as leftovers. Its 20 rows are lost; that is reported now.
+#[test]
+fn a_frozen_header_from_before_the_freeze_loses_the_next_epoch_without_a_report() {
+    let (dir, before) = frozen_and_live();
+    std::fs::write(pending_file(dir.path(), ".hdr"), before).unwrap();
+    let (wrong, rows, missing) = ids(dir.path());
+    assert!(wrong.is_empty());
+    assert!(rows == 80 || missing, "{rows} rows of 80 and no report");
+}
+
+/// The plain case: the counter file of a dataframe comes back older than its rows. A suffix is lost, which is the
+/// documented price of a power loss; it is reported now, because the cells chunk holds 30 whole rows after the
+/// published length (a writer that was killed leaves at most one).
+#[test]
+fn a_counter_file_older_than_its_rows_loses_them_without_a_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path(), opts()).unwrap();
+    let frame = store.create_frame("f", Schema::new(vec![Column::new("id", ColumnType::U64)]).unwrap()).unwrap();
+    (0..10).for_each(|n| _ = frame.push_row(&[Value::U64(n)]).unwrap());
+    let counters = pending_file(dir.path(), ".f0.ctr");
+    let earlier = std::fs::read(&counters).unwrap();
+    (10..40).for_each(|n| _ = frame.push_row(&[Value::U64(n)]).unwrap());
+    drop((frame, store));
+    std::fs::write(&counters, earlier).unwrap(); // the power loss
+
+    let (wrong, rows, missing) = ids(dir.path());
+    assert!(wrong.is_empty());
+    assert!(rows == 40 || missing, "{rows} rows of 40 and no report");
 }

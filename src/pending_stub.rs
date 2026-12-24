@@ -36,6 +36,10 @@ pub(crate) fn epoch_exists(_: &Path, _: u128, _: u64) -> bool {
 }
 pub(crate) fn remove_epoch(_: &Path, _: u128, _: u64) {}
 
+pub(crate) fn later_epoch_has_rows(_: &Path, _: u128, _: u64) -> bool {
+    false
+}
+
 fn unsupported() -> Error {
     Error::Io(std::io::Error::new(std::io::ErrorKind::Unsupported, "the pending rows of this store need the `mmap` feature"))
 }
@@ -132,6 +136,18 @@ impl MappedFrame {
     }
 
     pub(crate) fn pending_bytes(&self) -> u64 {
+        match *self {}
+    }
+
+    pub(crate) fn first_row(&self) -> Option<u64> {
+        match *self {}
+    }
+
+    pub(crate) fn set_first_row(&self, _: u64) {
+        match *self {}
+    }
+
+    pub(crate) fn had_unpublished_rows(&self) -> bool {
         match *self {}
     }
 

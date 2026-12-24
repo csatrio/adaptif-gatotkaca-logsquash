@@ -767,6 +767,19 @@ impl RegionWriter {
         Ok(())
     }
 
+    /// Whether the last chunk holds a byte that is not 0 at or after the logical offset `from` (at or past the cursor): data
+    /// that nothing published. For the recovery of a writer, which asks whether more was written than the counters
+    /// say (they can come back from a power loss older than the bytes).
+    pub(crate) fn has_data_from(&self, region: &Region, from: u64) -> bool {
+        self.check(region);
+        let Some(chunk) = &self.last else { return false };
+        let Some(start) = from.max(self.cursor).checked_sub(chunk.start).filter(|&start| start < chunk.capacity) else { return false };
+        // SAFETY: `start..capacity` is inside the chunk's data, at or after the cursor: bytes that no reader has a slice
+        // of and that only this writer writes (see `append`), which `&self` excludes while the slice exists.
+        let rest = unsafe { std::slice::from_raw_parts(chunk.data().add(start as usize), (chunk.capacity - start) as usize) };
+        rest.iter().any(|&byte| byte != 0)
+    }
+
     /// Whether the written bytes at `offset` (published or not) equal `bytes` (for the whole-string dedup, which may
     /// reuse an entry written earlier in the same row).
     pub(crate) fn written_eq(&self, region: &Region, offset: u64, bytes: &[u8]) -> bool {

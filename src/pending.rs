@@ -61,6 +61,10 @@ const WORDS_NEEDED: usize = 5;
 /// The checksums of the cells and of the row heap, each with the one before it, in a counter file of format 2.
 const CELLS_SUM: usize = 6;
 const RHEAP_SUM: usize = 8;
+/// The number of the dataframe's row that is the first of this buffer, plus one: the rows committed and those frozen by a
+/// commit when the buffer was made. 0: not known (a file of format 1). If the rows before it are fewer when a writer
+/// opens (their buffer was lost or came back older), the rows of this buffer would be shown under other numbers.
+const FIRST_ROW: usize = 10;
 /// Slots of a frame counter file that a writer before the checksums made, and the least a file must have.
 const FRAME_SLOTS: usize = 8;
 /// Slots of a frame counter file made now.
@@ -153,6 +157,21 @@ pub(crate) fn remove_other_epochs(dir: &Path, store_id: u128, keep: &[u64], supe
         }
     }
     Ok(complete)
+}
+
+/// Whether an epoch of `store_id` with a number above `after` has a dataframe with published rows. A writer that opens
+/// deletes such epochs as leftovers of a commit that never linked them (`next` is not set); with rows in them, the link
+/// was lost instead (the header came back from a power loss as it was before), and so are the rows.
+pub(crate) fn later_epoch_has_rows(dir: &Path, store_id: u128, after: u64) -> bool {
+    let Ok(epochs) = epochs_in(dir, store_id) else { return false };
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let names: Vec<String> = entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    epochs.into_iter().filter(|&epoch| epoch > after).any(|epoch| {
+        let prefix = format!("{}.f", epoch_prefix(store_id, epoch));
+        names.iter().filter(|name| name.starts_with(&prefix) && name.ends_with(".ctr")).any(|name| {
+            CounterFile::open(&dir.join(name), false).is_ok_and(|counters| counters.slots() > CELLS_LEN && counters.load(CELLS_LEN) > 0)
+        })
+    })
 }
 
 /// Whether the header of an epoch exists (a read-only store whose pending files were missing checks for it).
@@ -508,6 +527,10 @@ impl Epoch {
         let (cells, cells_writer) = Region::open_with_sum(&cells_base, counters.clone(), cells, self.sizes, self.writable)?;
         let (rheap, rheap_writer) = Region::open_with_sum(&rheap_base, counters.clone(), rheap, self.sizes, self.writable)?;
         let columns = schema.len();
+        // A writer that was killed leaves at most the one row it was writing after the published ones (a row that
+        // failed too, and the next row overwrites it). More than that: the counters are older than the cells.
+        let unpublished_rows =
+            cells_writer.as_ref().is_some_and(|writer| writer.has_data_from(&cells, cells.published_len() + stride(columns)));
         let frame = MappedFrame {
             epoch: self.clone(),
             columns,
@@ -516,6 +539,7 @@ impl Epoch {
             cells,
             rheap,
             frozen_blocks: SnapshotOption::empty(),
+            unpublished_rows,
         };
         let writer = match (cells_writer, rheap_writer) {
             (Some(cells), Some(rheap)) => {
@@ -570,9 +594,29 @@ pub(crate) struct MappedFrame {
     /// [`MappedFrame::freeze`], under the writer token, when a commit takes the buffer over: it gets no more rows
     /// after that (a seal that fails gives it rows again; the next freeze stores the starts again).
     frozen_blocks: SnapshotOption<Vec<u64>>,
+    /// A writable open found whole rows in the cells after the published ones: the counters are older than the bytes.
+    unpublished_rows: bool,
 }
 
 impl MappedFrame {
+    /// The number of the dataframe's row that is the first of this buffer, if the buffer records it.
+    pub(crate) fn first_row(&self) -> Option<u64> {
+        if self.counters.slots() <= FIRST_ROW { None } else { self.counters.load(FIRST_ROW).checked_sub(1) }
+    }
+
+    /// Writer: records the first row (see [`MappedFrame::first_row`]); nothing in a file of an older writer.
+    pub(crate) fn set_first_row(&self, row: u64) {
+        if self.counters.slots() > FIRST_ROW {
+            self.counters.store(FIRST_ROW, row.saturating_add(1));
+        }
+    }
+
+    /// Whether the writable open of this buffer found rows that its counters do not publish: after a power loss the
+    /// counters came back older than the cells, and those rows are lost.
+    pub(crate) fn had_unpublished_rows(&self) -> bool {
+        self.unpublished_rows
+    }
+
     /// Rebuilds the dedup map and the row-heap block starts from the published rows (DESIGN.md 14.8): the distinct
     /// row-heap offsets of all cells, in ascending order, are exactly the entry starts, because entries are appended back
     /// to back and every published entry belongs to a published row. One exception: a writer killed between the row-heap and
