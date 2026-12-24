@@ -144,15 +144,21 @@ pub(crate) fn remove_other_epochs(dir: &Path, store_id: u128, keep: &[u64], supe
                 }
             }
         }
+        // The record of the owner goes last: a reader of a copy of this store's folder that finds the other files
+        // without it would take them for its own (`read_owner`).
+        let mut ours: Vec<PathBuf> = Vec::new();
         for entry in std::fs::read_dir(dir)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let ours = name.strip_prefix(&prefix).is_some_and(|rest| rest.starts_with('.'));
-            if ours {
-                match std::fs::remove_file(entry.path()) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(_) => complete = false,
-                }
+            if name.strip_prefix(&prefix).is_some_and(|rest| rest.starts_with('.')) {
+                ours.push(entry.path());
+            }
+        }
+        ours.sort_by_key(|path| path.extension().is_some_and(|ext| ext == "own"));
+        for path in ours {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => complete = false,
             }
         }
     }
@@ -168,8 +174,12 @@ pub(crate) fn later_epoch_has_rows(dir: &Path, store_id: u128, after: u64) -> bo
     let names: Vec<String> = entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
     epochs.into_iter().filter(|&epoch| epoch > after).any(|epoch| {
         let prefix = format!("{}.f", epoch_prefix(store_id, epoch));
-        names.iter().filter(|name| name.starts_with(&prefix) && name.ends_with(".ctr")).any(|name| {
-            CounterFile::open(&dir.join(name), false).is_ok_and(|counters| counters.slots() > CELLS_LEN && counters.load(CELLS_LEN) > 0)
+        // A counter file that counts rows, one that cannot be read, or a chunk of cells: chunks are made by the first
+        // row, so an epoch that never got one has none.
+        names.iter().filter(|name| name.starts_with(&prefix)).any(|name| {
+            let counted =
+                || CounterFile::open(&dir.join(name), false).map_or(true, |counters| counters.slots() == 0 || counters.load(CELLS_LEN) > 0);
+            name.contains(".cells.") || (name.ends_with(".ctr") && counted())
         })
     })
 }
@@ -178,7 +188,9 @@ pub(crate) fn later_epoch_has_rows(dir: &Path, store_id: u128, after: u64) -> bo
 /// from `<epoch>.own` (see [`Epoch::record_owner`]). `None` if the epoch has no such file: it is in the folder of its
 /// store, or a writer before 0.9 made it.
 pub(crate) fn read_owner(dir: &Path, store_id: u128, number: u64) -> Option<String> {
-    std::fs::read_to_string(dir.join(format!("{}.own", epoch_prefix(store_id, number)))).ok()
+    let owner = std::fs::read_to_string(dir.join(format!("{}.own", epoch_prefix(store_id, number)))).ok()?;
+    // The file is not synced: after a power loss it can be empty or zeros. What is not an absolute path is no record.
+    (Path::new(&owner).is_absolute() && !owner.contains('\0')).then_some(owner)
 }
 
 /// Whether the header of an epoch exists (a read-only store whose pending files were missing checks for it).
@@ -190,11 +202,13 @@ pub(crate) fn epoch_exists(dir: &Path, store_id: u128, number: u64) -> bool {
 pub(crate) fn remove_epoch(dir: &Path, store_id: u128, number: u64) {
     let prefix = epoch_prefix(store_id, number);
     if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.strip_prefix(&prefix).is_some_and(|rest| rest.starts_with('.')) {
-                let _ = std::fs::remove_file(entry.path());
-            }
+        let ours =
+            |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().strip_prefix(&prefix).is_some_and(|rest| rest.starts_with('.'));
+        let mut paths: Vec<PathBuf> = entries.flatten().filter(ours).map(|entry| entry.path()).collect();
+        // the record of the owner last, as in `remove_other_epochs`
+        paths.sort_by_key(|path| path.extension().is_some_and(|ext| ext == "own"));
+        for path in paths {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -553,6 +567,11 @@ impl Epoch {
         // failed too, and the next row overwrites it). More than that: the counters are older than the cells.
         let unpublished_rows =
             cells_writer.as_ref().is_some_and(|writer| writer.has_data_from(&cells, cells.published_len() + stride(columns)));
+        let mut cells_writer = cells_writer;
+        if let (true, Some(writer)) = (unpublished_rows, cells_writer.as_mut()) {
+            // reported by this open, and not again by the next
+            writer.clear_unpublished(&cells);
+        }
         let frame = MappedFrame {
             epoch: self.clone(),
             columns,

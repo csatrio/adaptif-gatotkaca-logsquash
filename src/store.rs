@@ -1993,7 +1993,9 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
     /// `pending_dir` of its original, and would show the original's pending rows as its own.
     fn pending_is_foreign(&self, pdir: &Path, store_id: u128, epoch: u64, store_dir: &Path) -> Result<bool> {
         let Some(owner) = crate::pending::read_owner(pdir, store_id, epoch) else { return Ok(false) };
-        if owner == owner_name(store_dir)? {
+        // also when the recorded path is another name of this folder (the store was moved and a link left behind)
+        let me = owner_name(store_dir)?;
+        if owner == me || owner_name(Path::new(&owner)).is_ok_and(|canonical| canonical == me) {
             return Ok(false);
         }
         Ok(match aw!(self.read_manifest(Path::new(&owner))) {
@@ -2017,7 +2019,9 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
         // through the lock's handle: another handle would release the lock when closed (see crate::lock)
         let mut file = lock.file();
         file.read_to_string(&mut owner)?;
-        if !owner.is_empty() && owner != me {
+        // another name of this folder is this folder (the store was moved and a link left at the old path)
+        let same = owner == me || owner_name(Path::new(&owner)).is_ok_and(|canonical| canonical == me);
+        if !owner.is_empty() && !same {
             // Only a manifest that is not there (the store was moved or deleted) or names another store frees the files. Any
             // other failure to read it (permissions, I/O, damage) leaves the owner possibly alive: take nothing, since
             // taking its pending rows would lose them for it when it opens again.
@@ -2518,6 +2522,13 @@ impl<F> Store<F>, async trait StoreAsync {
                     // a buffer made by this open (or an empty one)
                     pending.set_first_row(before);
                 }
+            } else if !writable && epochs.committing.is_some() && pending.first_row().is_some_and(|first| first != before) {
+                // A store that only reads cannot give the buffer up, and must not show its rows under the numbers of
+                // the lost ones. Unless the commit ended meanwhile and its files went: then the manifest is outdated.
+                if aw!(fs.read_manifest(dir))?.epoch != manifest.epoch {
+                    return Ok(None);
+                }
+                return Err(Error::Corrupt("the pending rows of a commit under way are fewer than the rows after them say"));
             }
             writer_state.frames.push(frame_writer);
             recovery.pending_rows += pending.rows()?;
@@ -3605,6 +3616,24 @@ impl<F> Shared<F>, async trait SharedAsync {
             // The commit ended while the buffers were opened: the writer may have deleted the next epoch already (it
             // committed again), and a buffer whose files are gone opens as an empty one, not as an error.
             return aw!(self.reload_gated());
+        }
+        for (frame, next) in frames.iter().zip(&pending) {
+            // The rows of the next epoch are numbered after those of the frozen one, which are final now. Fewer of
+            // them than the next buffer was made after: lost with the power, and its rows would show under their numbers.
+            let state = frame.state.load();
+            let (Buffer::Mapped(_), Some(first)) = (&state.pending.buffer, next.first_row()) else { continue };
+            let frozen = match state.pending.rows() {
+                Ok(rows) => rows,
+                // the commit ended meanwhile and the files of the frozen epoch went
+                Err(e) if over(&e) => return aw!(self.reload_gated()),
+                Err(e) => return Err(e),
+            };
+            if first != state.committed_rows + frozen {
+                if current.superseded_by() != 0 {
+                    return aw!(self.reload_gated());
+                }
+                return Err(Error::Corrupt("the pending rows of a commit under way are fewer than the rows after them say"));
+            }
         }
         {
             // the epochs before the buffers, under the writer of the words: their words load before any of their rows

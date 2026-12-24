@@ -22,11 +22,15 @@ version has opened it for writing** (`Error::UnsupportedVersion` on its pending 
   original showed the original's pending rows as rows of the copy, and went on following the original after the copy got
   a writer of its own. The pending files in a shared `pending_dir` now record the folder they belong to
   (`p-<id>-<epoch>.own`), and a reader takes only its own (`DESIGN.md` decision 213).
+- A store with a shared `pending_dir` that was moved, with a link left at its old path, was taken for a copy of itself
+  by the next writer, which gave up its pending rows (`pending_files_missing`) and took a new store id. The old path
+  is now recognised as another name of the folder.
 - After a power loss during or after a commit that failed (two pending epochs), a writable open no longer shows rows
   under other numbers: when the rows frozen by that commit are lost or fewer, the rows pushed after them are given up
   too (each pending buffer records the row it starts at, `DESIGN.md` decision 212). `pending_files_missing` is now
   also set when the counters of a dataframe came back older than its rows, and when the link to the epoch that took
-  the rows of a commit under way was lost with them.
+  the rows of a commit under way was lost with them. A store that only reads returns `Error::Corrupt` where it would
+  show such rows under other numbers.
 
 ### Changed
 

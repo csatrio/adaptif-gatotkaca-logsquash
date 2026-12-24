@@ -780,6 +780,18 @@ impl RegionWriter {
         rest.iter().any(|&byte| byte != 0)
     }
 
+    /// Fills the last chunk with zeros from the cursor on: what [`RegionWriter::has_data_from`] found there is of rows
+    /// that are lost, and the next open would find the same bytes again (rows written from here overwrite only as far
+    /// as they reach).
+    pub(crate) fn clear_unpublished(&mut self, region: &Region) {
+        self.check(region);
+        let Some(chunk) = &self.last else { return };
+        let Some(start) = self.cursor.checked_sub(chunk.start).filter(|&start| start < chunk.capacity) else { return };
+        // SAFETY: `start..capacity` is inside the chunk's data, at or after the cursor: bytes that are not published,
+        // so no reader holds a slice of them, and that only this writer writes (see `append`; `&mut self`).
+        unsafe { std::ptr::write_bytes(chunk.data().add(start as usize), 0, (chunk.capacity - start) as usize) };
+    }
+
     /// Whether the written bytes at `offset` (published or not) equal `bytes` (for the whole-string dedup, which may
     /// reuse an entry written earlier in the same row).
     pub(crate) fn written_eq(&self, region: &Region, offset: u64, bytes: &[u8]) -> bool {
