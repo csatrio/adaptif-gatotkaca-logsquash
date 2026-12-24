@@ -681,7 +681,10 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   it). A sealed folder, and one written with `PendingMode::Memory`, has no pending files and opens with any version.
 - Opening a store with another `pending` mode or `pending_dir` than it was written with commits its pending rows (one
   small segment) and switches. A copy of a folder (or a restored backup) that shares a `pending_dir` with its original
-  does not take the original's pending rows: it opens with none (`recovery().pending_files_missing`).
+  does not take the original's pending rows: it opens with none (`recovery().pending_files_missing`). A read-only
+  store of such a copy shows the committed rows of the copy, and follows the copy once it has a writer of its own (the
+  pending files of this version say whose they are; those of 0.8.1 and older do not, and a reader of a copy shows the
+  original's pending rows until the original commits with this version).
 - A panic inside the crate while it holds a lock or runs a commit (a bug) turns later calls into `Error::Corrupt`
   errors, not panics: open the store again. The same happens to commits after the future of an async commit or seal
   was dropped while it wrote (see [Async](#async)); reads and `push_row` go on.

@@ -18,6 +18,10 @@ version has opened it for writing** (`Error::UnsupportedVersion` on its pending 
   other text or as zeros, committed that way, and passed `verify`. `Store::open` now gives such a buffer up and reports
   it (`RecoveryReport::pending_files_missing`); `Store::open_read_only` returns `Error::Corrupt`. A pending row-heap
   file with damaged bytes no longer makes every commit fail for good either: the buffer is given up at the open.
+- `Store::open_read_only` of a copy of a folder (`cp -r`, a restored backup) that shares a `pending_dir` with its
+  original showed the original's pending rows as rows of the copy, and went on following the original after the copy got
+  a writer of its own. The pending files in a shared `pending_dir` now record the folder they belong to
+  (`p-<id>-<epoch>.own`), and a reader takes only its own (`DESIGN.md` decision 213).
 - After a power loss during or after a commit that failed (two pending epochs), a writable open no longer shows rows
   under other numbers: when the rows frozen by that commit are lost or fewer, the rows pushed after them are given up
   too (each pending buffer records the row it starts at, `DESIGN.md` decision 212). `pending_files_missing` is now

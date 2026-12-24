@@ -174,6 +174,13 @@ pub(crate) fn later_epoch_has_rows(dir: &Path, store_id: u128, after: u64) -> bo
     })
 }
 
+/// The store that the pending files of an epoch in a shared `pending_dir` belong to: the canonical path of its folder,
+/// from `<epoch>.own` (see [`Epoch::record_owner`]). `None` if the epoch has no such file: it is in the folder of its
+/// store, or a writer before 0.9 made it.
+pub(crate) fn read_owner(dir: &Path, store_id: u128, number: u64) -> Option<String> {
+    std::fs::read_to_string(dir.join(format!("{}.own", epoch_prefix(store_id, number)))).ok()
+}
+
 /// Whether the header of an epoch exists (a read-only store whose pending files were missing checks for it).
 pub(crate) fn epoch_exists(dir: &Path, store_id: u128, number: u64) -> bool {
     dir.join(format!("{}.hdr", epoch_prefix(store_id, number))).exists()
@@ -300,6 +307,21 @@ impl Epoch {
             loaded_bytes: AtomicU64::new(0),
         };
         Ok((Arc::new(epoch), writer.map(|region| EpochWriter { region })))
+    }
+
+    /// Writer: records `owner`, the canonical path of the store's folder, beside the files of the epoch (`<epoch>.own`,
+    /// whole by a rename). A copy of the folder has the same store id, and in a shared `pending_dir` that is the same
+    /// file names: a writer tells its files from the original's by the lock of the directory, which a store that only
+    /// reads must not open (closing a handle of a lock file releases the lock of the process). It reads this instead.
+    pub(crate) fn record_owner(&self, owner: &str) -> Result<()> {
+        let path = self.dir.join(format!("{}.own", self.prefix));
+        if std::fs::read_to_string(&path).is_ok_and(|recorded| recorded == owner) {
+            return Ok(());
+        }
+        let tmp = self.dir.join(format!("{}.own.tmp", self.prefix));
+        std::fs::write(&tmp, owner)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
     }
 
     /// The epoch number.

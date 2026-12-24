@@ -1717,6 +1717,12 @@ struct OpenedEpochs {
     split: Option<(u32, u64)>,
 }
 
+/// The name by which a store owns pending files in a shared `pending_dir`: the canonical path of its folder (what the
+/// lock of the directory holds, and what `Epoch::record_owner` writes for readers).
+fn owner_name(store_dir: &Path) -> Result<String> {
+    Ok(std::fs::canonicalize(store_dir)?.to_string_lossy().into_owned())
+}
+
 /// Opens the epoch the manifest names and, while a commit of it is under way, the next one, and loads their words
 /// (DESIGN.md 14.17). `words` holds the heap words.
 fn open_epochs(pdir: &Path, manifest: &Manifest, options: &StoreOptions, words: &Words, writable: bool) -> Result<OpenedEpochs> {
@@ -1981,10 +1987,27 @@ impl<F> F, trait StoreFs, async trait AsyncStoreFs {
     /// `std`, as all pending files: see [`crate::fs`]), unless they belong to another store
     /// with the same id: one that holds them now, or the one whose path the lock file names if a store with that id is still
     /// there. A store moved to another path (the lock file names a path without that store) takes them over.
+    /// A store that only reads: whether the pending files of `epoch` in the shared directory `pdir` are another store's,
+    /// by the rule of [`StoreFs::claim_pending`]: the epoch records another folder as its owner (`Epoch::record_owner`),
+    /// and a store with this id is still there. A copy of a folder (`cp -r`, a restored backup) has the id and the
+    /// `pending_dir` of its original, and would show the original's pending rows as its own.
+    fn pending_is_foreign(&self, pdir: &Path, store_id: u128, epoch: u64, store_dir: &Path) -> Result<bool> {
+        let Some(owner) = crate::pending::read_owner(pdir, store_id, epoch) else { return Ok(false) };
+        if owner == owner_name(store_dir)? {
+            return Ok(false);
+        }
+        Ok(match aw!(self.read_manifest(Path::new(&owner))) {
+            Ok(manifest) => manifest.store_id == store_id,
+            // the store was moved or deleted: the files are this one's
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        })
+    }
+
     fn claim_pending(&self, pdir: &Path, store_id: u128, store_dir: &Path) -> Result<Claim> {
         std::fs::create_dir_all(pdir)?;
         let path = pdir.join(format!("p-{store_id:032x}.lock"));
-        let me = std::fs::canonicalize(store_dir)?.to_string_lossy().into_owned();
+        let me = owner_name(store_dir)?;
         let lock = match FileLock::try_lock(&path) {
             Ok(lock) => lock,
             Err(Error::Locked) => return Ok(Claim::Copy),
@@ -2263,6 +2286,9 @@ impl<F> Store<F>, async trait StoreAsync {
                 }
             }
             let (epoch, writer) = Epoch::create(&pdir, store_id, 1, 0, options.chunk_sizes())?;
+            if !pending_text.is_empty() {
+                epoch.record_owner(&owner_name(&dir)?)?;
+            }
             (Some(epoch), Some(writer))
         } else {
             (None, None)
@@ -2407,7 +2433,10 @@ impl<F> Store<F>, async trait StoreAsync {
                 Claim::Copy => copy = true,
             }
         }
-        let opened = if copy { OpenedEpochs::default() } else { open_epochs(&pdir, &manifest, options, &words, writable)? };
+        // A store that only reads takes no lock: it asks the epoch whose it is.
+        let shared_dir = in_use && !manifest.pending_dir.is_empty();
+        let foreign = !writable && shared_dir && aw!(fs.pending_is_foreign(&pdir, manifest.store_id, manifest.epoch, dir))?;
+        let opened = if copy || foreign { OpenedEpochs::default() } else { open_epochs(&pdir, &manifest, options, &words, writable)? };
         if opened.missing && !writable {
             // gone with a tmpfs pending_dir, or deleted by a commit that came after this manifest
             if aw!(fs.read_manifest(dir))?.epoch != manifest.epoch {
@@ -2427,6 +2456,11 @@ impl<F> Store<F>, async trait StoreAsync {
             let (epoch, writer) = Epoch::create(&pdir, manifest.store_id, manifest.epoch, manifest.heap_words, options.chunk_sizes())?;
             epochs.live = Some(epoch);
             writer_state.epoch = Some(writer);
+        }
+        if writable && shared_dir && !copy {
+            // also the epochs of a store that was moved here, and those of a writer that recorded none
+            let owner = owner_name(dir)?;
+            epochs.all().try_for_each(|epoch| epoch.record_owner(&owner))?;
         }
         if copy {
             // the switch commit below gives this store an id of its own
@@ -3001,6 +3035,13 @@ impl<F: FsBase> Shared<F> {
         let (live, epoch_writer) = if target.mapped {
             let dir = pending_dir(&self.dir, &target.pending_text);
             let (epoch, epoch_writer) = Epoch::create(&dir, store_id, next, words, self.options.chunk_sizes())?;
+            if !target.pending_text.is_empty()
+                && let Err(e) = owner_name(&self.dir).and_then(|owner| epoch.record_owner(&owner))
+            {
+                drop((epoch, epoch_writer));
+                remove_epoch(&dir, store_id, next);
+                return Err(e);
+            }
             (Some(epoch), Some(epoch_writer))
         } else {
             (None, None)
@@ -3473,7 +3514,10 @@ impl<F> Shared<F>, async trait SharedAsync {
                     // next call looks again.
                     let committed = self.committed.load();
                     let (dir, id, number) = (pending_dir(&self.dir, &committed.pending_dir), committed.store_id, committed.epoch);
-                    (crate::pending::epoch_exists(&dir, id, number) || aw!(self.fs.read_manifest(&self.dir))?.epoch != number, false)
+                    // files that are there and another store's (this folder is a copy) are not news either
+                    let there = crate::pending::epoch_exists(&dir, id, number)
+                        && !(!committed.pending_dir.is_empty() && aw!(self.fs.pending_is_foreign(&dir, id, number, &self.dir))?);
+                    (there || aw!(self.fs.read_manifest(&self.dir))?.epoch != number, false)
                 }
             };
             if reload {
@@ -3629,7 +3673,12 @@ impl<F> Shared<F>, async trait SharedAsync {
         } else if manifest.mapped && !manifest.sealed {
             let pdir = pending_dir(&self.dir, &manifest.pending_dir);
             let sizes = self.options.chunk_sizes();
-            match Epoch::open(&pdir, manifest.store_id, manifest.epoch, manifest.heap_words, sizes, false)? {
+            let foreign = !manifest.pending_dir.is_empty()
+                && aw!(self.fs.pending_is_foreign(&pdir, manifest.store_id, manifest.epoch, &self.dir))?;
+            // the files of the store this folder is a copy of are not opened
+            let opened = if foreign { None } else { Epoch::open(&pdir, manifest.store_id, manifest.epoch, manifest.heap_words, sizes, false)? };
+            match opened {
+                None if foreign => Plan::Fresh(None),
                 Some((epoch, _)) => Plan::Fresh(Some(epoch)),
                 None => {
                     if aw!(self.fs.read_manifest(&self.dir))?.epoch != manifest.epoch {

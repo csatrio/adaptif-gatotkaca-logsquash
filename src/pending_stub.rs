@@ -40,6 +40,10 @@ pub(crate) fn later_epoch_has_rows(_: &Path, _: u128, _: u64) -> bool {
     false
 }
 
+pub(crate) fn read_owner(_: &Path, _: u128, _: u64) -> Option<String> {
+    None
+}
+
 fn unsupported() -> Error {
     Error::Io(std::io::Error::new(std::io::ErrorKind::Unsupported, "the pending rows of this store need the `mmap` feature"))
 }
@@ -67,6 +71,10 @@ impl Epoch {
         writable: bool,
     ) -> Result<Option<(Arc<Self>, Option<EpochWriter>)>> {
         if writable { Err(unsupported()) } else { Ok(None) }
+    }
+
+    pub(crate) fn record_owner(&self, _: &str) -> Result<()> {
+        match *self {}
     }
 
     pub(crate) fn number(&self) -> u64 {
