@@ -18,6 +18,10 @@
 //! - Counters are `AtomicU64` values at 8-aligned offsets of a page-aligned map. A read-only map only loads them, and
 //!   only with `Relaxed` loads (then an acquire fence): the standard allows no other atomic access on read-only memory.
 //!
+//! - A region with checksums (a counter file of format 2) keeps two more slots, `sum` and `prev`: the low 32 bits of a
+//!   length and 32 bits of the xxh3 of the bytes below it. They are hints for recovery and take no part in the rules
+//!   above: nothing is read or written by what they say, a mismatch is an error.
+//!
 //! Counters are native-endian: the files belong to one machine. A byte-order mark rejects files from another one.
 
 #![allow(unsafe_code)]
@@ -33,12 +37,16 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use xxhash_rust::xxh3::Xxh3;
 
 /// Size of a counter file and of the header of a chunk file.
 pub(crate) const PAGE: u64 = 4096;
 const COUNTER_MAGIC: &[u8; 8] = b"LSQCTR01";
 const CHUNK_MAGIC: &[u8; 8] = b"LSQCHNK1";
 const FORMAT: u32 = 1;
+/// The format of a counter file whose regions keep checksums (DESIGN.md decision 211). A writer that does not know it
+/// would append without them, so it must not open the file: it gets `UnsupportedVersion`.
+const FORMAT_SUMS: u32 = 2;
 const BYTE_ORDER: u64 = 0x0102_0304_0506_0708;
 const COUNTER_HEADER: usize = 64;
 /// Slots that fit in one counter file.
@@ -121,20 +129,31 @@ pub(crate) struct CounterFile {
     map: MmapRaw,
     slots: usize,
     writable: bool,
+    format: u32,
 }
 
 impl CounterFile {
-    /// Creates a counter file with `slots` slots, all 0. Fails if `path` exists.
+    /// Creates a counter file with `slots` slots, all 0, whose regions keep checksums. Fails if `path` exists.
     pub(crate) fn create(path: &Path, slots: usize) -> Result<Self> {
+        Self::create_as(path, slots, FORMAT_SUMS)
+    }
+
+    /// A counter file as writers before the checksums made it (the tests of what such a file still does).
+    #[cfg(test)]
+    pub(crate) fn create_without_sums(path: &Path, slots: usize) -> Result<Self> {
+        Self::create_as(path, slots, FORMAT)
+    }
+
+    fn create_as(path: &Path, slots: usize, format: u32) -> Result<Self> {
         assert!(slots <= MAX_SLOTS, "too many counter slots");
         let mut header = Vec::with_capacity(COUNTER_HEADER);
         header.extend_from_slice(COUNTER_MAGIC);
-        header.extend_from_slice(&FORMAT.to_le_bytes());
+        header.extend_from_slice(&format.to_le_bytes());
         header.extend_from_slice(&(slots as u32).to_le_bytes());
         header.extend_from_slice(&BYTE_ORDER.to_ne_bytes());
         header.resize(COUNTER_HEADER, 0);
         let file = create_file(path, &header, PAGE)?;
-        Ok(Self { map: map(&file, true)?, slots, writable: true })
+        Ok(Self { map: map(&file, true)?, slots, writable: true, format })
     }
 
     /// Opens an existing counter file; `writable` maps it for storing.
@@ -148,7 +167,8 @@ impl CounterFile {
         if &header[..8] != COUNTER_MAGIC {
             return Err(Error::Corrupt("counter file magic"));
         }
-        if u32_at(header, 8) != FORMAT {
+        let format = u32_at(header, 8);
+        if format != FORMAT && format != FORMAT_SUMS {
             return Err(Error::UnsupportedVersion);
         }
         if header[16..24] != BYTE_ORDER.to_ne_bytes() {
@@ -158,7 +178,12 @@ impl CounterFile {
         if slots > MAX_SLOTS {
             return Err(Error::Corrupt("counter file slot count"));
         }
-        Ok(Self { map, slots, writable })
+        Ok(Self { map, slots, writable, format })
+    }
+
+    /// Whether the regions of this file keep checksums (it was made by a writer that knows them).
+    pub(crate) fn has_sums(&self) -> bool {
+        self.format >= FORMAT_SUMS
     }
 
     fn slot(&self, index: usize) -> &AtomicU64 {
@@ -289,6 +314,9 @@ pub(crate) struct Region {
     counters: Arc<CounterFile>,
     len_slot: usize,
     chunks_slot: usize,
+    /// The slot of the checksum of the published bytes, if the region keeps one; the slot after it holds the one
+    /// before (see [`RegionWriter::publish`]).
+    sum_slot: Option<usize>,
     sizes: ChunkSizes,
     writable: bool,
     /// Mapped chunks in order. In a writable region the list also holds the chunks created since the last publish
@@ -308,7 +336,31 @@ pub(crate) struct RegionWriter {
     cursor: u64,
     /// The last chunk of the region's list, so that an append does not load the list.
     last: Option<Arc<Chunk>>,
+    /// The hash of every byte written so far and of the bytes published, if the region keeps a checksum.
+    sums: Option<Box<Sums>>,
 }
+
+/// The running xxh3 of a region's bytes: `written` takes every append, `published` is its state at the last publish
+/// (what a rollback goes back to).
+struct Sums {
+    written: Xxh3,
+    published: Xxh3,
+}
+
+/// A checksum slot: the low 32 bits of the length the hash covers, and 32 bits of the hash. 0 is "no bytes", so a
+/// sum of bytes is never 0.
+fn pack_sum(len: u64, hash: u64) -> u64 {
+    let packed = (len & 0xffff_ffff) << 32 | (hash & 0xffff_ffff);
+    if packed == 0 { 1 } else { packed }
+}
+
+/// Whether the slot value `sum` is one for `len` published bytes.
+fn sum_covers(sum: u64, len: u64) -> bool {
+    if sum == 0 { len == 0 } else { len != 0 && sum >> 32 == len & 0xffff_ffff }
+}
+
+/// How many times a reader looks for a checksum of the length it loaded while the writer publishes.
+const SUM_TRIES: usize = 3;
 
 /// The path of chunk `index` of the region at `base`.
 pub(crate) fn chunk_path(base: &Path, index: usize) -> PathBuf {
@@ -340,6 +392,20 @@ impl Region {
         sizes: ChunkSizes,
         writable: bool,
     ) -> Result<(Self, Option<RegionWriter>)> {
+        Self::open_with_sum(base, counters, (len_slot, chunks_slot, None), sizes, writable)
+    }
+
+    /// [`Region::open`] for a region that keeps a checksum of its published bytes in the slots `sum` and `sum + 1`
+    /// (`slots` is the length, the chunk count and `sum`). The open then checks the published bytes against it:
+    /// after a power loss the counters can name bytes whose pages came back older or as zeros, and they would be read
+    /// as rows. `Corrupt` if they differ. A writer leaves both slots saying what it found.
+    pub(crate) fn open_with_sum(
+        base: &Path,
+        counters: Arc<CounterFile>,
+        (len_slot, chunks_slot, sum_slot): (usize, usize, Option<usize>),
+        sizes: ChunkSizes,
+        writable: bool,
+    ) -> Result<(Self, Option<RegionWriter>)> {
         assert!(!writable || counters.writable, "a writable region needs writable counters");
         let region = Self {
             id: NEXT_REGION.fetch_add(1, Ordering::Relaxed),
@@ -347,12 +413,14 @@ impl Region {
             counters,
             len_slot,
             chunks_slot,
+            sum_slot,
             sizes,
             writable,
             chunks: Snapshot::new(Vec::new()),
         };
         let len = region.refresh()?;
         if !writable {
+            region.check_sum_as_reader(len)?;
             return Ok((region, None));
         }
         let chunks = region.chunks.load();
@@ -368,8 +436,64 @@ impl Region {
             _ => {}
         }
         remove_chunk_files(base, chunks.len())?;
-        let writer = RegionWriter { region: region.id, cursor: len, last: chunks.last().cloned() };
+        let sums = match sum_slot {
+            Some(slot) => {
+                let hash = region.hash_published(len)?;
+                let (sum, prev) = (region.counters.load(slot), region.counters.load(slot + 1));
+                // One of the two is for the published length in every state a writer leaves, also when it was killed
+                // between the stores of `publish`. Neither: the page is not one a writer made.
+                let found =
+                    [sum, prev].into_iter().find(|&s| sum_covers(s, len)).ok_or(Error::Corrupt("pending checksum of another length"))?;
+                let expected = if len == 0 { 0 } else { pack_sum(len, hash.digest()) };
+                if found != expected {
+                    return Err(Error::Corrupt("pending bytes do not match their checksum"));
+                }
+                // both say the length now (`prev` first: a kill between the two leaves one that does)
+                region.counters.store(slot + 1, expected);
+                region.counters.store(slot, expected);
+                Some(Box::new(Sums { written: hash.clone(), published: hash }))
+            }
+            None => None,
+        };
+        let writer = RegionWriter { region: region.id, cursor: len, last: chunks.last().cloned(), sums };
         Ok((region, Some(writer)))
+    }
+
+    /// The xxh3 state of the published bytes `0..len`, which the mapped chunks hold.
+    fn hash_published(&self, len: u64) -> Result<Xxh3> {
+        let view = self.view(len);
+        if view.len() != len {
+            return Err(Error::Corrupt("published length past its chunks"));
+        }
+        let mut hash = Xxh3::new();
+        let mut at = 0;
+        while at < len {
+            let bytes = view.slice_from(at)?;
+            hash.update(bytes);
+            at += bytes.len() as u64;
+        }
+        Ok(hash)
+    }
+
+    /// A reader's check of the published bytes at its open. The writer may be publishing: a length that neither slot
+    /// is for is loaded again, and after [`SUM_TRIES`] the check is left out (the bytes are then the writer's of
+    /// this moment, not what a power loss left).
+    fn check_sum_as_reader(&self, mut len: u64) -> Result<()> {
+        let Some(slot) = self.sum_slot else { return Ok(()) };
+        for _ in 0..SUM_TRIES {
+            let (sum, prev) = (self.counters.load(slot), self.counters.load(slot + 1));
+            if let Some(found) = [sum, prev].into_iter().find(|&s| sum_covers(s, len)) {
+                let expected = if len == 0 { 0 } else { pack_sum(len, self.hash_published(len)?.digest()) };
+                return if found == expected { Ok(()) } else { Err(Error::Corrupt("pending bytes do not match their checksum")) };
+            }
+            let again = self.refresh()?;
+            if again == len {
+                // nothing moves: the page is not one a writer made
+                return Err(Error::Corrupt("pending checksum of another length"));
+            }
+            len = again;
+        }
+        Ok(())
     }
 
     /// The published length.
@@ -596,13 +720,28 @@ impl RegionWriter {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), chunk.data().add((offset - chunk.start) as usize), bytes.len());
         }
+        if let Some(sums) = &mut self.sums {
+            sums.written.update(bytes);
+        }
         self.cursor = offset + len;
         Ok(offset)
     }
 
     /// Publishes everything written so far (the chunk count, then the length).
+    ///
+    /// A region with a checksum stores it first: the sum of before into `prev`, then the new one into `sum`. In every
+    /// state between these stores one of the two slots is for the published length, so a writer killed here leaves a
+    /// region that the next open can check. The slots are in the page of the length: after a power loss they are of
+    /// the same moment as the length, whatever the pages of the bytes are.
     pub(crate) fn publish(&mut self, region: &Region) {
         self.check(region);
+        if let (Some(slot), Some(sums)) = (region.sum_slot, &mut self.sums)
+            && self.cursor != region.counters.load(region.len_slot)
+        {
+            region.counters.store(slot + 1, region.counters.load(slot));
+            region.counters.store(slot, pack_sum(self.cursor, sums.written.digest()));
+            sums.published.clone_from(&sums.written);
+        }
         let count = region.chunks.load().len();
         region.counters.store(region.chunks_slot, count as u64);
         region.counters.store(region.len_slot, self.cursor);
@@ -612,6 +751,9 @@ impl RegionWriter {
     pub(crate) fn rollback(&mut self, region: &Region) -> Result<()> {
         self.check(region);
         self.cursor = region.counters.load(region.len_slot);
+        if let Some(sums) = &mut self.sums {
+            sums.written.clone_from(&sums.published);
+        }
         let counted = region.counters.load(region.chunks_slot) as usize;
         let chunks = region.chunks.load();
         if chunks.len() > counted {
@@ -773,6 +915,105 @@ mod tests {
 
     fn payload_of(number: u64) -> usize {
         if number % 97 == 5 { 40_000 } else { (number % 300) as usize }
+    }
+
+    /// A region with a checksum, with `records` records published; returns the slots as they were before the last
+    /// publish and after it: (prev, sum, chunks, len).
+    fn summed(dir: &Path, counters: &Arc<CounterFile>, records: u64) -> ([u64; 4], [u64; 4]) {
+        let slots = || [counters.load(3), counters.load(2), counters.load(1), counters.load(0)];
+        let (region, writer) = Region::open_with_sum(&dir.join("r"), counters.clone(), (0, 1, Some(2)), SMALL, true).unwrap();
+        let mut writer = writer.unwrap();
+        let mut before = slots();
+        for number in 0..records {
+            before = slots();
+            // the last record opens a chunk of its own: the chunk count moves with it
+            let payload = if number + 1 == records { 20_000 } else { payload_of(number) };
+            writer.append(&region, &record(number, payload)).unwrap();
+            writer.publish(&region);
+        }
+        (before, slots())
+    }
+
+    /// A writer killed between any two of the stores of a publish leaves a region that opens, with the bytes of the
+    /// publish before; every later publish and open works. A page that is no state of a writer is refused.
+    #[test]
+    fn a_checksum_is_for_the_published_bytes_in_every_cut_of_a_publish() {
+        // the stores of a publish in their order: prev, sum, chunks, len
+        for cut in 0..=4 {
+            let dir = tempfile::tempdir().unwrap();
+            let counters = Arc::new(CounterFile::create(&dir.path().join("c"), 4).unwrap());
+            let (before, after) = summed(dir.path(), &counters, 12);
+            assert!(after[1] != 0 && after[0] != after[1] && before[3] < after[3] && before[2] < after[2], "{before:?} {after:?}");
+            // `before[0]` is the sum of two publishes ago: the first store of the last publish made it `before[1]`
+            let stored = [before[1], after[1], after[2], after[3]];
+            let state: Vec<u64> = (0..4).map(|i| if i < cut { stored[i] } else { before[i] }).collect();
+            for (slot, value) in [3, 2, 1, 0].into_iter().zip(&state) {
+                counters.store(slot, *value);
+            }
+            let published = if cut == 4 { 12 } else { 11 };
+            for writable in [false, true] {
+                let (region, writer) =
+                    Region::open_with_sum(&dir.path().join("r"), counters.clone(), (0, 1, Some(2)), SMALL, writable).unwrap();
+                assert_eq!(read_all(&region, region.published_len()).len(), published, "cut {cut}, writable {writable}");
+                if let Some(mut writer) = writer {
+                    assert_eq!(counters.load(2), counters.load(3), "cut {cut}: both slots say the length after a writable open");
+                    for number in 100..103 {
+                        writer.append(&region, &record(number, payload_of(number))).unwrap();
+                        writer.rollback(&region).unwrap();
+                        writer.append(&region, &record(number, payload_of(number))).unwrap();
+                        writer.publish(&region);
+                    }
+                }
+            }
+            let (region, _) = Region::open_with_sum(&dir.path().join("r"), counters.clone(), (0, 1, Some(2)), SMALL, true).unwrap();
+            assert_eq!(read_all(&region, region.published_len()).len(), published + 3, "cut {cut}");
+            drop(region);
+            // sums of other lengths: no state of a writer
+            counters.store(2, pack_sum(1, 1));
+            counters.store(3, pack_sum(2, 2));
+            for writable in [false, true] {
+                let opened = Region::open_with_sum(&dir.path().join("r"), counters.clone(), (0, 1, Some(2)), SMALL, writable);
+                assert!(matches!(opened, Err(Error::Corrupt("pending checksum of another length"))), "cut {cut}");
+            }
+        }
+    }
+
+    /// What a power loss leaves: the counters of a late moment and a page of the bytes as zeros (or of an earlier
+    /// moment). A region with a checksum refuses it; one without (a counter file of an older writer) takes it.
+    #[test]
+    fn published_bytes_that_do_not_match_their_checksum_are_corrupt() {
+        for sums in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("c");
+            let counters = if sums { CounterFile::create(&path, 4) } else { CounterFile::create_without_sums(&path, 4) };
+            let counters = Arc::new(counters.unwrap());
+            assert_eq!(counters.has_sums(), sums);
+            let sum = sums.then_some(2);
+            let (region, writer) = Region::open_with_sum(&dir.path().join("r"), counters.clone(), (0, 1, sum), SMALL, true).unwrap();
+            let mut writer = writer.unwrap();
+            for number in 0..40 {
+                writer.append(&region, &record(number, 200)).unwrap();
+                writer.publish(&region);
+            }
+            assert_eq!(counters.load(2) != 0, sums);
+            drop((region, writer));
+            let chunk = chunk_path(&dir.path().join("r"), 0);
+            let mut bytes = std::fs::read(&chunk).unwrap();
+            // within a payload, so that the records still parse
+            bytes[PAGE as usize + 2 * 212 + 12..PAGE as usize + 2 * 212 + 100].fill(0);
+            std::fs::write(&chunk, &bytes).unwrap();
+            for writable in [false, true] {
+                let opened = Region::open_with_sum(&dir.path().join("r"), counters.clone(), (0, 1, sum), SMALL, writable);
+                match opened {
+                    Err(Error::Corrupt("pending bytes do not match their checksum")) => assert!(sums),
+                    Ok(_) => assert!(!sums),
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            // an older writer must not append to a file with checksums: it does not know the format
+            let header = std::fs::read(&path).unwrap();
+            assert_eq!(u32_at(&header, 8), if sums { FORMAT_SUMS } else { FORMAT });
+        }
     }
 
     #[test]

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Pending files get checksums (`DESIGN.md` decision 211). **0.8.1 and older refuse a folder that is not sealed once this
+version has opened it for writing** (`Error::UnsupportedVersion` on its pending files); sealed folders and
+`PendingMode::Memory` are not affected. Folders of older versions open as they are.
+
+### Added
+
+- Checksums of the pending files (`PendingMode::Mapped`), kept in the page that holds their lengths. After a power
+  loss the lengths can name bytes whose pages came back older or as zeros; those rows were read as empty strings, as
+  other text or as zeros, committed that way, and passed `verify`. `Store::open` now gives such a buffer up and reports
+  it (`RecoveryReport::pending_files_missing`); `Store::open_read_only` returns `Error::Corrupt`. A pending row-heap
+  file with damaged bytes no longer makes every commit fail for good either: the buffer is given up at the open.
+
 ### Changed
 
 - `Store::path` returns the folder as an absolute path (it returned the path as it was given).

@@ -41,6 +41,8 @@ const WORDS_LEN: usize = 1;
 const WORDS_CHUNKS: usize = 2;
 /// The epoch that receives the new rows while this one is being committed (DESIGN.md 14.17), or 0.
 const NEXT: usize = 3;
+/// The checksum of the words region and the one before it (`Region::open_with_sum`), in a header of format 2.
+const WORDS_SUM: usize = 4;
 const HEADER_SLOTS: usize = 8;
 /// `superseded_by` of an epoch that ended because the store was sealed.
 pub(crate) const SEALED: u64 = u64::MAX;
@@ -56,7 +58,13 @@ const FIRST_PUSH: usize = 4;
 /// loss together, where the count of the words (the header of the epoch, another file) can come back older: recovery
 /// then knows that rows name words that were lost.
 const WORDS_NEEDED: usize = 5;
+/// The checksums of the cells and of the row heap, each with the one before it, in a counter file of format 2.
+const CELLS_SUM: usize = 6;
+const RHEAP_SUM: usize = 8;
+/// Slots of a frame counter file that a writer before the checksums made, and the least a file must have.
 const FRAME_SLOTS: usize = 8;
+/// Slots of a frame counter file made now.
+const FRAME_SLOTS_SUMS: usize = 16;
 
 /// The common start of the file names of one epoch.
 pub(crate) fn epoch_prefix(store_id: u128, epoch: u64) -> String {
@@ -240,8 +248,9 @@ impl Epoch {
         match Self::with_header(dir, prefix, number, header, base_words, sizes, writable) {
             Ok(opened) => Ok(Some(opened)),
             // damaged, or a chunk of the words that its counter names is gone (the counter was made durable and the
-            // chunk was not): the epoch is missing, as with a damaged header
-            Err(Error::Corrupt(_)) => Ok(None),
+            // chunk was not): for a writer the epoch is missing, as with a damaged header. A store that only reads
+            // reports words that do not match their checksum: it cannot repair, and it would check them at every read.
+            Err(Error::Corrupt(_)) if writable => Ok(None),
             Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
@@ -256,7 +265,9 @@ impl Epoch {
         sizes: ChunkSizes,
         writable: bool,
     ) -> Result<(Arc<Self>, Option<EpochWriter>)> {
-        let (words, writer) = Region::open(&dir.join(format!("{prefix}.words")), header.clone(), WORDS_LEN, WORDS_CHUNKS, sizes, writable)?;
+        let sum = header.has_sums().then_some(WORDS_SUM);
+        let slots = (WORDS_LEN, WORDS_CHUNKS, sum);
+        let (words, writer) = Region::open_with_sum(&dir.join(format!("{prefix}.words")), header.clone(), slots, sizes, writable)?;
         let epoch = Self {
             number,
             dir: dir.to_path_buf(),
@@ -482,15 +493,20 @@ impl Epoch {
                 if !self.writable {
                     return Ok(None);
                 }
-                Arc::new(CounterFile::create(&ctr, FRAME_SLOTS)?)
+                Arc::new(CounterFile::create(&ctr, FRAME_SLOTS_SUMS)?)
             }
             Err(e) => return Err(e),
         };
         if counters.slots() < FRAME_SLOTS {
             return Err(Error::Corrupt("frame counter slot count"));
         }
-        let (cells, cells_writer) = Region::open(&cells_base, counters.clone(), CELLS_LEN, CELLS_CHUNKS, self.sizes, self.writable)?;
-        let (rheap, rheap_writer) = Region::open(&rheap_base, counters.clone(), RHEAP_LEN, RHEAP_CHUNKS, self.sizes, self.writable)?;
+        // a file of an older writer has neither the format nor the slots
+        let sums = counters.has_sums() && counters.slots() >= FRAME_SLOTS_SUMS;
+        let slots = |len, chunks, sum| (len, chunks, sums.then_some(sum));
+        let cells = slots(CELLS_LEN, CELLS_CHUNKS, CELLS_SUM);
+        let rheap = slots(RHEAP_LEN, RHEAP_CHUNKS, RHEAP_SUM);
+        let (cells, cells_writer) = Region::open_with_sum(&cells_base, counters.clone(), cells, self.sizes, self.writable)?;
+        let (rheap, rheap_writer) = Region::open_with_sum(&rheap_base, counters.clone(), rheap, self.sizes, self.writable)?;
         let columns = schema.len();
         let frame = MappedFrame {
             epoch: self.clone(),
