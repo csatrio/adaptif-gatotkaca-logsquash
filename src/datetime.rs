@@ -99,13 +99,62 @@ fn parse_iso(text: &str) -> Result<DateTime<FixedOffset>> {
     NaiveDate::parse_from_str(text, "%Y-%m-%d").map(|d| utc_naive(midnight(d))).map_err(|_| fail("not an ISO-8601 / RFC-3339 date or time"))
 }
 
+/// The digits that `pattern` writes after the seconds, if it is a count of seconds since 1970 alone (`%s`, `Some(0)`)
+/// or with a fraction (`%s%.f`: `None` for as many as needed; `%s%.3f`, `%s%.6f`, `%s%.9f`).
+fn epoch_pattern(pattern: &str) -> Option<Option<usize>> {
+    match pattern.strip_prefix("%s")? {
+        "" => Some(Some(0)),
+        "%.f" => Some(None),
+        "%.3f" => Some(Some(3)),
+        "%.6f" => Some(Some(6)),
+        "%.9f" => Some(Some(9)),
+        _ => None,
+    }
+}
+
+/// Reads a count of seconds with a sign, `-1.5` for a second and a half before 1970, for a pattern of
+/// [`epoch_pattern`]. chrono's `%s` reads no sign at all.
+fn parse_signed_epoch(pattern: &str, text: &str) -> Option<DateTime<FixedOffset>> {
+    let digits = epoch_pattern(pattern)?;
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+    let all_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let negative = whole.starts_with('-');
+    if !all_digits(whole.strip_prefix(['-', '+'])?) || !all_digits(fraction) || (digits == Some(0) && text.contains('.')) {
+        return None;
+    }
+    // with its sign, so that the lowest count is read too
+    let secs = whole.parse::<i64>().ok()?;
+    // nine digits (more are refused before, as finer than a nanosecond)
+    let nanos = fraction.bytes().chain(std::iter::repeat(b'0')).take(9).fold(0u32, |n, b| n * 10 + u32::from(b - b'0'));
+    // an instant is whole seconds rounded down and a fraction that counts up
+    let (secs, nanos) = if nanos == 0 || !negative { (secs, nanos) } else { (secs.checked_sub(1)?, 1_000_000_000 - nanos) };
+    DateTime::from_timestamp(secs, nanos).map(|dt| utc_naive(dt.naive_utc()))
+}
+
+/// Writes an instant before 1970 that is not a whole second for a pattern of [`epoch_pattern`] with a fraction. chrono
+/// writes the seconds rounded down and the fraction counting up from there: `-1.999` for a millisecond before 1970.
+fn format_negative_epoch(pattern: &str, dt: &DateTime<FixedOffset>) -> Option<String> {
+    let digits = epoch_pattern(pattern)?;
+    if dt.timestamp() >= 0 || dt.timestamp_subsec_nanos() == 0 || digits == Some(0) {
+        return None;
+    }
+    let before = -(i128::from(dt.timestamp()) * i128::from(NANOS_PER_SEC) + i128::from(dt.timestamp_subsec_nanos()));
+    let (whole, nanos) = (before / i128::from(NANOS_PER_SEC), (before % i128::from(NANOS_PER_SEC)) as u32);
+    // `%.f` writes 3, 6 or 9 digits, as many as the value needs
+    let digits = digits.unwrap_or(if nanos % 1_000_000 == 0 {
+        3
+    } else if nanos % 1_000 == 0 {
+        6
+    } else {
+        9
+    });
+    let fraction = format!("{nanos:09}");
+    Some(format!("-{whole}.{}", &fraction[..digits]))
+}
+
 fn parse_pattern(pattern: &str, text: &str) -> Result<DateTime<FixedOffset>> {
-    // chrono's `%s` does not read a negative count, which formatting writes for an instant before 1970
-    if pattern == "%s"
-        && let Ok(secs) = text.parse::<i64>()
-        && let Some(dt) = DateTime::from_timestamp(secs, 0)
-    {
-        return Ok(utc_naive(dt.naive_utc()));
+    if let Some(dt) = parse_signed_epoch(pattern, text) {
+        return Ok(dt);
     }
     if let Ok(dt) = DateTime::parse_from_str(text, pattern) {
         return Ok(dt);
@@ -162,13 +211,28 @@ fn parse_date(format: &TextFormat, text: &str) -> Result<NaiveDate> {
 /// first nine digits of a fraction and skips the rest without an error, so the check for text finer than the column's
 /// unit cannot see them (`...:30.0000000001` would store as exactly `:30`). Only a format that can hold a fraction is
 /// asked: a pattern with no `f` (`%.f`, `%f`, `%3f`) has none, and a point before `%s` is a literal one.
+///
+/// A pattern may also have a literal point before fields of digits (`%Y.%m%d%H%M%S%.3f`). The two are told apart by
+/// reading the text again with other digits after the ninth, all `0` and all `1`: a fraction reads as the same instant
+/// both times, since chrono skips those digits, and fields of digits cannot read as the same value from both.
 fn finer_than_a_nanosecond(format: &TextFormat, text: &str) -> bool {
-    let has_fraction = match format {
-        TextFormat::Iso8601 => true,
-        TextFormat::Rfc2822 | TextFormat::Clf => false,
-        TextFormat::Strftime(pattern) => pattern.contains('f'),
+    let pattern = match format {
+        TextFormat::Iso8601 => None,
+        TextFormat::Rfc2822 | TextFormat::Clf => return false,
+        // `%+` is ISO-8601 with a fraction and has no `f`
+        TextFormat::Strftime(pattern) if !pattern.contains('f') && !pattern.contains("%+") => return false,
+        TextFormat::Strftime(pattern) => Some(pattern),
     };
-    has_fraction && text.match_indices('.').any(|(at, _)| text.as_bytes()[at + 1..].iter().take_while(|b| b.is_ascii_digit()).count() > 9)
+    let read = |pattern: &str, text: &str| (parse_pattern(pattern, text).ok(), NaiveTime::parse_from_str(text, pattern).ok());
+    text.match_indices('.').any(|(at, _)| {
+        let digits = text.as_bytes()[at + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+        digits > 9
+            && pattern.is_none_or(|pattern| {
+                let with = |digit: &str| [&text[..at + 10], &digit.repeat(digits - 9), &text[at + 1 + digits..]].concat();
+                let whole = read(pattern, text);
+                whole != (None, None) && whole == read(pattern, &with("0")) && whole == read(pattern, &with("1"))
+            })
+    })
 }
 
 /// Parses `text` as a value of the date/time column type `ty` using the column's `spec`.
@@ -199,7 +263,9 @@ pub fn parse(ty: ColumnType, spec: &str, text: &str) -> Result<OwnedValue> {
                 if nanos % unit != 0 {
                     return Err(fail("finer than the precision of the column"));
                 }
-                exact(secs.checked_mul(NANOS_PER_SEC / unit).and_then(|v| v.checked_add(nanos / unit)))
+                // in 128 bits: `secs` is rounded down, so for the first second of an i64 of nanoseconds the product alone
+                // is below the range and the count is not
+                exact(i64::try_from(i128::from(secs) * i128::from(NANOS_PER_SEC / unit) + i128::from(nanos / unit)).ok())
             };
             Ok(match ty {
                 ColumnType::TimestampSec => OwnedValue::TimestampSec(unit_count(NANOS_PER_SEC)?),
@@ -233,7 +299,10 @@ fn format_instant(format: &TextFormat, dt: &DateTime<FixedOffset>, utc: bool, di
         TextFormat::Rfc2822 if !(0..=9999).contains(&dt.year()) => return Err(fail("the year cannot be written in RFC 2822")),
         TextFormat::Rfc2822 => dt.to_rfc2822(),
         TextFormat::Clf => write_with(dt.format(CLF))?,
-        TextFormat::Strftime(pattern) => write_with(dt.format(pattern))?,
+        TextFormat::Strftime(pattern) => match format_negative_epoch(pattern, dt) {
+            Some(text) => text,
+            None => write_with(dt.format(pattern))?,
+        },
     })
 }
 
@@ -245,6 +314,8 @@ pub fn format(ty: ColumnType, spec: &str, value: &OwnedValue) -> Result<String> 
         let (secs, nanos) = split(count, per_second);
         let offset = FixedOffset::east_opt(i32::from(offset_minutes) * 60).ok_or_else(out_of_range)?;
         let dt = offset.timestamp_opt(secs, nanos).single().ok_or_else(out_of_range)?;
+        // chrono checks the instant and panics when it writes a local time outside its range
+        dt.naive_utc().checked_add_offset(offset).ok_or_else(out_of_range)?;
         format_instant(&format, &dt, utc, digits)
     };
     match (ty, value) {
@@ -296,6 +367,83 @@ mod tests {
 
     // 2026-11-21T10:15:30Z
     const SECS: i64 = 1_795_256_130;
+
+    /// The first second of an i64 of nanoseconds: whole seconds rounded down times 10^9 is below the range, the count
+    /// is not.
+    #[test]
+    fn the_first_second_of_the_nanosecond_range_parses() {
+        for nanos in [i64::MIN, i64::MIN + 1, i64::MIN + 854_775_807, i64::MIN + 854_775_808, i64::MAX] {
+            let value = OwnedValue::TimestampNs(nanos);
+            let text = format(ColumnType::TimestampNs, "", &value).unwrap();
+            assert_eq!(parse(ColumnType::TimestampNs, "", &text).map_err(|e| e.to_string()), Ok(value), "{text}");
+        }
+        assert_eq!(reason(parse(ColumnType::TimestampNs, "", "1677-09-21T00:12:43.145224191Z")), "outside the range of the column");
+    }
+
+    /// A literal point before fields of digits is not a fraction, also in a pattern that has one elsewhere (or only
+    /// the letter); a fraction of more than nine digits still is refused.
+    #[test]
+    fn a_literal_dot_before_digits_is_not_a_fraction_when_the_pattern_has_an_f() {
+        for (ty, spec, value) in [
+            (ColumnType::TimestampMs, "strftime:%Y.%m%d%H%M%S%.3f", OwnedValue::TimestampMs(SECS * 1000 + 123)),
+            (ColumnType::TimestampSec, "strftime:ref.%Y%m%d%H%M%S", OwnedValue::TimestampSec(SECS)),
+            (ColumnType::TimeOfDay, "strftime:of.%H%M%S%f", OwnedValue::TimeOfDay(36_930_000_000_123)),
+            // a whole minute: the fields of digits end in zeros
+            (ColumnType::TimestampMs, "strftime:%Y.%m%d%H%M%S%.3f", OwnedValue::TimestampMs((SECS - 30) * 1000 + 123)),
+            (ColumnType::TimestampNs, "strftime:%Y.%m%d%H%M%S%.f", OwnedValue::TimestampNs(0)),
+            (ColumnType::TimestampSec, "strftime:ref.%Y%m%d%H%M%S", OwnedValue::TimestampSec(0)),
+            (ColumnType::TimeOfDay, "strftime:of.%H%M%S%f", OwnedValue::TimeOfDay(0)),
+        ] {
+            let text = format(ty, spec, &value).unwrap();
+            assert_eq!(parse(ty, spec, &text).map_err(|e| e.to_string()), Ok(value), "{spec}: {text}");
+        }
+        for (ty, spec, text) in [
+            (ColumnType::TimestampNs, "strftime:%Y.%m%d%H%M%S%.f", "2026.1121101530.0000000001"),
+            (ColumnType::TimestampNs, "strftime:%s%.f", "1795256130.1234567891"),
+            (ColumnType::TimestampNs, "strftime:%s%.f", "-5.1234567891"),
+            (ColumnType::TimeOfDay, "strftime:%H:%M:%S%.f", "10:15:30.0000000000"),
+            (ColumnType::TimestampNs, "strftime:%+", "2026-11-21T10:15:30.1234567891+00:00"),
+        ] {
+            assert_eq!(reason(parse(ty, spec, text)), "finer than a nanosecond", "{spec}: {text}");
+        }
+    }
+
+    /// A count of seconds with a fraction, before 1970: chrono writes `-1.999` for a millisecond before it and reads no
+    /// negative count.
+    #[test]
+    fn seconds_since_1970_with_a_fraction_round_trip_before_1970() {
+        for (millis, text) in [(-1i64, "-0.001"), (-1500, "-1.500"), (-86_400_000, "-86400.000"), (-999, "-0.999"), (1500, "1.500")] {
+            let value = OwnedValue::TimestampMs(millis);
+            assert_eq!(format(ColumnType::TimestampMs, "strftime:%s%.3f", &value).unwrap(), text);
+            assert_eq!(parse(ColumnType::TimestampMs, "strftime:%s%.3f", text).map_err(|e| e.to_string()), Ok(value), "{text}");
+        }
+        for (nanos, text) in [(-1i64, "-0.000000001"), (-1_500_000_000, "-1.500"), (-2_000_001_000, "-2.000001"), (-3_000_000_000, "-3")] {
+            let value = OwnedValue::TimestampNs(nanos);
+            assert_eq!(format(ColumnType::TimestampNs, "strftime:%s%.f", &value).unwrap(), text);
+            assert_eq!(parse(ColumnType::TimestampNs, "strftime:%s%.f", text).map_err(|e| e.to_string()), Ok(value), "{text}");
+        }
+        assert_eq!(ts(ColumnType::TimestampNs, "strftime:%s%.9f", "-1.5"), OwnedValue::TimestampNs(-1_500_000_000));
+        for text in ["-", "-.5", "-1.", "-1.5x", "--1.5", "-1.5.5"] {
+            assert!(parse(ColumnType::TimestampNs, "strftime:%s%.f", text).is_err(), "{text}");
+        }
+        assert!(parse(ColumnType::TimestampSec, "strftime:%s", "-1.0").is_err());
+        // a sign that `%s` alone always read
+        for (text, secs) in [("5", 5), ("-5", -5), ("+5", 5), ("+0", 0), ("-0", 0)] {
+            assert_eq!(ts(ColumnType::TimestampSec, "strftime:%s", text), OwnedValue::TimestampSec(secs), "{text}");
+        }
+        assert_eq!(ts(ColumnType::TimestampMs, "strftime:%s%.f", "+1.5"), OwnedValue::TimestampMs(1500));
+        assert_eq!(reason(parse(ColumnType::TimestampSec, "strftime:%s%.f", "-1.5")), "finer than the precision of the column");
+    }
+
+    /// A zoned timestamp whose instant chrono holds and whose local time it does not: an error, where chrono panics.
+    #[test]
+    fn a_local_time_past_the_range_of_chrono_is_an_error() {
+        let value = OwnedValue::TimestampTz { millis: 8_210_266_876_799_000, offset_minutes: 1 };
+        for spec in ["", "builtin:clf", "strftime:%Y-%m-%d %H:%M:%S %z"] {
+            let text = format(ColumnType::TimestampTz, spec, &value);
+            assert!(matches!(text, Err(Error::DateParse { .. })), "{spec}: {text:?}");
+        }
+    }
 
     #[test]
     fn strftime_s_round_trips_a_pre_epoch_timestamp() {
