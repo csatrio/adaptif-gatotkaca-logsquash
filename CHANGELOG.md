@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-25
+
 Pending files get checksums (`DESIGN.md` decision 211). **0.8.1 and older refuse a folder that is not sealed once this
 version has opened it for writing** (`Error::UnsupportedVersion` on its pending files); sealed folders and
 `PendingMode::Memory` are not affected. Folders of older versions open as they are.

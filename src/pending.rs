@@ -54,7 +54,7 @@ const RHEAP_LEN: usize = 2;
 const RHEAP_CHUNKS: usize = 3;
 const FIRST_PUSH: usize = 4;
 /// The words of the word store when the last row was published: the rows name no ordinal from this count on. 0 in a
-/// buffer that a writer before 0.8.2 wrote alone. It is in the page of the row count, so the two come back from a power
+/// buffer that a writer of 0.8.1 or older wrote alone. It is in the page of the row count, so the two come back from a power
 /// loss together, where the count of the words (the header of the epoch, another file) can come back older: recovery
 /// then knows that rows name words that were lost.
 const WORDS_NEEDED: usize = 5;
@@ -186,7 +186,7 @@ pub(crate) fn later_epoch_has_rows(dir: &Path, store_id: u128, after: u64) -> bo
 
 /// The store that the pending files of an epoch in a shared `pending_dir` belong to: the canonical path of its folder,
 /// from `<epoch>.own` (see [`Epoch::record_owner`]). `None` if the epoch has no such file: it is in the folder of its
-/// store, or a writer before 0.9 made it.
+/// store, or a writer of 0.8.1 or older made it.
 pub(crate) fn read_owner(dir: &Path, store_id: u128, number: u64) -> Option<String> {
     let owner = std::fs::read_to_string(dir.join(format!("{}.own", epoch_prefix(store_id, number)))).ok()?;
     // The file is not synced: after a power loss it can be empty or zeros. What is not an absolute path is no record.
