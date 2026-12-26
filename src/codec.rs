@@ -16,11 +16,53 @@ impl Compressor {
         zstd::bulk::Compressor::new(level).map(Self)
     }
 
+    /// A compressor for one large input of `len` bytes: an index file.
+    ///
+    /// Below level [`WIDE_FROM_LEVEL`], or up to [`WIDE_FROM`] bytes, it is [`Compressor::new`] and writes the same
+    /// bytes: there the tables zstd makes are small. Above, zstd sizes its two search tables by the input (85 MiB of
+    /// context at level 19 for 18 MiB, measured) and looks back as far as the window of its level (8 MiB at 19, 4 MiB
+    /// from 10 to 16). Here each table has at most 2^[`WIDE_TABLE_LOG`] entries (17 MiB of context at level 19,
+    /// 10 MiB at 12, whatever the input), and the window is the whole input, which costs a one-shot compression no
+    /// memory. Measured on index files of 1.5 to 17 MiB at levels 12 and 19: never slower (0.70 to 0.95 of the time),
+    /// the same size up to 3 MiB, 0.2% larger at 7 MiB, 15% smaller at 17 MiB, where the lists of a word and of its
+    /// folded form are farther apart than the window was (DESIGN.md decision 215). zstd's long-distance matcher was
+    /// tried with it: 1 to 3% smaller above 7 MiB, and 0.15 to 0.2 s slower at every size, which a commit of 20,000
+    /// rows shows. The frame is an ordinary one.
+    pub(crate) fn wide(level: i32, len: usize) -> std::io::Result<Self> {
+        use zstd::zstd_safe::CParameter;
+        let mut compressor = zstd::bulk::Compressor::new(level)?;
+        if level >= WIDE_FROM_LEVEL && len > WIDE_FROM {
+            let window = len.next_power_of_two().trailing_zeros().clamp(WIDE_TABLE_LOG, WIDE_WINDOW_LOG_MAX);
+            compressor.set_parameter(CParameter::WindowLog(window))?;
+            compressor.set_parameter(CParameter::ChainLog(WIDE_TABLE_LOG))?;
+            compressor.set_parameter(CParameter::HashLog(WIDE_TABLE_LOG))?;
+        }
+        Ok(Self(compressor))
+    }
+
+    /// Bytes of memory the zstd context holds now (its tables, sized by the largest input it has compressed).
+    #[cfg(test)]
+    pub(crate) fn context_bytes(&mut self) -> usize {
+        self.0.context_mut().sizeof()
+    }
+
     /// One frame holding `raw`: the bytes `zstd::bulk::compress(raw, level)` gives, whatever was compressed before.
     pub(crate) fn compress(&mut self, raw: &[u8]) -> std::io::Result<Vec<u8>> {
         self.0.compress(raw)
     }
 }
+
+/// The input size above which [`Compressor::wide`] sets its own search tables.
+pub(crate) const WIDE_FROM: usize = 1 << 20;
+/// log2 of the entries of each of the two search tables of [`Compressor::wide`] (4 bytes an entry: 8 MiB each). With
+/// 2^20 an index of 7 MiB was 0.8% larger at level 19 and 11% larger at level 12.
+const WIDE_TABLE_LOG: u32 = 21;
+/// The first level at which zstd's own tables for a large input are larger than those of [`Compressor::wide`] (zstd
+/// 1.5.7: level 9 has tables of 2^20 and 2^21 entries, 11 MiB of context; level 10, 2^21 and 2^22, 21 MiB; level
+/// 12, 40 MiB; level 19, 85 MiB). The levels below keep their own tables, their strategies and their bytes.
+const WIDE_FROM_LEVEL: i32 = 10;
+/// The largest window zstd takes on every platform (2^30; an index is at most [`MAX_INDEX_RAW_BYTES`], the same).
+const WIDE_WINDOW_LOG_MAX: u32 = 30;
 
 /// The largest value (a string as it is stored, or a blob with its length) that a row takes. A bigger one is refused when the
 /// row is pushed, so that no block of the row heap exceeds [`MAX_BLOCK_RAW_BYTES`]. Also the largest target size of a block.
@@ -198,6 +240,48 @@ mod tests {
                 assert_eq!(&backward.compress(raw).unwrap(), frame, "level {level}, {} bytes, reversed", raw.len());
             }
         }
+    }
+
+    /// A wide compressor holds two tables of 8 MiB whatever the input, where the plain one of a high level holds
+    /// tables sized by the input (85 MiB at level 19 for this one); its window is the whole input, so it finds a
+    /// repeat that is farther than the window of its level; and its frame is one every reader reads.
+    #[test]
+    #[cfg_attr(miri, ignore = "zstd is foreign code")]
+    fn a_wide_compressor_keeps_its_tables_small_and_its_window_whole() {
+        // 18 MiB as an index has them: a megabyte of numbers that do not compress (a directory of hashes), and far
+        // behind it the same megabyte again (the lists of a word and of its folded form), with text between
+        let mut seed = 11u64;
+        let noise: Vec<u8> = (0..1 << 20)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as u8
+            })
+            .collect();
+        let text = "request 17 from host-3 finished with status 200\n".repeat((16 << 20) / 48).into_bytes();
+        let raw = [noise.as_slice(), text.as_slice(), noise.as_slice()].concat();
+        let mut wide = Compressor::wide(19, raw.len()).unwrap();
+        let frame = wide.compress(&raw).unwrap();
+        assert!(wide.context_bytes() <= 20 << 20, "the wide context holds {} bytes", wide.context_bytes());
+        // the second megabyte of noise is 17 MiB after the first: a window of 8 MiB writes it out again
+        assert!(frame.len() < (1 << 20) + (1 << 19), "the far repeat was not found: {} bytes", frame.len());
+        assert!(decompress_exact(&frame, raw.len() as u64, MAX_INDEX_RAW_BYTES, "x").unwrap() == raw);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "zstd is foreign code")]
+    fn a_wide_compressor_of_a_small_input_or_a_low_level_is_the_plain_one() {
+        let text = "request 17 from host-3 finished with status 200\n".repeat(60_000).into_bytes();
+        assert!(text.len() > WIDE_FROM);
+        for (level, len) in
+            [(19, WIDE_FROM), (19, 4096), (WIDE_FROM_LEVEL - 1, text.len()), (3, text.len()), (0, text.len()), (-5, text.len())]
+        {
+            let raw = &text[..len];
+            let frame = Compressor::wide(level, len).unwrap().compress(raw).unwrap();
+            assert!(frame == zstd::bulk::compress(raw, level).unwrap(), "level {level}, {len} bytes");
+        }
+        // above both: its own frame, which reads back
+        let frame = Compressor::wide(WIDE_FROM_LEVEL, text.len()).unwrap().compress(&text).unwrap();
+        assert!(decompress_exact(&frame, text.len() as u64, MAX_INDEX_RAW_BYTES, "x").unwrap() == text);
     }
 
     #[test]

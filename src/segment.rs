@@ -418,20 +418,191 @@ pub(crate) struct Cells {
     heap: Box<[SnapshotOption<Vec<u8>>]>,
     /// The index of the segment when it is loaded on demand (see `SegmentReader::keep_index`).
     index: SnapshotOption<SegmentIndex>,
-    /// Bytes counted for what is in the cells since they were last emptied.
+    /// Bytes counted for the blocks in the cells since they were last emptied.
     bytes: AtomicUsize,
-    /// The tick of the store cache when something was last stored here: the smallest is emptied first.
-    filled: AtomicU64,
+    /// Bytes counted for `index` since it was last emptied. Counted apart from the blocks: when the blocks of the
+    /// segment pass its limit they go and the index stays (a query would load and decompress it again).
+    index_bytes: AtomicUsize,
+    /// The tick of the clock (`Sums::clock`) when the segment was last read or something was stored here: the smallest
+    /// is emptied first.
+    used: AtomicU64,
+    /// The sums these bytes are part of.
+    sums: Sums,
+}
+
+/// The sums the bytes of a segment are counted in: its store's, and the budget its store shares with others, if any.
+struct Sums {
+    store: Arc<Ledger>,
+    budget: Option<Arc<Ledger>>,
+}
+
+impl Sums {
+    fn each(&self) -> impl Iterator<Item = &Arc<Ledger>> {
+        std::iter::once(&self.store).chain(&self.budget)
+    }
+
+    /// The ledger whose tick orders the segments: the widest one, so that the segments of every store of a budget
+    /// compare.
+    fn clock(&self) -> &Ledger {
+        self.budget.as_ref().unwrap_or(&self.store)
+    }
+}
+
+impl Cells {
+    /// Takes `freed` bytes, which were counted for these cells, out of the sums.
+    fn uncount(&self, freed: usize) {
+        if freed > 0 {
+            for ledger in self.sums.each() {
+                ledger.total.fetch_sub(freed, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Empties every block cell and takes the bytes of the blocks out of the sums. The index stays.
+    fn empty_blocks(&self) {
+        // only the cells that hold something: emptying a cell costs more than looking at it
+        self.columns.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
+        self.heap.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
+        // Acquire, with the Release of `StoreCache::count`: the add to the sums of every count taken here happens
+        // before this subtraction, so a sum never wraps below zero (Relaxed allows the subtraction to come first on ARM)
+        self.uncount(self.bytes.swap(0, Ordering::Acquire));
+    }
+
+    /// Drops the index that was loaded on demand and takes its bytes out of the sums.
+    fn empty_index(&self) {
+        drop(self.index.take());
+        self.uncount(self.index_bytes.swap(0, Ordering::Acquire));
+    }
+
+    /// Empties every cell and takes its bytes out of the sums.
+    fn empty(&self) {
+        self.empty_blocks();
+        self.empty_index();
+    }
+
+    /// Bytes counted for what the cells keep.
+    fn kept(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed) + self.index_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Notes that the segment is being read, for the order in which segments are emptied: it is used after everything
+    /// that was stored until now. It writes only when the clock has moved since the last note, and the clock moves
+    /// only when a block is stored somewhere (a miss, which has just paid for a decode): reads that find everything
+    /// kept write nothing, so readers on many threads share no line of memory that changes (DESIGN.md decision 216).
+    /// The price is the order among the segments read between two stores, which is not kept: they are as recent as
+    /// each other, and as the next block stored.
+    fn touch(&self) {
+        let now = self.sums.clock().tick.load(Ordering::Relaxed) + 1;
+        if self.used.load(Ordering::Relaxed) != now {
+            self.used.store(now, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A sum of kept bytes with a limit, and the segments whose bytes it is the sum of: the cache of one store, or a
+/// budget that several stores share ([`CacheBudget`]). There is no lock (see [`StoreCache`]).
+pub(crate) struct Ledger {
+    /// `usize::MAX`: none.
+    limit: usize,
+    /// The sum of the counts of the members; never below it (a reader adds here first, and an emptying takes from
+    /// here exactly what it took from the cells' counts).
+    total: AtomicUsize,
+    /// Moves when a block is stored: the clock of `Cells::used`.
+    tick: AtomicU64,
+    /// The cells of the segment readers, to find the one to empty. Replaced with `rcu` when a reader is added, which
+    /// also drops the entries of readers that are gone (as `FilePool::readers`).
+    members: Snapshot<Vec<Weak<Cells>>>,
+}
+
+impl Ledger {
+    fn new(limit: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.unwrap_or(usize::MAX),
+            total: AtomicUsize::new(0),
+            tick: AtomicU64::new(0),
+            members: Snapshot::new(Vec::new()),
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    fn add(&self, cells: &Arc<Cells>) {
+        self.members.rcu(|members| {
+            let mut next: Vec<Weak<Cells>> = members.iter().filter(|m| m.strong_count() > 0).cloned().collect();
+            next.push(Arc::downgrade(cells));
+            Arc::new(next)
+        });
+    }
+
+    /// While the sum is above the limit: empties the member that was used longest ago, never `keep` (which the limit
+    /// of a segment bounds). It ends: every round empties a member that held something, or finds none and stops.
+    fn shrink(&self, keep: &Arc<Cells>) {
+        while self.total.load(Ordering::Relaxed) > self.limit {
+            let members = self.members.load();
+            let oldest = members
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|cells| !Arc::ptr_eq(cells, keep) && cells.kept() > 0)
+                .min_by_key(|cells| cells.used.load(Ordering::Relaxed));
+            match oldest {
+                Some(cells) => cells.empty(),
+                // only `keep` holds anything, or the counts run ahead of the cells for a moment
+                None => break,
+            }
+        }
+    }
+}
+
+/// A limit on the memory that the caches of several stores take together: give clones of one budget to the stores
+/// ([`StoreOptions::cache_budget`](crate::StoreOptions)), and what they keep of decoded blocks and of indexes loaded
+/// on demand stays under its bytes in sum. When the sum passes the limit, the segment that was read longest ago, of
+/// whichever store, loses what it keeps; a read that needs it again reads its file again. Each store still obeys its
+/// own limits (`cache_bytes` per segment, [`CacheOptions::store_bytes`](crate::CacheOptions) for the store).
+///
+/// A process with a store per day gives every day the same budget and so keeps what was read last, whatever day it
+/// is of, and no more than the budget, however many days are open. The limit is a target, as a store's own: see
+/// [`Store::cached_bytes`](crate::Store::cached_bytes). Not counted: the words of a store, indexes loaded at open
+/// ([`IndexCache::AtOpen`](crate::IndexCache)) and pending rows.
+///
+/// Cloning is cheap (a reference count), and the clones are one budget. Results never depend on it.
+#[derive(Clone)]
+pub struct CacheBudget(Arc<Ledger>);
+
+impl CacheBudget {
+    /// A budget of `bytes` bytes. A segment of a store that has it keeps at most that much (and at most `cache_bytes`).
+    pub fn new(bytes: usize) -> Self {
+        Self(Ledger::new(Some(bytes)))
+    }
+
+    /// The limit the budget was made with, in bytes.
+    pub fn limit_bytes(&self) -> usize {
+        self.0.limit
+    }
+
+    /// Bytes the stores of the budget keep now, together (see [`Store::cached_bytes`](crate::Store::cached_bytes) for
+    /// what is counted and how exact it is).
+    pub fn cached_bytes(&self) -> usize {
+        self.0.bytes()
+    }
+}
+
+impl std::fmt::Debug for CacheBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheBudget").field("limit_bytes", &self.limit_bytes()).field("cached_bytes", &self.cached_bytes()).finish()
+    }
 }
 
 /// The cache settings of a store and the sum of what its segment readers keep (DESIGN.md 16.7).
 ///
 /// There is no lock. A reader counts a block before it stores it; when the blocks of one segment would pass
-/// `segment_limit`, every cell of that segment is emptied (the policy of 0.2), and when the sum of all segments
-/// passes `store_limit`, whole segments are emptied, the one that was filled longest ago first. Whole segments,
-/// because the cells have no clock per block: one would put a write on every read of a kept block. `filled` is
-/// written only when a block is stored, which is a miss that has just paid for a decode. A segment that is read all
-/// the time and never refilled looks old, is emptied once, refills and is then the newest.
+/// `segment_limit`, every block cell of that segment is emptied (the policy of 0.2; an index loaded on demand stays
+/// while it fits beside the new block), and when the sum of all segments passes the limit of the store, or the sum
+/// of the stores of a [`CacheBudget`] its limit, whole segments are emptied, the one that was used longest ago first
+/// ([`Ledger::shrink`]). Whole segments, because the cells have no clock per block: one would put a write on every
+/// read of a kept block. `Cells::used` is written when a block is stored, which is a miss that has just paid for a
+/// decode, and by a read of the segment when the clock has moved since ([`Cells::touch`]).
 ///
 /// The limits are targets: threads that store and empty at the same moment can leave a block kept and not counted
 /// (one per thread and segment, until that segment is next emptied), and a block stored twice is counted twice.
@@ -439,29 +610,36 @@ pub(crate) struct StoreCache {
     /// Which kinds of block are kept.
     column_blocks: bool,
     row_heap_blocks: bool,
-    /// The limit of one segment: the bytes per segment, or the bytes of the store if that is less.
+    /// The limit of one segment: the bytes per segment, or the bytes of the store or of the budget if that is less.
     segment_limit: usize,
-    store_limit: Option<usize>,
-    /// The sum of `Cells::bytes` of the members; never below it (a reader adds here first, and an emptying takes from
-    /// here exactly what it took from the cells' count).
-    total: AtomicUsize,
-    tick: AtomicU64,
-    /// The cells of the segment readers, to find the one to empty. Replaced with `rcu` when a reader is added, which
-    /// also drops the entries of readers that are gone (as `FilePool::readers`).
-    members: Snapshot<Vec<Weak<Cells>>>,
+    /// The sum of the store, with its limit.
+    store: Arc<Ledger>,
+    /// The budget the store shares with others.
+    budget: Option<Arc<Ledger>>,
 }
 
 impl StoreCache {
     /// A cache that keeps the kinds of block asked for, at most `segment_bytes` per segment and `store_bytes` in all.
     pub(crate) fn new(segment_bytes: usize, store_bytes: Option<usize>, column_blocks: bool, row_heap_blocks: bool) -> Arc<Self> {
+        Self::with_budget(segment_bytes, store_bytes, None, column_blocks, row_heap_blocks)
+    }
+
+    /// [`StoreCache::new`], counted in `budget` as well when there is one.
+    pub(crate) fn with_budget(
+        segment_bytes: usize,
+        store_bytes: Option<usize>,
+        budget: Option<&CacheBudget>,
+        column_blocks: bool,
+        row_heap_blocks: bool,
+    ) -> Arc<Self> {
+        let budget = budget.map(|budget| Arc::clone(&budget.0));
+        let widest = budget.as_ref().map_or(usize::MAX, |budget| budget.limit);
         Arc::new(Self {
             column_blocks,
             row_heap_blocks,
-            segment_limit: segment_bytes.min(store_bytes.unwrap_or(usize::MAX)),
-            store_limit: store_bytes,
-            total: AtomicUsize::new(0),
-            tick: AtomicU64::new(0),
-            members: Snapshot::new(Vec::new()),
+            segment_limit: segment_bytes.min(store_bytes.unwrap_or(usize::MAX)).min(widest),
+            store: Ledger::new(store_bytes),
+            budget,
         })
     }
 
@@ -470,9 +648,9 @@ impl StoreCache {
         Self::new(bytes, None, true, true)
     }
 
-    /// Bytes counted for what the members keep now.
+    /// Bytes counted for what the segments of the store keep now.
     pub(crate) fn bytes(&self) -> usize {
-        self.total.load(Ordering::Relaxed)
+        self.store.bytes()
     }
 
     /// Empty cells for a reader with this many column and row-heap blocks, known to the cache.
@@ -482,59 +660,62 @@ impl StoreCache {
             heap: (0..heap).map(|_| SnapshotOption::empty()).collect(),
             index: SnapshotOption::empty(),
             bytes: AtomicUsize::new(0),
-            filled: AtomicU64::new(0),
+            index_bytes: AtomicUsize::new(0),
+            used: AtomicU64::new(0),
+            sums: Sums { store: Arc::clone(&self.store), budget: self.budget.clone() },
         });
-        self.members.rcu(|members| {
-            let mut next: Vec<Weak<Cells>> = members.iter().filter(|m| m.strong_count() > 0).cloned().collect();
-            next.push(Arc::downgrade(&cells));
-            Arc::new(next)
-        });
+        cells.sums.each().for_each(|ledger| ledger.add(&cells));
         cells
     }
 
-    /// Empties every cell of `cells` and takes its bytes out of the sum.
+    /// Empties every cell of `cells` and takes its bytes out of the sums.
+    #[cfg(test)]
     fn empty(&self, cells: &Cells) {
-        // only the cells that hold something: emptying a cell costs more than looking at it
-        cells.columns.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
-        cells.heap.iter().filter(|cell| cell.is_some()).for_each(|cell| drop(cell.take()));
-        drop(cells.index.take());
-        // Acquire, with the Release of `count`: the add to `total` of every count taken here happens before this
-        // subtraction, so `total` never wraps below zero (Relaxed allows the subtraction to come first on ARM)
-        let freed = cells.bytes.swap(0, Ordering::Acquire);
-        self.total.fetch_sub(freed, Ordering::Relaxed);
+        cells.empty();
     }
 
-    /// Counts `size` bytes for `cells`, emptying them first if they would pass the limit of a segment. The caller
-    /// then stores what it counted, and calls [`StoreCache::shrink`].
-    fn count(&self, cells: &Cells, size: usize) {
-        if cells.bytes.load(Ordering::Relaxed) + size > self.segment_limit {
-            self.empty(cells);
+    /// Adds `size` bytes, about to be stored in `cells`, to the sums, and then to `count` (the count of the blocks or
+    /// of the index of `cells`).
+    fn add(cells: &Cells, count: &AtomicUsize, size: usize) {
+        // the sums first: they must never be below the counts they are the sums of (an emptying in between would take
+        // from them what they have not got yet)
+        for ledger in cells.sums.each() {
+            ledger.total.fetch_add(size, Ordering::Relaxed);
         }
-        // the sum first: it must never be below the counts it is the sum of (an emptying in between would take from
-        // it what it has not got yet)
-        self.total.fetch_add(size, Ordering::Relaxed);
-        // Release: publishes the add to `total` above to the emptying that takes these bytes (see `empty`)
-        cells.bytes.fetch_add(size, Ordering::Release);
-        cells.filled.store(self.tick.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        // Release: publishes the adds above to the emptying that takes these bytes (see `Cells::empty_blocks`)
+        count.fetch_add(size, Ordering::Release);
+        cells.used.store(cells.sums.clock().tick.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
 
-    /// While the store holds more than its limit: empties the segment that was filled longest ago, never `keep`
-    /// (which the limit of a segment bounds).
-    fn shrink(&self, keep: &Arc<Cells>) {
-        let Some(limit) = self.store_limit else { return };
-        while self.total.load(Ordering::Relaxed) > limit {
-            let members = self.members.load();
-            let oldest = members
-                .iter()
-                .filter_map(Weak::upgrade)
-                .filter(|cells| !Arc::ptr_eq(cells, keep) && cells.bytes.load(Ordering::Relaxed) > 0)
-                .min_by_key(|cells| cells.filled.load(Ordering::Relaxed));
-            match oldest {
-                Some(cells) => self.empty(&cells),
-                // only `keep` holds anything, or the counts run ahead of the cells for a moment
-                None => break,
+    /// Counts `size` bytes of a block for `cells`, emptying their blocks first if the segment would pass its limit,
+    /// and the index with them if it does not fit beside the block. The caller then stores what it counted, and
+    /// calls [`StoreCache::shrink`].
+    fn count(&self, cells: &Cells, size: usize) {
+        let index = cells.index_bytes.load(Ordering::Relaxed);
+        if cells.bytes.load(Ordering::Relaxed) + index + size > self.segment_limit {
+            cells.empty_blocks();
+            if index + size > self.segment_limit {
+                cells.empty_index();
             }
         }
+        Self::add(cells, &cells.bytes, size);
+    }
+
+    /// Counts `size` bytes of an index loaded on demand for `cells` (it is at most the limit of a segment), in place
+    /// of the one they keep, emptying their blocks first if it does not fit beside them.
+    fn count_index(&self, cells: &Cells, size: usize) {
+        // two threads may load the index of one segment at once: the second replaces the first, and its count
+        cells.empty_index();
+        if cells.bytes.load(Ordering::Relaxed) + size > self.segment_limit {
+            cells.empty_blocks();
+        }
+        Self::add(cells, &cells.index_bytes, size);
+    }
+
+    /// While the store, or the budget it shares, holds more than its limit: empties the segment that was used
+    /// longest ago, never `keep`.
+    fn shrink(&self, keep: &Arc<Cells>) {
+        keep.sums.each().for_each(|ledger| ledger.shrink(keep));
     }
 }
 
@@ -613,8 +794,8 @@ pub(crate) struct SegmentReader<F: FsBase> {
 
 impl<F: FsBase> Drop for SegmentReader<F> {
     fn drop(&mut self) {
-        // the sum of the cache loses what this reader kept
-        self.cache.empty(&self.cells);
+        // the sums of the cache lose what this reader kept
+        self.cells.empty();
         // a pack file is closed by its `PackFile`, when the last reader of the store is gone
         if self.pack.is_none() {
             self.pool.close(&self.slot);
@@ -672,7 +853,7 @@ impl<F: FsBase> SegmentReader<F> {
     /// Makes the reader keep its blocks under `cache` (the cache of its store) and not under one of its own. For a
     /// reader that has kept nothing yet.
     pub(crate) fn with_cache(mut self, cache: &Arc<StoreCache>) -> Self {
-        self.cache.empty(&self.cells);
+        self.cells.empty();
         self.cells = cache.register(self.index.column_blocks.len(), self.index.heap_blocks.len());
         self.cache = Arc::clone(cache);
         self
@@ -742,6 +923,7 @@ impl<F: FsBase> SegmentReader<F> {
 
     /// The index of the segment that was loaded on demand and is still kept.
     pub(crate) fn kept_index(&self) -> Option<Arc<SegmentIndex>> {
+        self.cells.touch();
         self.cells.index.load()
     }
 
@@ -751,7 +933,9 @@ impl<F: FsBase> SegmentReader<F> {
     pub(crate) fn keep_index(&self, index: &Arc<SegmentIndex>) {
         let size = index.held_bytes();
         if size <= self.cache.segment_limit {
-            self.remember(&self.cells.index, Arc::clone(index), size);
+            self.cache.count_index(&self.cells, size);
+            self.cells.index.store_arc(Arc::clone(index));
+            self.cache.shrink(&self.cells);
         }
     }
 }
@@ -1353,6 +1537,7 @@ impl<F: FileSystem> SegmentReader<F> {
     /// Runs `read` on the rows of the segment. With a blocking file system that is all: `read` reads the blocks it
     /// needs as it goes. The asynchronous version of this function ([`SegmentReaderPinned`]) is where the two differ.
     pub(crate) fn with_blocks<R>(&self, prefetch: Prefetch, mut read: impl FnMut(&Memoized<'_, Self>) -> Result<R>) -> Result<R> {
+        self.cells.touch();
         read(&Memoized::new(self, prefetch))
     }
 }
@@ -1372,6 +1557,7 @@ pub(crate) trait SegmentReaderPinned<F: AsyncFileSystem> {
 
 impl<F: AsyncFileSystem> SegmentReaderPinned<F> for SegmentReader<F> {
     async fn with_blocks<R>(&self, prefetch: Prefetch, mut read: impl FnMut(&Pinned<'_, F>) -> Result<R>) -> Result<R> {
+        self.cells.touch();
         let mut pins = Pinned::new(self, prefetch);
         loop {
             #[cfg(test)]
@@ -1970,6 +2156,117 @@ mod tests {
         assert!(reader.kept_index().is_some_and(|kept| Arc::ptr_eq(&kept, &small)), "too large to keep: the kept one stays");
         (0..3).for_each(|at| _ = keep_block(&reader, at));
         assert!(reader.kept_index().is_none(), "emptied with the blocks of its segment");
+    }
+
+    /// An index of `bytes` bytes beside its header (12 bytes more are counted).
+    fn bare_index(bytes: usize) -> Arc<SegmentIndex> {
+        let mut file = b"LSQIDX01".to_vec();
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.resize(file.len() + bytes, 0);
+        Arc::new(SegmentIndex::from_vec(file).unwrap())
+    }
+
+    #[test]
+    fn an_index_loaded_on_demand_stays_when_the_blocks_of_its_segment_are_emptied() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(4));
+        // a segment keeps four blocks, or the index and two
+        let cache = StoreCache::new(4 * BARE_BLOCK, None, true, true);
+        let reader = bare_reader(&fs, &pool, 1, 6).with_cache(&cache);
+        let index = bare_index(2 * BARE_BLOCK - 12);
+        reader.keep_index(&index);
+        for at in 0..6 {
+            keep_block(&reader, at);
+            assert!(reader.kept_index().is_some_and(|kept| Arc::ptr_eq(&kept, &index)), "the index went with the blocks at block {at}");
+            assert!(cache.bytes() <= 4 * BARE_BLOCK && kept_columns(&reader) <= 2, "after block {at}");
+        }
+        // the same index kept again (two queries loaded it at once) is counted once
+        reader.keep_index(&index);
+        assert_eq!(cache.bytes(), 2 * BARE_BLOCK + kept_columns(&reader) * BARE_BLOCK);
+        drop(reader);
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn a_budget_bounds_the_stores_that_share_it_and_empties_the_segment_read_longest_ago() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(8));
+        // room for two segments of two blocks in the budget; no limit of their own in the two stores
+        let budget = CacheBudget::new(4 * BARE_BLOCK);
+        let caches = [0, 1].map(|_| StoreCache::with_budget(DEFAULT_CACHE_BYTES, None, Some(&budget), true, true));
+        let readers: Vec<_> = (0..4u8).map(|tag| bare_reader(&fs, &pool, tag, 2).with_cache(&caches[usize::from(tag) % 2])).collect();
+        let kept = |readers: &[SegmentReader<MemFs>]| readers.iter().map(kept_columns).collect::<Vec<_>>();
+        let fill = |reader: &SegmentReader<MemFs>| (0..2).for_each(|at| _ = keep_block(reader, at));
+        // a segment of each store: the budget is full
+        fill(&readers[0]);
+        fill(&readers[1]);
+        assert_eq!((kept(&readers), budget.cached_bytes()), (vec![2, 2, 0, 0], 4 * BARE_BLOCK));
+        assert_eq!((caches[0].bytes(), caches[1].bytes()), (2 * BARE_BLOCK, 2 * BARE_BLOCK));
+        // the first segment is read again (everything is kept: nothing is stored), then a third is filled: the second
+        // goes, which was read longest ago, though it was filled last and is of the other store
+        readers[0].with_blocks(Prefetch::Block, |rows| SegmentRows::cell(rows, 0, 0)).unwrap();
+        fill(&readers[2]);
+        assert_eq!((kept(&readers), budget.cached_bytes()), (vec![2, 0, 2, 0], 4 * BARE_BLOCK));
+        // the store of the segment that went has its bytes back too
+        assert_eq!((caches[0].bytes(), caches[1].bytes()), (4 * BARE_BLOCK, 0));
+        // without the read, the order is that of the filling
+        fill(&readers[3]);
+        assert_eq!((kept(&readers), budget.cached_bytes()), (vec![0, 0, 2, 2], 4 * BARE_BLOCK));
+        // a store that is closed gives the budget its bytes back
+        let mut readers = readers;
+        readers.retain(|reader| !Arc::ptr_eq(&reader.cache, &caches[0]));
+        assert_eq!((budget.cached_bytes(), caches[0].bytes(), caches[1].bytes()), (2 * BARE_BLOCK, 0, 2 * BARE_BLOCK));
+        drop(readers);
+        assert_eq!(budget.cached_bytes(), 0);
+        assert_eq!(format!("{budget:?}"), format!("CacheBudget {{ limit_bytes: {}, cached_bytes: 0 }}", 4 * BARE_BLOCK));
+    }
+
+    #[test]
+    fn a_store_obeys_its_own_limit_inside_a_budget_and_a_segment_the_budget() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(8));
+        let budget = CacheBudget::new(3 * BARE_BLOCK);
+        // the first store may keep one block, the second has no limit of its own: the budget is its limit per segment
+        let small = StoreCache::with_budget(DEFAULT_CACHE_BYTES, Some(BARE_BLOCK), Some(&budget), true, true);
+        let large = StoreCache::with_budget(DEFAULT_CACHE_BYTES, None, Some(&budget), true, true);
+        let (a, b) = (bare_reader(&fs, &pool, 1, 4).with_cache(&small), bare_reader(&fs, &pool, 2, 8).with_cache(&large));
+        for at in 0..4 {
+            keep_block(&a, at);
+            assert!(small.bytes() <= BARE_BLOCK, "after block {at}");
+        }
+        for at in 0..8 {
+            keep_block(&b, at);
+            assert!(large.bytes() <= 3 * BARE_BLOCK && budget.cached_bytes() <= 3 * BARE_BLOCK, "after block {at}");
+        }
+        assert_eq!(budget.cached_bytes(), small.bytes() + large.bytes());
+    }
+
+    #[test]
+    fn readers_of_two_stores_fill_one_budget_while_segments_are_emptied() {
+        let (fs, pool) = (MemFs::default(), FilePool::new(8));
+        // less than the four segments hold together, so the threads empty each other's segments all the time
+        let budget = CacheBudget::new(6 * BARE_BLOCK);
+        let caches = [0, 1].map(|_| StoreCache::with_budget(3 * BARE_BLOCK, Some(5 * BARE_BLOCK), Some(&budget), true, true));
+        let readers: Vec<_> = (0..4u8).map(|tag| bare_reader(&fs, &pool, tag, 4).with_cache(&caches[usize::from(tag) % 2])).collect();
+        let (threads, rounds) = if cfg!(miri) { (2, 12) } else { (4, 20_000) };
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let readers = &readers;
+                scope.spawn(move || {
+                    for round in 0..rounds {
+                        let reader = &readers[(thread + round) % 4];
+                        // a read of the segment, which notes its use, then a block of it
+                        reader.cells.touch();
+                        assert_block(&keep_block(reader, round % 4), round % 4);
+                    }
+                });
+            }
+            let readers = &readers;
+            scope.spawn(move || (0..rounds).for_each(|round| readers[round % 4].cells.empty()));
+        });
+        // every byte added to a sum was added to one segment, and taken out with it: in the stores and in the budget
+        let counted = |tags: [usize; 2]| tags.iter().map(|&tag| readers[tag].cells.kept()).sum::<usize>();
+        assert_eq!((caches[0].bytes(), caches[1].bytes()), (counted([0, 2]), counted([1, 3])));
+        assert_eq!(budget.cached_bytes(), caches[0].bytes() + caches[1].bytes());
+        drop(readers);
+        assert_eq!((budget.cached_bytes(), caches[0].bytes(), caches[1].bytes()), (0, 0, 0));
     }
 
     #[test]

@@ -48,6 +48,14 @@ pub(crate) fn fold_hash(word: &str) -> u64 {
     xxh3(caseless::default_case_fold_str(word).as_bytes(), 0)
 }
 
+/// Wraps a built index in the compressed file format.
+pub(crate) fn compress_index(raw: &[u8], level: i32) -> Result<Vec<u8>> {
+    let mut out = Vec::from(&MAGIC_COMPRESSED[..]);
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&crate::codec::Compressor::wide(level, raw.len())?.compress(raw)?);
+    Ok(out)
+}
+
 /// What an index needs to know about one distinct string entry.
 #[derive(Default)]
 struct EntryInfo {
@@ -56,36 +64,174 @@ struct EntryInfo {
     text_hash: u64,
 }
 
-fn encode_postings(rows: &[u32], out: &mut Vec<u8>) {
-    let mut previous = 0u32;
-    for (i, &row) in rows.iter().enumerate() {
-        varint::put(out, u64::from(if i == 0 { row } else { row - previous }));
-        previous = row;
+impl EntryInfo {
+    /// What a column asks of the entry at `cell`: the ordinals of its words, their fold hashes, the hash of its text.
+    fn of(src: &impl RowSource, cell: u64, want: Want, words: &Words, fold_of: &mut HashMap<u32, u64>) -> Result<Self> {
+        let mut info = Self::default();
+        src.with_entry(cell, |tail| {
+            if want.words || want.fold {
+                info.ordinals = symbols(tail)?.into_iter().filter_map(|s| if let Symbol::Word(o) = s { Some(o) } else { None }).collect();
+                info.ordinals.sort_unstable();
+                info.ordinals.dedup();
+                info.ordinals.shrink_to_fit();
+            }
+            if want.fold {
+                info.folds.reserve_exact(info.ordinals.len());
+                for &ordinal in &info.ordinals {
+                    let word = words.get(ordinal).ok_or_else(|| Error::Corrupt("unknown word ordinal"))?;
+                    info.folds.push(*fold_of.entry(ordinal).or_insert_with(|| fold_hash(word)));
+                }
+                info.folds.sort_unstable();
+                info.folds.dedup();
+            }
+            if want.equal {
+                let mut text = Vec::new();
+                decode_with(words, tail, &mut text)?;
+                info.text_hash = xxh3(&text, 0);
+            }
+            Ok(())
+        })?;
+        Ok(info)
+    }
+
+    /// Bytes the entry takes in the memo of [`build_index`], with its place in the map.
+    fn memo_bytes(&self) -> usize {
+        size_of::<Self>() + 16 + 4 * self.ordinals.capacity() + 8 * self.folds.capacity()
     }
 }
 
-/// Wraps a built index in the compressed file format.
-pub(crate) fn compress_index(raw: &[u8], level: i32) -> Result<Vec<u8>> {
-    let mut out = Vec::from(&MAGIC_COMPRESSED[..]);
-    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    out.extend_from_slice(&crate::codec::Compressor::new(level)?.compress(raw)?);
-    Ok(out)
+/// The term indexes a column gets.
+#[derive(Clone, Copy)]
+struct Want {
+    words: bool,
+    fold: bool,
+    equal: bool,
+}
+
+impl Want {
+    fn of(column: &crate::schema::Column) -> Self {
+        let (flags, is_string) = (column.flags, column.ty == ColumnType::String);
+        Self { words: flags.index_words && is_string, fold: flags.case_insensitive && is_string, equal: flags.index_equality }
+    }
+
+    fn tables(self) -> usize {
+        usize::from(self.words) + usize::from(self.fold) + usize::from(self.equal)
+    }
+}
+
+/// The most bytes of [`EntryInfo`] that [`build_index`] keeps for the entries of one column, so that an entry many
+/// rows share is read once. Only an entry that more than one row has is kept ([`repeated_cells`]): a column of long
+/// texts that differ keeps nothing, where it kept every text's word list, more than the index itself. Past the limit
+/// an entry that is not kept is read again for each of its rows; the index is the same (DESIGN.md decision 215).
+const MEMO_BYTES: usize = 8 << 20;
+
+/// A posting list while it is built: the rows come in ascending order, and each is kept as the delta varint the file
+/// holds, about a byte a row, not as a `u32` in a vector that doubles. A list of one row takes no allocation.
+#[derive(Default)]
+struct Postings {
+    first: u32,
+    last: u32,
+    count: u32,
+    /// The deltas of the rows after the first, as in the file.
+    more: Vec<u8>,
+}
+
+impl Postings {
+    fn push(&mut self, row: u32) {
+        if self.count == 0 {
+            self.first = row;
+        } else {
+            debug_assert!(row > self.last, "rows of a posting list ascend");
+            varint::put(&mut self.more, u64::from(row - self.last));
+        }
+        self.last = row;
+        self.count += 1;
+    }
+
+    /// Bytes of the list in the file.
+    fn encoded_len(&self) -> usize {
+        (64 - (u64::from(self.first) | 1).leading_zeros()).div_ceil(7) as usize + self.more.len()
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        varint::put(out, u64::from(self.first));
+        out.extend_from_slice(&self.more);
+    }
+}
+
+type Lists = BTreeMap<u64, Postings>;
+
+/// Appends one term index (its directory, then its posting lists) to the file `out` and its entry to `table`. The
+/// lists are freed as they are written.
+fn put_term(out: &mut Vec<u8>, table: &mut Writer, column: u32, kind: u8, lists: Lists) {
+    let postings_len: usize = lists.values().map(Postings::encoded_len).sum();
+    let directory_len = DIR_ENTRY * lists.len();
+    // exactly what the term takes: the file is as large as everything else the build holds, so it does not double
+    out.reserve_exact(directory_len + postings_len);
+    let dir_offset = out.len() as u64;
+    table.u32(column);
+    table.u8(kind);
+    table.u64(dir_offset);
+    table.u32(lists.len() as u32);
+    table.u64(dir_offset + directory_len as u64);
+    table.u64(postings_len as u64);
+    let mut at = 0u64;
+    for (key, list) in &lists {
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&at.to_le_bytes());
+        out.extend_from_slice(&list.count.to_le_bytes());
+        at += list.encoded_len() as u64;
+    }
+    for (_, list) in lists {
+        list.write(out);
+    }
+}
+
+/// The cells of `column` that more than one row has, ascending: the entries worth keeping once read. Texts that
+/// differ in every row give none.
+fn repeated_cells(src: &impl RowSource, column: usize) -> Result<Vec<u64>> {
+    let mut cells = Vec::with_capacity(src.row_count() as usize);
+    for row in 0..src.row_count() {
+        let (cell, null) = src.cell(row, column)?;
+        if !null {
+            cells.push(cell);
+        }
+    }
+    cells.sort_unstable();
+    let mut repeated: Vec<u64> = cells.windows(2).filter(|pair| pair[0] == pair[1]).map(|pair| pair[0]).collect();
+    repeated.dedup();
+    Ok(repeated)
 }
 
 /// Builds the index file of a segment from its rows, wherever they are (the buffer they are written from, or a written segment).
+///
+/// What it holds besides the file it returns is one column's lists at a time, as the bytes the file takes, 8 bytes a
+/// row to find the entries that repeat, and at most [`MEMO_BYTES`] of those (DESIGN.md decision 215): a commit of rows with long texts took six times the index
+/// in vectors of row numbers and of every text's words.
 pub(crate) fn build_index(src: &impl RowSource, schema: &Schema, words: &Words) -> Result<Vec<u8>> {
-    let mut tables: Vec<(u32, u8, BTreeMap<u64, Vec<u32>>)> = Vec::new();
+    build_index_within(src, schema, words, MEMO_BYTES)
+}
+
+/// [`build_index`] with a memo of at most `memo_limit` bytes for each column.
+fn build_index_within(src: &impl RowSource, schema: &Schema, words: &Words, memo_limit: usize) -> Result<Vec<u8>> {
+    let terms: usize = schema.columns().iter().map(|column| Want::of(column).tables()).sum();
+    let header_len = MAGIC.len() + 4 + TABLE_ENTRY * terms;
+    // the header is filled in at the end, when the table is known
+    let mut out = vec![0u8; header_len];
+    let mut table = Writer::new();
     let mut fold_of: HashMap<u32, u64> = HashMap::new();
     for (c, column) in schema.columns().iter().enumerate() {
-        let flags = column.flags;
-        let is_string = column.ty == ColumnType::String;
-        let (want_words, want_fold, want_equal) =
-            (flags.index_words && is_string, flags.case_insensitive && is_string, flags.index_equality);
-        if !(want_words || want_fold || want_equal) {
+        let want = Want::of(column);
+        if want.tables() == 0 {
             continue;
         }
-        let (mut word_lists, mut fold_lists, mut equal_lists) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::<u64, Vec<u32>>::new());
-        let mut entries: HashMap<u64, EntryInfo> = HashMap::new();
+        let is_string = column.ty == ColumnType::String;
+        let (mut word_lists, mut fold_lists, mut equal_lists) = (Lists::new(), Lists::new(), Lists::new());
+        let repeated = if is_string { repeated_cells(src, c)? } else { Vec::new() };
+        let mut memo: HashMap<u64, EntryInfo> = HashMap::new();
+        let mut memo_bytes = 0usize;
+        // the entry of the row at hand, when the memo does not keep it
+        let mut unkept = EntryInfo::default();
         for row in 0..src.row_count() as usize {
             let (cell, null) = src.cell(row as u64, c)?;
             if null {
@@ -95,83 +241,45 @@ pub(crate) fn build_index(src: &impl RowSource, schema: &Schema, words: &Words) 
                 equal_lists.entry(cell).or_default().push(row as u32);
                 continue;
             }
-            if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(cell) {
-                let mut info = EntryInfo::default();
-                src.with_entry(cell, |tail| {
-                    if want_words || want_fold {
-                        info.ordinals =
-                            symbols(tail)?.into_iter().filter_map(|s| if let Symbol::Word(o) = s { Some(o) } else { None }).collect();
-                        info.ordinals.sort_unstable();
-                        info.ordinals.dedup();
-                    }
-                    if !(want_fold || want_equal) {
-                        return Ok(());
-                    }
-                    if want_fold {
-                        for &ordinal in &info.ordinals {
-                            let word = words.get(ordinal).ok_or_else(|| Error::Corrupt("unknown word ordinal"))?;
-                            info.folds.push(*fold_of.entry(ordinal).or_insert_with(|| fold_hash(word)));
-                        }
-                        info.folds.sort_unstable();
-                        info.folds.dedup();
-                    }
-                    if want_equal {
-                        let mut text = Vec::new();
-                        decode_with(words, tail, &mut text)?;
-                        info.text_hash = xxh3(&text, 0);
-                    }
-                    Ok(())
-                })?;
-                slot.insert(info);
+            let kept = memo.contains_key(&cell) || {
+                let info = EntryInfo::of(src, cell, want, words, &mut fold_of)?;
+                let size = info.memo_bytes();
+                let fits = memo_bytes + size <= memo_limit && repeated.binary_search(&cell).is_ok();
+                if fits {
+                    memo_bytes += size;
+                    memo.insert(cell, info);
+                } else {
+                    unkept = info;
+                }
+                fits
+            };
+            let info = if kept { &memo[&cell] } else { &unkept };
+            if want.words {
+                info.ordinals.iter().for_each(|&o| word_lists.entry(u64::from(o)).or_default().push(row as u32));
             }
-            let info = &entries[&cell];
-            if want_words {
-                info.ordinals.iter().for_each(|&o| word_lists.entry(u64::from(o)).or_insert_with(Vec::new).push(row as u32));
+            if want.fold {
+                info.folds.iter().for_each(|&h| fold_lists.entry(h).or_default().push(row as u32));
             }
-            if want_fold {
-                info.folds.iter().for_each(|&h| fold_lists.entry(h).or_insert_with(Vec::new).push(row as u32));
-            }
-            if want_equal {
+            if want.equal {
                 equal_lists.entry(info.text_hash).or_default().push(row as u32);
             }
         }
-        if want_words {
-            tables.push((c as u32, KIND_WORD, word_lists));
+        drop(memo);
+        if want.words {
+            put_term(&mut out, &mut table, c as u32, KIND_WORD, word_lists);
         }
-        if want_fold {
-            tables.push((c as u32, KIND_FOLD, fold_lists));
+        if want.fold {
+            put_term(&mut out, &mut table, c as u32, KIND_FOLD, fold_lists);
         }
-        if want_equal {
-            tables.push((c as u32, KIND_EQUAL, equal_lists));
+        if want.equal {
+            put_term(&mut out, &mut table, c as u32, KIND_EQUAL, equal_lists);
         }
     }
-
-    let header_len = MAGIC.len() + 4 + TABLE_ENTRY * tables.len();
-    let mut body = Vec::new();
-    let mut table = Writer::new();
-    for (column, kind, lists) in &tables {
-        let (mut directory, mut postings) = (Writer::new(), Vec::new());
-        for (key, rows) in lists {
-            directory.u64(*key);
-            directory.u64(postings.len() as u64);
-            directory.u32(rows.len() as u32);
-            encode_postings(rows, &mut postings);
-        }
-        let dir_offset = (header_len + body.len()) as u64;
-        table.u32(*column);
-        table.u8(*kind);
-        table.u64(dir_offset);
-        table.u32(lists.len() as u32);
-        table.u64(dir_offset + directory.buf.len() as u64);
-        table.u64(postings.len() as u64);
-        body.extend_from_slice(&directory.buf);
-        body.extend_from_slice(&postings);
-    }
-    let mut out = Vec::with_capacity(header_len + body.len() + 8);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&(tables.len() as u32).to_le_bytes());
-    out.extend_from_slice(&table.buf);
-    out.extend_from_slice(&body);
+    debug_assert_eq!(table.buf.len(), TABLE_ENTRY * terms);
+    out[..MAGIC.len()].copy_from_slice(MAGIC);
+    out[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&(terms as u32).to_le_bytes());
+    out[MAGIC.len() + 4..header_len].copy_from_slice(&table.buf);
+    out.reserve_exact(8);
     let checksum = xxh3(&out, 0);
     out.extend_from_slice(&checksum.to_le_bytes());
     Ok(out)
@@ -461,6 +569,174 @@ mod tests {
 
     fn built(frame: &DataFrame, shared: &Arc<Words>) -> SegmentIndex {
         SegmentIndex::from_vec(frame.with_inner(|i| build_index(&BufferSource::all(i), frame.schema(), shared)).unwrap()).unwrap()
+    }
+
+    fn encode_postings(rows: &[u32], out: &mut Vec<u8>) {
+        let mut previous = 0u32;
+        for (i, &row) in rows.iter().enumerate() {
+            varint::put(out, u64::from(if i == 0 { row } else { row - previous }));
+            previous = row;
+        }
+    }
+
+    /// The builder of the index until 0.9.0, kept as what the files are compared with: a vector of row numbers for each
+    /// key, and the words of every distinct entry of a column, all held until the file is put together.
+    fn first_builder(src: &impl RowSource, schema: &Schema, words: &Words) -> Result<Vec<u8>> {
+        let mut tables: Vec<(u32, u8, BTreeMap<u64, Vec<u32>>)> = Vec::new();
+        let mut fold_of: HashMap<u32, u64> = HashMap::new();
+        for (c, column) in schema.columns().iter().enumerate() {
+            let flags = column.flags;
+            let is_string = column.ty == ColumnType::String;
+            let (want_words, want_fold, want_equal) =
+                (flags.index_words && is_string, flags.case_insensitive && is_string, flags.index_equality);
+            if !(want_words || want_fold || want_equal) {
+                continue;
+            }
+            let (mut word_lists, mut fold_lists, mut equal_lists) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::<u64, Vec<u32>>::new());
+            let mut entries: HashMap<u64, EntryInfo> = HashMap::new();
+            for row in 0..src.row_count() as usize {
+                let (cell, null) = src.cell(row as u64, c)?;
+                if null {
+                    continue;
+                }
+                if !is_string {
+                    equal_lists.entry(cell).or_default().push(row as u32);
+                    continue;
+                }
+                if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(cell) {
+                    let mut info = EntryInfo::default();
+                    src.with_entry(cell, |tail| {
+                        if want_words || want_fold {
+                            info.ordinals =
+                                symbols(tail)?.into_iter().filter_map(|s| if let Symbol::Word(o) = s { Some(o) } else { None }).collect();
+                            info.ordinals.sort_unstable();
+                            info.ordinals.dedup();
+                        }
+                        if !(want_fold || want_equal) {
+                            return Ok(());
+                        }
+                        if want_fold {
+                            for &ordinal in &info.ordinals {
+                                let word = words.get(ordinal).ok_or_else(|| Error::Corrupt("unknown word ordinal"))?;
+                                info.folds.push(*fold_of.entry(ordinal).or_insert_with(|| fold_hash(word)));
+                            }
+                            info.folds.sort_unstable();
+                            info.folds.dedup();
+                        }
+                        if want_equal {
+                            let mut text = Vec::new();
+                            decode_with(words, tail, &mut text)?;
+                            info.text_hash = xxh3(&text, 0);
+                        }
+                        Ok(())
+                    })?;
+                    slot.insert(info);
+                }
+                let info = &entries[&cell];
+                if want_words {
+                    info.ordinals.iter().for_each(|&o| word_lists.entry(u64::from(o)).or_insert_with(Vec::new).push(row as u32));
+                }
+                if want_fold {
+                    info.folds.iter().for_each(|&h| fold_lists.entry(h).or_insert_with(Vec::new).push(row as u32));
+                }
+                if want_equal {
+                    equal_lists.entry(info.text_hash).or_default().push(row as u32);
+                }
+            }
+            if want_words {
+                tables.push((c as u32, KIND_WORD, word_lists));
+            }
+            if want_fold {
+                tables.push((c as u32, KIND_FOLD, fold_lists));
+            }
+            if want_equal {
+                tables.push((c as u32, KIND_EQUAL, equal_lists));
+            }
+        }
+
+        let header_len = MAGIC.len() + 4 + TABLE_ENTRY * tables.len();
+        let mut body = Vec::new();
+        let mut table = Writer::new();
+        for (column, kind, lists) in &tables {
+            let (mut directory, mut postings) = (Writer::new(), Vec::new());
+            for (key, rows) in lists {
+                directory.u64(*key);
+                directory.u64(postings.len() as u64);
+                directory.u32(rows.len() as u32);
+                encode_postings(rows, &mut postings);
+            }
+            let dir_offset = (header_len + body.len()) as u64;
+            table.u32(*column);
+            table.u8(*kind);
+            table.u64(dir_offset);
+            table.u32(lists.len() as u32);
+            table.u64(dir_offset + directory.buf.len() as u64);
+            table.u64(postings.len() as u64);
+            body.extend_from_slice(&directory.buf);
+            body.extend_from_slice(&postings);
+        }
+        let mut out = Vec::with_capacity(header_len + body.len() + 8);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&(tables.len() as u32).to_le_bytes());
+        out.extend_from_slice(&table.buf);
+        out.extend_from_slice(&body);
+        let checksum = xxh3(&out, 0);
+        out.extend_from_slice(&checksum.to_le_bytes());
+        Ok(out)
+    }
+
+    /// The file is the one the first builder wrote, byte for byte, whatever the memo keeps: with room for every entry,
+    /// for a few, and for none (every entry is then read again for each of its rows).
+    #[test]
+    fn the_index_file_is_the_one_the_first_builder_wrote() {
+        let shared = shared();
+        let wide = Schema::new(vec![
+            Column::new("n", ColumnType::I64).index_equality(),
+            Column::new("msg", ColumnType::String).index_words().case_insensitive().index_equality(),
+            Column::new("plain", ColumnType::String),
+            Column::new("words", ColumnType::String).index_words(),
+            Column::new("fold", ColumnType::String).case_insensitive(),
+            Column::new("key", ColumnType::String).index_equality(),
+        ])
+        .unwrap();
+        let frame = DataFrame::new(wide, shared.clone());
+        for i in 0..400i64 {
+            // texts that repeat (the memo answers), texts that differ in every row, nulls, and a word in every row
+            let msg = format!("Error code {} in Module{} at step {}", i % 3, i % 4, if i % 2 == 0 { i } else { 0 });
+            let long = format!("row {i} token{} Mixed{} {}", i * 7, i % 11, "filler words here ".repeat((i % 5) as usize));
+            let key = format!("id-{}", i % 50);
+            let row = [
+                Value::I64(i % 5),
+                if i % 7 == 0 { Value::Null } else { Value::Str(&msg) },
+                Value::Str("x y z"),
+                Value::Str(&long),
+                if i % 3 == 0 { Value::Null } else { Value::Str(&long) },
+                Value::Str(&key),
+            ];
+            frame.push_row(&row).unwrap();
+        }
+        for frame in [&frame, &self::frame(&shared), &DataFrame::new(schema(), shared.clone())] {
+            let expected = frame.with_inner(|i| first_builder(&BufferSource::all(i), frame.schema(), &shared)).unwrap();
+            for memo_limit in [MEMO_BYTES, 600, 0] {
+                let built = frame.with_inner(|i| build_index_within(&BufferSource::all(i), frame.schema(), &shared, memo_limit)).unwrap();
+                assert!(built == expected, "a memo of {memo_limit} bytes: the file differs");
+                SegmentIndex::from_vec(built).unwrap().verify().unwrap();
+            }
+        }
+    }
+
+    /// The length a list states for the directory is the length it writes, for a first row of every size.
+    #[test]
+    fn a_posting_list_takes_the_bytes_it_says() {
+        for first in [0u32, 1, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152, 268_435_455, 268_435_456, u32::MAX - 300] {
+            let mut list = Postings::default();
+            let rows = [first, first + 1, first + 200, first + 300];
+            rows.iter().for_each(|&row| list.push(row));
+            let (mut written, mut expected) = (Vec::new(), Vec::new());
+            list.write(&mut written);
+            encode_postings(&rows, &mut expected);
+            assert_eq!((written.len(), &written, list.count), (list.encoded_len(), &expected, 4), "first row {first}");
+        }
     }
 
     /// The count of a list reads exactly up to the start of the next list (or the end of the section): a damaged count that

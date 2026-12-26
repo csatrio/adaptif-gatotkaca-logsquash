@@ -30,7 +30,7 @@ use crate::pending::{
 use crate::query::{self, BufferSource, Page, PageResult, Prepared, Query, RowSource, TextMatch};
 use crate::schema::{Column, ColumnFlags, Schema};
 use crate::segment::{
-    DEFAULT_MAX_OPEN_SEGMENTS, FilePool, PackFile, Prefetch, SegmentInput, SegmentReader, SegmentReaderAsync, SegmentReaderPinned,
+    CacheBudget, DEFAULT_MAX_OPEN_SEGMENTS, FilePool, PackFile, Prefetch, SegmentReader, SegmentReaderAsync, SegmentReaderPinned,
     SegmentRows, StoreCache, WriteOptions, encode_segment,
 };
 use crate::snapshot::{Snapshot, SnapshotOption};
@@ -77,8 +77,8 @@ pub enum PendingMode {
     Memory,
 }
 
-/// What a store keeps in memory to answer the next read faster ([`StoreOptions::cache`]). The default keeps what 0.4.0
-/// kept. Whatever is chosen, the results of reads and queries are the same: only memory and speed differ.
+/// What a store keeps in memory to answer the next read faster ([`StoreOptions::cache`]). Whatever is chosen, the
+/// results of reads and queries are the same: only memory and speed differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheOptions {
     /// Keep decoded column blocks (the cells of `block_rows` rows of one column: about 32 KiB each). Default true.
@@ -90,9 +90,11 @@ pub struct CacheOptions {
     /// When the index file of a segment is loaded (default [`IndexCache::AtOpen`]).
     pub indexes: IndexCache,
     /// Most bytes of kept blocks, and of indexes loaded on demand, in the whole store, beside `cache_bytes` per
-    /// segment. `None` (the default): no limit for the store, so a store of many segments keeps up to `cache_bytes`
-    /// for each. When the limit is passed, the blocks of whole segments are dropped, the segment that was filled
-    /// longest ago first. It is a target, not a hard bound: see [`Store::cached_bytes`].
+    /// segment. The default is 256 MiB ([`CacheOptions::DEFAULT_STORE_BYTES`]; until 0.9 it was `None`). `None`: no
+    /// limit for the store, so a store of many segments keeps up to `cache_bytes` for each: every segment that was
+    /// ever read, decompressed. When the limit is passed, what whole segments keep is dropped, the segment that was
+    /// read longest ago first. It is a target, not a hard bound: see [`Store::cached_bytes`]. For a limit over
+    /// several stores, see [`StoreOptions::cache_budget`].
     pub store_bytes: Option<usize>,
 }
 
@@ -111,11 +113,14 @@ pub enum IndexCache {
 
 impl Default for CacheOptions {
     fn default() -> Self {
-        Self { column_blocks: true, row_heap_blocks: true, indexes: IndexCache::AtOpen, store_bytes: None }
+        Self { column_blocks: true, row_heap_blocks: true, indexes: IndexCache::AtOpen, store_bytes: Some(Self::DEFAULT_STORE_BYTES) }
     }
 }
 
 impl CacheOptions {
+    /// The default of [`CacheOptions::store_bytes`]: 256 MiB, eight segments at the default `cache_bytes`.
+    pub const DEFAULT_STORE_BYTES: usize = 256 << 20;
+
     /// For a reader that should stay small: indexes on demand, and 64 MiB of blocks and indexes for the whole store.
     pub fn small() -> Self {
         Self { indexes: IndexCache::OnDemand, store_bytes: Some(64 << 20), ..Self::default() }
@@ -198,6 +203,9 @@ pub struct StoreOptions {
     /// What the store keeps in memory besides that limit per segment: which kinds of block, how much in the whole
     /// store, and when indexes are loaded (default: as 0.4.0).
     pub cache: CacheOptions,
+    /// A limit that this store's cache shares with the caches of other stores (default `None`: the store's own limits
+    /// only). Give clones of one [`CacheBudget`] to several stores, and together they keep at most its bytes.
+    pub cache_budget: Option<CacheBudget>,
     /// The layout of a folder made by [`Store::create`] (default [`StoreLayout::Files`]). Ignored when a folder is
     /// opened: [`Store::layout`] tells what it has.
     pub layout: StoreLayout,
@@ -238,6 +246,7 @@ impl Default for StoreOptions {
             heap_block_bytes: 1 << 20,
             cache_bytes: crate::segment::DEFAULT_CACHE_BYTES,
             cache: CacheOptions::default(),
+            cache_budget: None,
             layout: StoreLayout::Files,
             indexing: true,
             compress_indexes: true,
@@ -263,7 +272,7 @@ impl StoreOptions {
     /// The cache of a store with these options.
     fn store_cache(&self) -> Arc<StoreCache> {
         let cache = &self.cache;
-        StoreCache::new(self.cache_bytes, cache.store_bytes, cache.column_blocks, cache.row_heap_blocks)
+        StoreCache::with_budget(self.cache_bytes, cache.store_bytes, self.cache_budget.as_ref(), cache.column_blocks, cache.row_heap_blocks)
     }
 
     fn dataframe_options(&self) -> DataFrameOptions {
@@ -794,31 +803,28 @@ impl Pending {
         }
     }
 
-    /// The bytes of the segment file of every row, and of its index file when indexing is on. It does no I/O: the
-    /// commit writes them (see `Shared::write_segment_files`).
-    fn encode_segment(&self, schema: &Schema, words: &Arc<Words>, options: &StoreOptions) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    /// The bytes of the segment file of every row. It does no I/O: the commit writes them (see
+    /// `Shared::write_segment`). The index of the rows is [`Pending::encode_index`], made after these bytes are
+    /// written and freed: a commit holds one of the two at a time (DESIGN.md decision 215).
+    fn encode_rows(&self, options: &StoreOptions) -> Result<Vec<u8>> {
         let write_options = WriteOptions { block_rows: options.block_rows, zstd_level: options.zstd_level };
-        // Reading the words takes no lock, so inserts go on meanwhile (DESIGN.md 14.17).
-        fn encode<I: SegmentInput, S: RowSource>(
-            (input, source): (&I, &S),
-            write_options: WriteOptions,
-            schema: &Schema,
-            words: &Words,
-            options: &StoreOptions,
-        ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-            let segment = encode_segment(input, write_options)?;
-            let index = if options.indexing { Some(encode_index(options, schema, source, words)?) } else { None };
-            Ok((segment, index))
-        }
         match &self.buffer {
-            Buffer::Memory(frame) => {
-                frame.with_inner(|inner| encode((inner, &BufferSource::all(inner)), write_options, schema, words, options))
-            }
-            Buffer::Mapped(frame) => {
-                let source = frame.segment_source()?;
-                encode((&source, &source), write_options, schema, words, options)
-            }
+            Buffer::Memory(frame) => frame.with_inner(|inner| encode_segment(inner, write_options)),
+            Buffer::Mapped(frame) => encode_segment(&frame.segment_source()?, write_options),
         }
+    }
+
+    /// The bytes of the index file of every row, when indexing is on. It does no I/O.
+    fn encode_index(&self, schema: &Schema, words: &Arc<Words>, options: &StoreOptions) -> Result<Option<Vec<u8>>> {
+        if !options.indexing {
+            return Ok(None);
+        }
+        // Reading the words takes no lock, so inserts go on meanwhile (DESIGN.md 14.17).
+        match &self.buffer {
+            Buffer::Memory(frame) => frame.with_inner(|inner| encode_index(options, schema, &BufferSource::all(inner), words)),
+            Buffer::Mapped(frame) => encode_index(options, schema, &frame.segment_source()?, words),
+        }
+        .map(Some)
     }
 
     /// The index of the first `source.row_count()` rows, rebuilt when there are more rows than when it was built.
@@ -3451,9 +3457,9 @@ impl<F> Shared<F>, async trait SharedAsync {
                 continue;
             }
             // one segment and its index in memory at a time, as with files
-            let (segment, index) = committing.encode_segment(&frame.schema, &self.words, &self.options)?;
+            let segment = committing.encode_rows(&self.options)?;
             let segment = aw!(self.fs.append_part(&segments, &mut next.segments_bytes, segment))?;
-            let index = match index {
+            let index = match committing.encode_index(&frame.schema, &self.words, &self.options)? {
                 Some(index) => aw!(self.fs.append_part(&indexes, &mut next.indexes_bytes, index))?,
                 None => Part::NONE,
             };
@@ -3480,26 +3486,20 @@ impl<F> Shared<F>, async trait SharedAsync {
     /// Encodes the rows of `committing` as the segment `meta` of `frame`, writes its files and opens it; `start` is the
     /// number of its first row.
     fn write_segment(&self, frame: &Frame<F>, committing: &Pending, meta: &SegmentMeta, start: u64) -> Result<Segment<F>> {
-        let (segment, index) = committing.encode_segment(&frame.schema, &self.words, &self.options)?;
-        aw!(self.write_segment_files(&meta.file, segment, index))?;
-        aw!(self.fs.open_segment(&self.dir, meta, frame.schema.len(), start, &self.options, self.home()))
-    }
-
-    /// Writes the bytes of the segment `file` and of its index (`.seg` -> `.idx`) into the folder.
-    fn write_segment_files(&self, file: &str, segment: Vec<u8>, index: Option<Vec<u8>>) -> Result<()> {
         // Not `write_new_file`: a commit that failed may have left this file (a write that failed half way, or a
         // removal that failed), and its retry, under the same name, would fail with `AlreadyExists` until a reopen.
         // No manifest names the file yet, so nobody reads it.
-        aw!(self.fs.write_whole_file(&self.dir.join(file), segment))?;
-        if let Some(index) = index {
-            aw!(self.fs.write_file_atomically(&self.dir.join(index_file_name(file)), index))?;
+        let segment = committing.encode_rows(&self.options)?;
+        aw!(self.fs.write_whole_file(&self.dir.join(&meta.file), segment))?;
+        if let Some(index) = committing.encode_index(&frame.schema, &self.words, &self.options)? {
+            aw!(self.fs.write_file_atomically(&self.dir.join(index_file_name(&meta.file)), index))?;
         }
-        Ok(())
+        aw!(self.fs.open_segment(&self.dir, meta, frame.schema.len(), start, &self.options, self.home()))
     }
 
     /// Removes what a commit that failed wrote of the segment `file` and its index. A failure is not reported: the
     /// commit already returns its own error, files that were never written are the usual case, the retry of the
-    /// commit writes over what stays (`write_segment_files`), and the next open for writing removes it
+    /// commit writes over what stays (`write_segment`), and the next open for writing removes it
     /// (`Store::open_from`).
     fn remove_segment_files(&self, file: &str) {
         let _ = aw!(self.fs.remove_file(&self.dir.join(file)));
@@ -5763,6 +5763,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_default_cache_of_a_store_has_a_limit() {
+        assert_eq!(CacheOptions::default().store_bytes, Some(256 << 20));
+        assert_eq!(StoreOptions::default().cache.store_bytes, Some(CacheOptions::DEFAULT_STORE_BYTES));
+        assert!(StoreOptions::default().cache_budget.is_none(), "a budget is shared only when it is given");
+    }
+
+    both_stores! {
+        /// Stores that share a budget keep no more than it together, and read what a store of its own reads.
+        fn stores_of_one_budget_keep_no_more_than_it_together() {
+            let dirs = [sealed_search_folder(), sealed_search_folder(), sealed_search_folder()];
+            let on_demand = CacheOptions { indexes: IndexCache::OnDemand, store_bytes: None, ..CacheOptions::default() };
+            // what one store keeps when it has read everything, with no limit but that of a segment
+            let reference = Store::open_read_only(dirs[0].path(), StoreOptions { cache: on_demand, ..options() }).unwrap();
+            let expected = all_rows(&reference.frame("indexed").unwrap());
+            check_search(&reference.frame("indexed").unwrap(), "the reference");
+            let alone = reference.cached_bytes();
+            assert!(alone > 4096, "the folder is too small for this test: {alone}");
+            // a budget of that much for three such stores
+            let budget = CacheBudget::new(alone);
+            let shared = StoreOptions { cache: on_demand, cache_budget: Some(budget.clone()), ..options() };
+            let mut stores = Vec::new();
+            for dir in &dirs {
+                stores.push(run!(S::open_read_only(dir.path(), shared.clone())).unwrap());
+            }
+            for round in 0..2 {
+                for (at, store) in stores.iter().enumerate() {
+                    let frame = run!(store.frame("indexed")).unwrap();
+                    check_search(&frame, &format!("store {at}, round {round}"));
+                    assert_eq!(all_rows(&frame), expected, "store {at}, round {round}");
+                    let kept: usize = stores.iter().map(|store| store.cached_bytes()).sum();
+                    assert_eq!(budget.cached_bytes(), kept, "the budget counts what its stores count");
+                    assert!(kept <= alone, "store {at}, round {round}: {kept} bytes kept in a budget of {alone}");
+                }
+            }
+            assert!(budget.cached_bytes() > 0);
+            drop(stores);
+            assert_eq!(budget.cached_bytes(), 0, "closed stores give the budget back");
+        }
+    }
+
+    /// Readers of two stores and a writer that commits, in a budget of a few blocks: the segments empty each other all
+    /// the time, a commit adds segments meanwhile, and nobody waits for anybody (the cache has no lock). Every read
+    /// gives the right row, and at the end the budget holds what its stores hold.
+    #[test]
+    fn readers_and_a_committing_writer_share_a_small_budget() {
+        let sealed = sealed_search_folder();
+        let reference = Store::open_read_only(sealed.path(), options()).unwrap();
+        let expected = all_rows(&reference.frame("indexed").unwrap());
+        let budget = CacheBudget::new(2048);
+        let small = StoreOptions {
+            cache: CacheOptions { indexes: IndexCache::OnDemand, ..CacheOptions::default() },
+            cache_budget: Some(budget.clone()),
+            ..options()
+        };
+        let old = Store::open_read_only(sealed.path(), small.clone()).unwrap();
+        let old_frame = old.frame("indexed").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(dir.path(), small).unwrap();
+        let frame = store.create_frame("logs", schema()).unwrap();
+        const ROWS: u64 = 600;
+        let errors = Query::new().equals(1, Value::Str("ERROR"));
+        let matches = reference.frame("indexed").unwrap().count(&errors).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for id in 0..ROWS {
+                    push(&*frame, id);
+                    if id % 40 == 39 {
+                        store.commit().unwrap();
+                    }
+                }
+            });
+            for reader in 0..3u64 {
+                let (frame, old_frame, expected, errors) = (&frame, &old_frame, &expected, &errors);
+                scope.spawn(move || {
+                    let mut step = reader;
+                    while frame.len().unwrap() < ROWS {
+                        step += 7;
+                        let row = step % 300;
+                        assert_eq!(old_frame.row(row).unwrap(), expected[row as usize]);
+                        let len = frame.len().unwrap();
+                        if len > 0 {
+                            assert_eq!(frame.value(step % len, 0).unwrap(), OwnedValue::U64(step % len));
+                        }
+                        if step % 16 == 0 {
+                            assert_eq!(old_frame.count(errors).unwrap(), matches);
+                        }
+                    }
+                });
+            }
+        });
+        store.commit().unwrap();
+        assert_eq!(budget.cached_bytes(), store.cached_bytes() + old.cached_bytes());
+        // one more read of each, alone: the limit holds again once the threads are gone
+        old_frame.row(0).unwrap();
+        frame.row(0).unwrap();
+        assert!(budget.cached_bytes() <= 2048, "{} bytes kept in a budget of 2048", budget.cached_bytes());
+        drop((frame, store, old_frame, old));
+        assert_eq!(budget.cached_bytes(), 0);
     }
 
     #[test]

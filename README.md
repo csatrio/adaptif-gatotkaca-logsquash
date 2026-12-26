@@ -308,8 +308,8 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
   readable and `push_row` goes on meanwhile, and with `PendingMode::Mapped` no row is lost. A file call the dropped
   future had handed to the pool still runs, and a reopen at once can race it: a known limit. Futures of reads can be
   dropped at any time.
-- **An async scan is not bounded by `cache_bytes`.** A query keeps every block it reads of one segment in memory
-  while it evaluates that segment.
+- **An async scan is not bounded by `cache_bytes`**, nor by `store_bytes` or a `CacheBudget`. A query keeps every
+  block it reads of one segment in memory while it evaluates that segment.
 - A search is a cursor (`AsyncRowIds::next().await`), not an `Iterator`; so is `AsyncFrame::rows()`.
 - No `spawn_blocking` is needed around `AsyncStore` calls: the file calls already run on the pool. A blocking `Store` in
   `spawn_blocking` is the alternative when the memory of an async scan matters.
@@ -401,7 +401,8 @@ let options = StoreOptions {
 | `dictionary_bytes` | 64 MiB | Dictionary limit; `Error::DictionaryFull` or `HeapFull` means: seal and start a new folder. |
 | `dedup_entries` | 4,000,000 | Whole-string dedup map of the buffer, reset on commit. |
 | `cache_bytes` | 32 MiB | Decoded blocks each segment reader keeps. |
-| `cache` | as 0.4.0 | `CacheOptions`: which blocks are kept (`column_blocks`, `row_heap_blocks`), a limit for the whole store (`store_bytes`), and index files loaded at open or on demand (`indexes`). `CacheOptions::small()` is indexes on demand and 64 MiB for the store. Results never depend on it; `Store::cached_bytes()` tells what is held. |
+| `cache` | all blocks, 256 MiB a store, indexes at open | `CacheOptions`: which blocks are kept (`column_blocks`, `row_heap_blocks`), a limit for the whole store (`store_bytes`, 256 MiB since 0.10.0; `None` for no limit), and index files loaded at open or on demand (`indexes`). `CacheOptions::small()` is indexes on demand and 64 MiB for the store. Past a limit, the segment read longest ago loses what it keeps. Results never depend on it; `Store::cached_bytes()` tells what is held. |
+| `cache_budget` | `None` | A `CacheBudget` shared with other stores: clones of one budget, given to several stores, bound what they keep together (see [Many stores in one process](#many-stores-in-one-process)). |
 | `layout` | `Files` | `StoreLayout::Packed` keeps all segments in `segments.bin` and all indexes and the word table in `indexes.bin`: five files in the folder in place of two per dataframe and commit. Chosen when the folder is created; an open reads it from the folder (`Store::layout()`). The same data, sizes, speed and results. |
 | `indexing` | true | Write index files on commit. |
 | `compress_indexes` | true | zstd-compress index files; off means memory-mapped. |
@@ -426,6 +427,8 @@ builds `StoreOptions` with every field listed.
 | Fast ingest | `indexing: false`, `zstd_level: 3..9` (larger files), build indexes afterwards |
 | Few files in the folder | `layout: StoreLayout::Packed` at `create`: `manifest`, `lock`, `heap.bin`, `segments.bin`, `indexes.bin` however many commits (same data, speed and results; needs 0.5.0 or later to open; no conversion from or to the other layout; pending files are apart, see `pending_dir`) |
 | Less memory per reader | `cache: CacheOptions::small()` (index files loaded when a query needs them, 64 MiB of blocks and indexes for the whole store; a reader of 200 segments took 71 MiB in place of 517 MiB); or lower `cache_bytes` (32 MiB per segment by default) |
+| Many stores, one limit | `cache_budget: Some(budget.clone())` in each, from one `CacheBudget::new(bytes)` ([Many stores in one process](#many-stores-in-one-process)) |
+| A reader that reads more than 256 MiB of blocks at random | `cache: CacheOptions { store_bytes: None, ..CacheOptions::default() }` (no limit for the store, as before 0.10.0), or a larger `store_bytes`: every read that misses costs a block decode, about 1 ms |
 | A reader that opens fast | `cache: CacheOptions { indexes: IndexCache::OnDemand, ..CacheOptions::default() }` (the open reads no index file; a damaged one fails the query that needs it, not the open) |
 | Index files read with mmap | `compress_indexes: false` (bigger index files, no decompress on open) |
 | Pending rows off the disk | `pending_dir: Some("/dev/shm/logs".into())` (no disk writeback; pending rows lost on reboot; a copy of a folder does not take its original's pending rows) |
@@ -444,6 +447,7 @@ showed no useful gain. Details: DESIGN.md section 13.
 |---|---|---|
 | `mmap` | on | Memory-map uncompressed index files and the pending buffer (`memmap2`). Without it index files are read into memory and pending rows stay in memory (`PendingMode::Memory`). |
 | (none) | | `AsyncStore`, the file system traits and the ingest writer are always built: they need no feature and no async runtime. |
+| `bench-heavy` | off | Not for users: builds criterion for this repository's benchmarks (`just bench`). |
 | `json` | off | Optional `serde` and `serde_json` dependencies, reserved for JSON helpers; no effect on the API yet. |
 
 ## Recipes
@@ -526,6 +530,39 @@ for n in &page.rows { let row = logs.row(*n)?; /* render */ }
   Text is parsed with the column's `text_format`; set `column.text_format = "builtin:clf".into()` for nginx time stamps or
   `"strftime:%d/%b/%Y:%H:%M:%S %z"` for a custom pattern.
 
+### Many stores in one process
+
+A process that keeps a store per day (or per tenant) gives all of them one budget for their caches. Each store keeps
+what it reads, and when the budget is full the segment that was read longest ago, of whichever store, loses what it
+keeps. However many stores are open, their caches take at most the budget.
+
+```rust
+use adaptif_gatotkaca_logsquash::{CacheBudget, CacheOptions, IndexCache, Store, StoreOptions};
+
+let budget = CacheBudget::new(128 << 20); // 128 MiB for every store together
+let options = StoreOptions {
+    cache: CacheOptions { indexes: IndexCache::OnDemand, ..CacheOptions::default() },
+    cache_budget: Some(budget.clone()),
+    ..StoreOptions::default()
+};
+let today = Store::open(root.join("2026-12-26"), options.clone())?;
+let yesterday = Store::open_read_only(root.join("2026-12-25"), options.clone())?;
+// budget.cached_bytes() is what the two keep now; store.cached_bytes() what one of them keeps.
+```
+
+- The budget counts decoded blocks and indexes loaded on demand (`IndexCache::OnDemand`). With the default
+  `IndexCache::AtOpen` a store holds every compressed index file decompressed from its open on, outside every limit:
+  use `OnDemand` where memory matters.
+- Not counted, and held for as long as a store is open: its words (about 50 bytes a word), its open files (at most
+  `max_open_segments`, 64) and, while it is written, its pending rows. Close stores you no longer read to give those
+  back; the budget makes closing them for their caches unnecessary.
+- Each store still obeys `cache_bytes` (a segment) and `cache.store_bytes` (the store); a segment keeps at most the
+  budget.
+- A budget smaller than what is read at random makes reads slow, as any cache that is too small: each miss
+  decompresses a block (`examples/cache_budget.rs` measures it).
+- The same budget works for `AsyncStore` (it is part of `StoreOptions`). The cache has no lock: readers of one store
+  never wait for readers or a commit of another.
+
 ### Indexes later
 
 Write fast with `indexing: false`, then build indexes in the background:
@@ -577,7 +614,7 @@ Queries on the whole corpus, indexed versus a scan of the same data without inde
 Opening a store read-only takes 80–90 ms on the whole corpus. A single-character word such as `:` cannot use an
 index usefully and takes about 0.7 s.
 
-Micro-benchmarks (`cargo bench --bench store`, synthetic rows, warm cache, Apple Silicon; relative numbers; measured
+Micro-benchmarks (`just bench`, which is `cargo bench --features bench-heavy --bench store`, synthetic rows, warm cache, Apple Silicon; relative numbers; measured
 on 0.1 and unchanged in this table since; the same suite on 0.2.2 and 0.4.0 on Linux is in [DESIGN.md](DESIGN.md),
 section 16.13):
 
@@ -601,6 +638,36 @@ What was measured for 0.4.0 (each once, on Apple Silicon; details in [DESIGN.md]
 - One quick, noisy criterion run during development showed `push_row` 5 to 21% faster and two searches (phrase,
   equality) 2 to 16% slower than 0.2.2. The full run below does not confirm the slower searches.
 
+**0.10.0 against 0.9.0** (Linux x86_64, AMD Ryzen 5 7520U, 2026-12-26; the machine ran other work, so the figures
+are instructions, CPU time and memory, not wall-clock time; `DESIGN.md` decisions 215, 216 and 218). A commit of
+50,000 rows of 3 KB (`just bench-commit`):
+
+| `zstd_level` | | instructions | CPU time | peak of the Rust allocator | peak of anonymous memory | bytes on disk |
+|---|---|---|---|---|---|---|
+| 3 | 0.9.0 | 11.38 x 10^9 | 3.91 s | +342.5 MiB | +308 MiB | 59,675,210 |
+| 3 | 0.10.0 | 11.12 x 10^9 | 2.64 s | +53.2 MiB | +40 MiB | 59,675,210 |
+| 19 | 0.9.0 | 153.5 x 10^9 | 39.7 s | +333.5 MiB | +304 MiB | 51,591,257 |
+| 19 | 0.10.0 | 148.1 x 10^9 | 35.3 s | +44.2 MiB | +80 MiB | 50,425,149 |
+
+What is left is the segment file, which a commit holds whole while it writes it (48 MB here: the text is random
+words). The first search of pending rows, which builds their index: +291.4 MiB to +41.8 MiB. The peak resident set of
+`examples/commit_memory.rs`: 190.6 MB to 62.5 MB. A row read is 12,812 instructions before and 12,846 after; a sorted
+page and the scans have fewer.
+
+A row read of eight stores of 200,000 rows, opened together (`just bench-cache`; 278 MiB when every block is kept;
+nine reads of ten in the last tenth of each store; the third pass):
+
+| Limit | instructions a read | CPU time a read | blocks kept | anonymous memory |
+|---|---|---|---|---|
+| none (`store_bytes: None`, the default of 0.9.0) | 13,234 | 2.51 us | 278 MiB | 414 MiB |
+| the default (256 MiB a store) | 13,201 | 2.52 us | 278 MiB | 414 MiB |
+| one `CacheBudget` of 320 MiB | 12,662 | 2.38 us | 278 MiB | 414 MiB |
+| one `CacheBudget` of 128 MiB | 558,139 | 52.2 us | 127 MiB | 278 MiB |
+
+A limit that holds what is read costs nothing; one that does not costs a block decode for each read that misses, as any
+cache that is too small. Of the 278 MiB under the budget of 128 MiB, 133 MiB are the index files held from the open on
+(`IndexCache::AtOpen`, the default) and the words: `IndexCache::OnDemand` puts the indexes under the limit.
+
 **0.5.0 against 0.4.0** (Linux x86_64, AMD Ryzen 5 7520U, 2026-12-03; the full table and the method are in
 [DESIGN.md](DESIGN.md), section 16.13), time of 0.5.0 over 0.4.0: indexed word and equality searches 0.10 to 0.14
 (a word in 100,000 rows: 97 to 10.5 us), phrase and single-character scans 0.19 to 0.24 (59 to 12 ms), a sorted page
@@ -615,7 +682,7 @@ rounds of the criterion suite, three runs of the others; every figure is in [DES
   store with the memory pending buffer by 2 to 4%, and the search that combines a word, an equality and a range by 2
   to 3%. The other searches are 1 to 49% faster (equality 25 to 26%), hydration 17 to 18%.
 - The peak memory of a commit of 100,000 rows is the same: a peak resident set of 192,348 KiB against 194,856 KiB
-  (medians of three).
+  (medians of three). *0.10.0 brought it to 62.5 MB on another machine, where 0.9.0 took 190 MB (below).*
 - Reads beside a writer that pushes 20,000 rows per second (`examples/contention.rs`, one row per read): 1.37 times
   as many with 1 reader, 3.95 times as many with 8, where 0.2.2 reads fewer with 8 readers than with 4.
 
@@ -695,6 +762,20 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   that stays with `commit_if_due`.
 - Text types are validated: out-of-range numbers, bad dates and over-precise times are errors.
 
+## Upgrading from 0.9.0
+
+Folders need nothing. Two things differ in behaviour:
+
+- **A store's cache has a limit by default**: `CacheOptions::default().store_bytes` is `Some(256 MiB)`, it was `None`.
+  A reader that reads more than 256 MiB of decoded blocks at random, and relied on all of them staying in memory, sets
+  `store_bytes: None` (or a larger limit).
+- Code that builds `StoreOptions` with every field written out needs the new field `cache_budget` (or
+  `..StoreOptions::default()`).
+
+New, and opt-in: one `CacheBudget` for several stores ([Many stores in one process](#many-stores-in-one-process)).
+A commit takes far less memory with no change of yours; a compressed index file of more than 1 MiB written at
+`zstd_level` 10 or higher has other bytes than 0.9.0 wrote (every version reads them).
+
 ## Upgrading from 0.4.0
 
 Folders need nothing, and the defaults behave as before. Code that builds `StoreOptions` with every field written
@@ -763,7 +844,9 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 | No `dyn` in the code, `README.md` or `AGENTS.md` (decision 189) | `just no-dyn` |
 | Tests (with and without default features) | `just test` |
 | **Done gate: run before a change is called finished** | `just verify` |
-| Benchmarks | `cargo bench` (`-- --quick` for a fast pass) |
+| What a commit costs, by phase: instructions, CPU time, peak memory, bytes on disk (not part of the gate) | `just bench-commit [rows] [text bytes] [zstd level] [mapped\|memory]` |
+| What a limit on the cache costs in reads and saves in memory, by phase (not part of the gate) | `just bench-cache [days] [rows per day] [reads] [recent\|uniform] ["limits"]` |
+| The criterion suite; the only recipe that builds criterion (feature `bench-heavy`) | `just bench` (`just bench --quick` for a fast pass, `just bench 'read/'` for a group) |
 | Release the version in `Cargo.toml`: tags, pushes and publishes it (`just release --dry-run` changes nothing) | `just release` |
 | Type-check on the minimum Rust version (not part of the gate) | `cargo +1.88 check` |
 | The concurrent modules under Miri (nightly; not part of the gate): `gate`, `snapshot`, `segment`, `words`, `ingest` | `just miri` |
@@ -784,8 +867,10 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 - `src/ingest.rs`: `IngestWriter`, a thread that pushes the rows other threads send it.
 - `src/store/async_store.rs`: `AsyncStore` and `AsyncFrame`, the async face of `store.rs`.
 - `tests/loom_*.rs`: the loom models, one file per module. Built only with `--cfg gk_loom`; not published.
-- `examples/`: `quickstart.rs`, and the harnesses that measure size and speed on a corpus.
-- `benches/store.rs`: criterion benchmarks on synthetic logs.
+- `examples/`: `quickstart.rs`, and the harnesses that measure size and speed on a corpus. `commit_spike.rs` and
+  `cache_budget.rs` measure a commit and the cache phase by phase (`just bench-commit`, `just bench-cache`), with
+  `common/measure.rs`: instructions, CPU time and peak memory, without a benchmark crate.
+- `benches/store.rs`: criterion benchmarks on synthetic logs, built only with the feature `bench-heavy` (`just bench`).
 - `scratch/`: the local sample corpus, ignored by git. It is never committed.
 - `scripts/`: the source checks of `just check`, the time box of `just miri` and `just loom`, and
   `ab.sh`, which runs two builds of an example alternately to compare a figure.

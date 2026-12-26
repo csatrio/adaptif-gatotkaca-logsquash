@@ -6,7 +6,7 @@ Instructions for coding agents (and the rules this repository holds them to). Tw
 - **Section 4:** you change this repository.
 
 Facts for people (what the crate is, how to use it, its recipes, options, column types, benchmarks, the layout and the
-commands) are in [README.md](README.md). This guide describes 0.9.0.
+commands) are in [README.md](README.md). This guide describes 0.10.0.
 
 ## 1. Golden rules
 
@@ -65,6 +65,16 @@ commands) are in [README.md](README.md). This guide describes 0.9.0.
     whose store was dropped gets an `Error::Io` ("task was cancelled", or "the store was dropped" for a reader that
     follows a writer) from its reads, as it gets `ReadOnly` from `push_row`. The file calls wait in the pool's queue behind your own work: do not put long
     blocking work on a pool with fewer threads than both need.
+
+14. **Many stores in one process share one `CacheBudget`.** A store keeps decoded blocks for the next read: at most
+    `cache_bytes` (32 MiB) a segment and `cache.store_bytes` (256 MiB since 0.10.0) a store. With a store per day or
+    per tenant that is 256 MiB times the stores, so make one `CacheBudget::new(bytes)` and put a clone into every
+    store's `StoreOptions::cache_budget`: together they keep at most its bytes, the segment read longest ago going
+    first. Use `IndexCache::OnDemand` with it (indexes loaded at open are held outside every limit). Do not close and
+    reopen stores to shrink their caches; close a store you no longer read for its words and its files. A limit
+    smaller than what is read at random makes every miss a block decode (about 1 ms): size it for what is read.
+15. **A commit holds the segment it writes in memory**, whole, beside one index: at most the pending bytes
+    (`commit_policy.max_bytes`), usually a fraction of them. Lower `max_bytes` to make commits lighter.
 
 ## 2. Errors
 
@@ -182,6 +192,12 @@ The recipes are listed by `just --list`, and the table of what each one checks i
 uses. The recipes keep their output short on purpose (quiet flags, concise formats): read the failure, not the log. The
 gate runs on the host only.
 
+**The benchmarks are not part of the gate and are run by name**: `just bench-commit` and `just bench-cache` (the
+measuring examples: instructions, CPU time, peak memory and bytes on disk for each phase, `examples/common/measure.rs`)
+and `just bench` (criterion, the only recipe that builds it: it is behind the feature `bench-heavy`, decision 218). Do
+not add a benchmark crate as a dev-dependency: every `cargo test` would build it. On a machine that runs other work,
+compare two builds by instructions and memory, not by wall-clock time.
+
 **Every Miri group and every loom binary runs in a time box of 180 s** (`scripts/timebox.sh`), and is sized to end well
 inside it (`just miri` about 5 minutes in all, `just loom` under 1). A run that passes its box is killed and the
 recipe **fails** with "exceeded 180 s: a deadlock, a lost wake-up, or a scenario that is not sized for this checker":
@@ -239,7 +255,8 @@ silenced on one line carries a comment saying why.
 - Commit, tag, push and publish only when the user asks.
 - **Local only, no CI** (decision 123). Do not add CI configuration or plan any. Platform-specific behaviour is covered
   by tests that someone runs by hand on that platform.
-- **Benchmarks come from various computers, so measure your own baseline.** The numbers in `DESIGN.md`, `README.md`
+- **Benchmarks come from various computers, so measure your own baseline** (and by instructions when the machine is
+  in use, decision 218). The numbers in `DESIGN.md`, `README.md`
   and `docs/` were taken on different machines and are not comparable with this one. In a speed run, first measure
   the baseline (the code before your change) on the computer you are working on, then measure the change there, and
   compare those two. Never judge a change against an old figure from the documents. Say which machine the numbers

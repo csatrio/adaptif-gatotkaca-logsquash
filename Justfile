@@ -77,6 +77,33 @@ loom:
     done
     echo "loom: every model passed inside its box; $((SECONDS - start)) s in all"
 
+# The benchmarks. None is part of `verify`, of `test` or of a plain build: run them by name. The two measuring examples
+# need no benchmark crate (`examples/common/measure.rs`: perf counters, CPU time, a counting allocator); criterion is
+# built only by `bench`, behind the feature `bench-heavy` (DESIGN.md decision 218).
+#
+# What a commit costs, phase by phase (`examples/commit_spike.rs`): instructions, CPU time, peak memory, bytes on disk.
+# Arguments: [rows] [text bytes per row] [zstd level] [mapped|memory]; the defaults are 50,000 rows of 3 KB at level 19.
+bench-commit *args:
+    cargo run --release -q --example commit_spike -- {{args}}
+
+# What a limit on the cache costs in reads and saves in memory (`examples/cache_budget.rs`): the old default (no
+# limit), the default and a shared budget, each in a process of its own so that its memory is its own.
+# `just bench-cache 8 200000 100000 uniform "unbounded budget:256"` sets everything.
+bench-cache days="8" rows="200000" reads="100000" pattern="recent" limits="unbounded default budget:128":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --release -q --example cache_budget
+    for limit in {{limits}}; do
+        cargo run --release -q --example cache_budget -- {{days}} {{rows}} {{reads}} {{pattern}} "$limit"
+    done
+
+# The criterion suite (`benches/store.rs`), which is the only thing that builds criterion; linted first, since the
+# gate does not build it. Arguments go to criterion (`just bench --quick`, `just bench 'read/hydrate one'`).
+[positional-arguments]
+bench *args:
+    cargo clippy -q --features bench-heavy --bench store --message-format=short -- -D warnings
+    cargo bench --features bench-heavy --bench store -- "$@"
+
 # The release of the version in Cargo.toml, from the default branch: checks, tag, push, publish to crates.io
 # (`scripts/release.sh`). `just release --dry-run` runs every check and changes nothing. Only when the user asks.
 release *args:

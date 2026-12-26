@@ -69,6 +69,7 @@ pub use fs::{
 pub use ingest::{IngestOptions, IngestSender, IngestWriter};
 pub use query::{Filter, OrderBy, Page, PageResult, Query, TextMatch};
 pub use schema::{Column, ColumnFlags, Schema};
+pub use segment::CacheBudget;
 pub use splitter::{ColumnSplitter, DefaultSplitter, JsonEscapeSplitter, Splitter};
 pub use store::{
     AsyncFrame, AsyncFrameRows, AsyncRowIds, AsyncStore, AsyncStoreBuilder, CacheOptions, CommitPolicy, CommitTrigger, Frame, FrameRows,

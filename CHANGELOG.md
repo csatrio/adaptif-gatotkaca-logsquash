@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-26
+
+A commit takes a fraction of the memory it took, a store's cache has a limit by default, and several stores can share
+one limit (`DESIGN.md` decisions 215 to 217). Nothing on disk changed its format; every version reads what this one
+writes.
+
+### Added
+
+- `CacheBudget`: a limit on what the caches of several stores keep together. Make one (`CacheBudget::new(bytes)`), give
+  a clone to each store (`StoreOptions::cache_budget`), and the stores keep at most its bytes of decoded blocks and of
+  indexes loaded on demand in sum; when it is full, the segment that was read longest ago, of whichever store, loses
+  what it keeps. `CacheBudget::cached_bytes()` and `limit_bytes()` report it. A process with a store per day no longer
+  has to close stores to bound their caches.
+- `CacheOptions::DEFAULT_STORE_BYTES` (256 MiB).
+- Two benchmarks that need no benchmark crate and print, for each phase, the instructions and the CPU time of the
+  thread, the peak of the Rust allocator and of the process's anonymous memory, and the bytes on disk
+  (`examples/common/measure.rs`): `examples/commit_spike.rs` (`just bench-commit`: push, first search of pending rows,
+  commit) and `examples/cache_budget.rs` (`just bench-cache`: reads of a store per day with no limit, the default and
+  a shared budget). Neither runs in `cargo test` or `just verify`.
+
+### Changed
+
+- **`CacheOptions::store_bytes` is `Some(256 MiB)` by default; it was `None`.** A store kept up to `cache_bytes`
+  (32 MiB) for every segment it had ever read, so a long-lived reader ended with the store decompressed in memory.
+  Reads of a store whose kept blocks stay under 256 MiB cost what they cost (measured: 13,201 instructions and 2.52 us
+  of CPU a row read with the default, 13,234 and 2.51 us without a limit). A reader that reads more than that at
+  random pays a block decode for each read that misses; give it `store_bytes: None`, or a larger limit, for the old
+  behaviour.
+- **`StoreOptions` has a new field, `cache_budget`** (default `None`): code that writes every field out needs it, or
+  `..StoreOptions::default()`.
+- When a limit of the cache is passed, the segment that was **read** longest ago is emptied; it was the one **filled**
+  longest ago, so a segment that was read all the time looked old. Reads that find their blocks kept still write
+  nothing that other threads read (a row read: 12,812 instructions before, 12,846 after).
+- An index loaded on demand (`IndexCache::OnDemand`) stays when the blocks of its segment are emptied at
+  `cache_bytes`, while it fits beside a block; it was dropped with them, and the next query decompressed it again.
+- A compressed index file of more than 1 MiB written at `zstd_level` 10 or higher is compressed with search tables of
+  a fixed size and the whole file as the window: 17 MiB of memory in place of 85 MiB at level 19, in less time, and a
+  file that is smaller when the index is larger than the window of its level (an index of 17 MiB: 6.8 MB in place of
+  8.0 MB) and at most 0.2% larger below. It is an ordinary zstd frame.
+- **The criterion benchmarks need the feature `bench-heavy`**: `just bench`, or `cargo bench --features bench-heavy`.
+  criterion was a dev-dependency, built by every `cargo test`; it is an optional dependency now, and the feature is
+  for this repository's benchmarks only.
+
+### Fixed
+
+- **A commit of rows with long texts took six times its index in memory**: 342 MiB more for 50,000 rows of 3 KB whose
+  index file is 17 MiB, in steps as its vectors doubled; the same for the first search of pending rows after a push,
+  which builds their index. The build of an index now keeps each list as the bytes the file holds, keeps the words
+  only of texts that more than one row has, writes each column as it is done, and the commit writes the segment file
+  before it builds the index: 53 MiB for the same rows, which is the segment file itself (it is held whole while it is
+  written). The peak resident set of the commit of `examples/commit_memory.rs` (100,000 rows, the defaults) went from
+  190 MB to 62.5 MB. A commit takes fewer instructions and less CPU time (11.38 to 11.12 billion instructions and 3.9
+  to 2.6 s at level 3; 153.5 to 148.1 billion and 39.7 to 35.3 s at level 19), and segment files and the index files of
+  levels below 10 are byte for byte the same.
+
+
 ## [0.9.0] - 2026-12-25
 
 Pending files get checksums (`DESIGN.md` decision 211). **0.8.1 and older refuse a folder that is not sealed once this

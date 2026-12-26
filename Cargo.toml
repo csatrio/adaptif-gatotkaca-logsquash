@@ -1,6 +1,6 @@
 [package]
 name = "adaptif-gatotkaca-logsquash"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["PT Adaptif Sinergi Dinamis"]
@@ -26,6 +26,9 @@ fs4 = "1.1.0"
 memmap2 = { version = "0.9.12", optional = true }
 serde = { version = "1.0.230", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
+# Only for `benches/store.rs`, behind the feature `bench-heavy` (`just bench`): as a dev-dependency every `cargo test`
+# and every gate run built it and its tree (DESIGN.md decision 218).
+criterion = { version = "0.7.0", default-features = false, features = ["cargo_bench_support", "rayon"], optional = true }
 simdutf8 = "0.1.5"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zstd = "0.14.4"
@@ -43,7 +46,9 @@ winapi-util = "0.1.11"
 loom = "0.7"
 
 [dev-dependencies]
-criterion = { version = "0.7.0", default-features = false, features = ["cargo_bench_support", "rayon"] }
+# The counters of the measuring examples (`examples/common/measure.rs`: perf events, CPU time). Already in the tree
+# through `nix` and `memmap2`, so it adds nothing to a build.
+libc = "0.2"
 proptest = "1.11.0"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 tempfile = "3.27.0"
@@ -52,6 +57,8 @@ tempfile = "3.27.0"
 default = ["mmap"]
 mmap = ["dep:memmap2"]
 json = ["dep:serde", "dep:serde_json"]
+# Not for users of the crate: it builds criterion for this repository's own benchmarks (`just bench`).
+bench-heavy = ["dep:criterion"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(gk_loom)'] }
@@ -59,3 +66,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(gk_loom)'] }
 [[bench]]
 name = "store"
 harness = false
+required-features = ["bench-heavy"]
