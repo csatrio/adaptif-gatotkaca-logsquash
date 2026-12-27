@@ -32,8 +32,7 @@ In order; an item is removed when it is done.
 
 - **Run `just miri` and `just loom` on the final code.** Both passed before the last change to `src/codec.rs`
   (`Compressor::wide`), the examples and `Cargo.toml`; `src/segment.rs` is unchanged since, `just verify` passed on
-  the final code. Under load the `words` group ran 179 s of its 180 s box: a group that only runs out of time is rerun,
-  not counted as a failure of the change.
+  the final code.
 - **Check the MSRV (1.88)**: not re-checked after the change (`cargo +1.88 check --all-targets`, without
   `bench-heavy`).
 - **Read 0.9.0's folders with 0.10.0, and the other way round.** Segment files, and index files below zstd level 10,

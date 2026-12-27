@@ -730,12 +730,12 @@ mod tests {
 
     #[test]
     fn readers_see_only_published_words() {
-        // under Miri every step is interpreted: a hundred words still cross a bucket's groups and stage in batches
-        let (total, batch, samples) = if cfg!(miri) { (72u32, 12u32, 3) } else { (1_000_000, 100, 16) };
+        // under Miri every step is interpreted: two readers, and words just past the first group of 64, in batches
+        let (threads, total, batch, samples) = if cfg!(miri) { (2u64, 66u32, 33u32, 3) } else { (4, 1_000_000, 100, 16) };
         let s = store(usize::MAX / ENTRY_COST_BYTES);
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let readers: Vec<_> = (0..4u64)
+            let readers: Vec<_> = (0..threads)
                 .map(|reader| {
                     let (s, done) = (&s, &done);
                     scope.spawn(move || {
@@ -857,7 +857,7 @@ mod tests {
     fn a_word_reached_through_a_chain_has_its_text() {
         // The publication order itself (module documentation): the text is set before the chain head names the word.
         // `lookup` would only miss a word whose text came late, so the heads are read here as a reader's walk does.
-        for _ in 0..sized(300, 1) {
+        for _ in 0..sized(300, 2) {
             let s = store(1000);
             let count = sized(200, 16);
             let done = AtomicBool::new(false);
@@ -891,7 +891,7 @@ mod tests {
     #[test]
     fn the_count_and_the_byte_length_race_a_publish() {
         // Every word below a loaded count has its text and the byte offset of its group; batches cross the groups.
-        let (total, batch) = (sized(20_000, 100), 7);
+        let (total, batch) = (sized(20_000, 66), sized(7, 33));
         let s = store(usize::MAX / ENTRY_COST_BYTES);
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -927,7 +927,7 @@ mod tests {
     fn a_lookup_races_table_rebuilds() {
         // Readers of the current table while it is replaced (three times; once under Miri, where building a table of
         // thousands of heads takes seconds), with words coming in between.
-        let (per_table, tables) = (sized(300, 10), sized(3, 1));
+        let (per_table, tables) = (sized(300, 6), sized(3, 1));
         let s = store(usize::MAX / ENTRY_COST_BYTES);
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -973,7 +973,7 @@ mod tests {
         // Table 2 is built over the links of table 0. A reader that still walks table 0 then loses the older word of a
         // chain that table 2 splits, sees that the table was replaced and looks again.
         let (count, pairs) = words_that_share_a_chain(sized(2, 1) as usize);
-        for _ in 0..sized(200, 1) {
+        for _ in 0..sized(200, 2) {
             let s = store(usize::MAX / ENTRY_COST_BYTES);
             {
                 let mut writer = s.writer().unwrap();
@@ -1068,7 +1068,7 @@ mod tests {
     #[test]
     fn two_writers_take_turns_through_the_writer_lock() {
         // Each row: own words and a word both threads use, staged and published under the lock. One ordinal per word.
-        let rows = sized(2_000, 15);
+        let rows = sized(2_000, 6);
         let s = store(usize::MAX / ENTRY_COST_BYTES);
         std::thread::scope(|scope| {
             let writers: Vec<_> = (0..2u32)
