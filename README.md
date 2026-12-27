@@ -851,6 +851,8 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 | Type-check on the minimum Rust version (not part of the gate) | `cargo +1.88 check` |
 | The concurrent modules under Miri (nightly; not part of the gate): `gate`, `snapshot`, `segment`, `words`, `ingest` | `just miri` |
 | The loom models (not part of the gate): `gate`, `ingest` and the chain protocol of `words` | `just loom` |
+| 0.9.0 (from crates.io) and this tree read and continue each other's folders (not part of the gate) | `just compat-09` |
+| Any folder, opened read-only with this tree: `verify` and every row read; give it a copy, never a live folder | `just compat-check <dir>` |
 
 ### Layout
 
@@ -872,8 +874,9 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
   `common/measure.rs`: instructions, CPU time and peak memory, without a benchmark crate.
 - `benches/store.rs`: criterion benchmarks on synthetic logs, built only with the feature `bench-heavy` (`just bench`).
 - `scratch/`: the local sample corpus, ignored by git. It is never committed.
-- `scripts/`: the source checks of `just check`, the time box of `just miri` and `just loom`, and
-  `ab.sh`, which runs two builds of an example alternately to compare a figure.
+- `scripts/`: the source checks of `just check`, the time box of `just miri` and `just loom`,
+  `ab.sh`, which runs two builds of an example alternately to compare a figure, and `compat.sh` (`just compat-09`).
+- `compat/v09/`: `examples/compat_folder.rs` built against 0.9.0, a crate of its own; not published.
 - `docs/`: the document index and gotchas.
 - `Cargo.toml` `include`: what is published. Check a change to it, or a new top-level file, with `cargo package --list`.
 

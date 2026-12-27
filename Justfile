@@ -104,6 +104,16 @@ bench *args:
     cargo clippy -q --features bench-heavy --bench store --message-format=short -- -D warnings
     cargo bench --features bench-heavy --bench store -- "$@"
 
+# Not part of `verify`: it builds 0.9.0 from crates.io. Run before a release and when the bytes of a file may have
+# changed. The name has no dot because `just` allows none in a recipe's name.
+# 0.9.0 and this tree read and continue each other's folders (scripts/compat.sh).
+compat-09:
+    scripts/compat.sh cross
+
+# Opens any folder read-only with this tree, verifies it and reads every row. Give it a copy, never a live folder.
+compat-check dir:
+    scripts/compat.sh check {{quote(dir)}}
+
 # The release of the version in Cargo.toml, from the default branch: checks, tag, push, publish to crates.io
 # (`scripts/release.sh`). `just release --dry-run` runs every check and changes nothing. Only when the user asks.
 release *args:
