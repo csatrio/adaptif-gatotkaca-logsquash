@@ -7,13 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- A check that 0.9.0 and this version read and continue each other's folders, in both layouts
-  (`examples/compat_folder.rs`, `just compat-09`), and `just compat-check <dir>`, which opens any folder read-only,
-  verifies it and reads every row (`DESIGN.md` decision 219).
-
-## [0.10.0] - 2026-12-26
+## [0.10.0] - 2026-12-28
 
 A commit takes a fraction of the memory it took, a store's cache has a limit by default, and several stores can share
 one limit (`DESIGN.md` decisions 215 to 217). Nothing on disk changed its format; every version reads what this one
@@ -21,6 +15,9 @@ writes.
 
 ### Added
 
+- A check that 0.9.0 and this version read and continue each other's folders, in both layouts
+  (`examples/compat_folder.rs`, `just compat-09`), and `just compat-check <dir>`, which opens any folder read-only,
+  verifies it and reads every row (`DESIGN.md` decision 219).
 - `CacheBudget`: a limit on what the caches of several stores keep together. Make one (`CacheBudget::new(bytes)`), give
   a clone to each store (`StoreOptions::cache_budget`), and the stores keep at most its bytes of decoded blocks and of
   indexes loaded on demand in sum; when it is full, the segment that was read longest ago, of whichever store, loses

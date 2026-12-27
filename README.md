@@ -762,9 +762,33 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   that stays with `commit_if_due`.
 - Text types are validated: out-of-range numbers, bad dates and over-precise times are errors.
 
+## Compatibility of stores
+
+What a version does with a folder that another version wrote. A folder is *sealed* after `seal`; one that is not has
+pending files when it was written with `PendingMode::Mapped`, the default.
+
+| Folder written by | Opened by | Result |
+|---|---|---|
+| 0.9.0 | 0.10.0 | Reads and writes it, sealed or not, pending rows included. |
+| 0.10.0 | 0.9.0 | The same: rolling back from 0.10.0 needs nothing. |
+| 0.9.0 or 0.10.0 | 0.8.1 or older | Sealed, or written with `PendingMode::Memory`: opens, as far as its layout allows (below). Otherwise `Error::UnsupportedVersion`, for readers and writers. |
+| 0.5.0 or later, `StoreLayout::Packed` | 0.4.0 or older | `Error::UnsupportedVersion`. |
+| 0.2 or later, separate files | 0.2 or later | Opens, apart from the pending files of 0.9.0 and later (above). |
+| 0.1 | 0.2 or later | Opens; upgraded at the first writable open, after which 0.1 cannot read it. |
+
+The two rows between 0.9.0 and 0.10.0 are checked by `just compat-09`, in both layouts, with a sealed folder and with
+one that has pending rows, which the other version resumes, commits and hands back. It was last run on Linux x86_64
+on 2026-12-28; no other platform was run. A compressed index file of more than 1 MiB written at `zstd_level` 10 or
+higher has other bytes in 0.10.0, and 0.9.0 reads it (the check writes such files). The other rows are what each
+release states in [CHANGELOG.md](CHANGELOG.md); `just compat-09` does not check them. Details are in
+[Limits and semantics](#limits-and-semantics).
+
+To check a folder of your own with this version, run `just compat-check <dir>` on a copy of it: it opens the copy
+read-only, verifies it and reads every row.
+
 ## Upgrading from 0.9.0
 
-Folders need nothing. Two things differ in behaviour:
+Folders need nothing ([Compatibility of stores](#compatibility-of-stores)). Two things differ in behaviour:
 
 - **A store's cache has a limit by default**: `CacheOptions::default().store_bytes` is `Some(256 MiB)`, it was `None`.
   A reader that reads more than 256 MiB of decoded blocks at random, and relied on all of them staying in memory, sets
