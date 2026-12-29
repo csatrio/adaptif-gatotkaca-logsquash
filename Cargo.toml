@@ -18,7 +18,9 @@ include = ["src/**", "examples/**", "benches/**", "Cargo.toml", "/README.md", "A
 # The integration tests and the loom models live in a crate of their own (`logsquash-tests`), so that only it depends on
 # a concrete blocking executor (`adaptif-gatotkaca-threadpool`); this crate depends on the interface alone.
 members = ["logsquash-tests"]
-default-members = [".", "logsquash-tests"]
+# At the root `cargo publish` and `cargo package` act on this crate alone (`logsquash-tests` is not publishable);
+# `just verify` selects both members with `--workspace`.
+default-members = ["."]
 resolver = "3"
 
 [dependencies]
