@@ -25,7 +25,7 @@ pub mod dictionary;
 pub mod error;
 pub(crate) mod filebytes;
 pub mod fs;
-// The loom models (`tests/loom_gate.rs`, built with `--cfg gk_loom` only) reach the gate through this path. It is no
+// The loom models (`logsquash-tests/tests/loom_gate.rs`, built with `--cfg gk_loom` only) reach the gate through this path. It is no
 // part of the API.
 #[cfg(gk_loom)]
 #[doc(hidden)]
@@ -59,7 +59,7 @@ pub(crate) mod utf8;
 pub mod varint;
 pub mod words;
 
-pub use adaptif_gatotkaca_threadpool::GkThreadPool;
+pub use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
 pub use dataframe::{DataFrame, DataFrameOptions, Rows};
 pub use dictionary::{ENTRY_COST_BYTES, xxh3};
 pub use error::{Error, Result};

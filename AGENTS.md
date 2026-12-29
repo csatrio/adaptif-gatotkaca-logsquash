@@ -6,7 +6,7 @@ Instructions for coding agents (and the rules this repository holds them to). Tw
 - **Section 4:** you change this repository.
 
 Facts for people (what the crate is, how to use it, its recipes, options, column types, benchmarks, the layout and the
-commands) are in [README.md](README.md). This guide describes 0.10.0.
+commands) are in [README.md](README.md). This guide describes the crate in this tree (0.10.0 and the unreleased executor change).
 
 ## 1. Golden rules
 
@@ -55,16 +55,19 @@ commands) are in [README.md](README.md). This guide describes 0.10.0.
 12. **`push_row` is synchronous, also on an `AsyncFrame`.** It usually takes microseconds and can take milliseconds
     (a new chunk file of the pending buffer). With many producing tasks or threads, use the ingest writer (see
     [The ingest writer](README.md#the-ingest-writer)) instead of calling it from each.
-13. **The file calls of an `AsyncStore` run on a pool: a `StorePool`**, which is a `BlockingExecutor` of
-    `adaptif-gatotkaca-threadpool` that can be cloned (a `GkThreadPool` by default; any such type works, with nothing to implement beyond `BlockingExecutor`). To share a pool with the rest of the
-    program, keep a clone and give it to the store: `AsyncStore::builder().thread_pool(pool.clone()).create(..)`
-    (`open`, `open_read_only`, `build_indexes` too); `store.get_threadpool()` gives it back as the `BlockingExecutor`
-    interface (`is_my_pool()` is `false` on a clone: keep the owner, only it can shut a pool down). Without one (`AsyncStore::create(..)`, a builder
-    without `thread_pool`) the store makes a pool of its own, 2 threads, and holds its owner (`is_my_pool()` is `true`): that
-    pool ends with the store, so **keep the `AsyncStore` alive as long as you use its frames and cursors**, since a frame
-    whose store was dropped gets an `Error::Io` ("task was cancelled", or "the store was dropped" for a reader that
-    follows a writer) from its reads, as it gets `ReadOnly` from `push_row`. The file calls wait in the pool's queue behind your own work: do not put long
-    blocking work on a pool with fewer threads than both need.
+13. **The file calls of an `AsyncStore` run on a pool that you supply: a `StorePool`**, which is a `BlockingExecutor`
+    of `adaptif-gatotkaca-threadpool-interface` that can be cloned (`Clone + Send + Sync + 'static`). The crate brings
+    no executor of its own and depends on no concrete pool: add a crate that implements the trait (for example
+    `adaptif-gatotkaca-threadpool`, whose handle is a `GkThreadPool`) or implement it for your runtime's blocking pool.
+    Give the store a pool with `AsyncStoreBuilder::new().thread_pool(pool.clone()).create(..)` (`open`,
+    `open_read_only`, `build_indexes` too) or `AsyncStore::create(pool.clone(), path, options)` (and `open`,
+    `open_read_only`, `build_indexes`). The store keeps the handle it is given: give a **clone** and keep the owner to
+    share the pool with the rest of the program; give the owner and the pool ends with the store. A frame or cursor
+    whose store owned the pool and outlived it gets `Error::Io` ("task was cancelled", or "the store was dropped" for a
+    reader that follows a writer) from its reads, as it gets `ReadOnly` from `push_row`: keep the store alive (or keep
+    the owner of the pool) as long as you use its frames. `store.get_threadpool()` gives back the pool handle as its own
+    type (`is_my_pool()` on it says whether it owns the pool). The file calls wait in the pool's queue behind your own
+    work: do not put long blocking work on a pool with fewer threads than both need.
 
 14. **Many stores in one process share one `CacheBudget`.** A store keeps decoded blocks for the next read: at most
     `cache_bytes` (32 MiB) a segment and `cache.store_bytes` (256 MiB since 0.10.0) a store. With a store per day or
@@ -98,10 +101,11 @@ commands) are in [README.md](README.md). This guide describes 0.10.0.
 
 Use `tempfile::tempdir()` for the folder, `StoreOptions { zstd_level: 3, ..Default::default() }` to be fast, and compare a
 search result against a plain filter over the rows you inserted. The crate's own tests do the same, including
-`proptest` round trips, a reader process following a writer process, and a writer process killed mid-way. To test
-async code without a runtime, poll the future on the test thread (the `block_on` at the end of
-`examples/async_quickstart.rs` is enough). To test how your code handles I/O errors, give the store a `FileSystem`
-that fails on demand.
+`proptest` round trips, a reader process following a writer process, and a writer process killed mid-way. The
+integration tests and the loom models live in the separate, unpublished crate `logsquash-tests/` (it alone may depend on
+`adaptif-gatotkaca-threadpool`; see decision 220). To test async code without a runtime, poll the future on the test
+thread (a small `block_on` such as the one in `logsquash-tests/tests/async_store.rs` is enough). To test how your code
+handles I/O errors, give the store a `FileSystem` that fails on demand.
 
 **Local only, no CI.** This project is built and tested locally only. Do not add CI configuration (no `.github/workflows`,
 no CI jobs) and do not plan any. Before a change to the crate is done, run `just verify` locally. It runs
@@ -268,8 +272,9 @@ silenced on one line carries a comment saying why.
 - **Both feature sets must work.** `mmap` is on by default and the crate must also pass without it; the gate runs both.
 - **`unsafe` stays in `mapped.rs` and `filebytes.rs`** (`lib.rs` has `#![deny(unsafe_code)]`;
   `just unsafe-modules` checks it). The rules that make it sound are at the top of `mapped.rs` and of `filebytes.rs`: keep
-  them true, and update them with the code. The blocking pool is `adaptif-gatotkaca-threadpool`'s: this crate has none of its own
-  and does not add one (decision 199).
+  them true, and update them with the code. The crate supplies no blocking executor and depends on
+  `adaptif-gatotkaca-threadpool-interface` alone: the caller supplies the pool, and only the `logsquash-tests` crate may
+  depend on a concrete one (`adaptif-gatotkaca-threadpool`) (decisions 199 and 220).
 - **Corrupt data returns `Error::Corrupt`, never a panic**: folders are read back from disk and can be damaged.
 - **Folders on disk outlive the code.** A format change needs a version bump and a stated answer for folders written by
   earlier versions (`README.md`, "Limits and semantics").

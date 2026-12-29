@@ -10,7 +10,7 @@
 //! other lock is taken under it, and no waiter is woken under it.
 //!
 //! `just miri` runs this module's tests under Miri and `just loom` runs the loom models of the gate
-//! (`tests/loom_gate.rs`); run both when this file changes. Under `--cfg gk_loom` the flag, the list lock and the
+//! (`logsquash-tests/tests/loom_gate.rs`); run both when this file changes. Under `--cfg gk_loom` the flag, the list lock and the
 //! parking of a thread are loom's, so only the loom models may use a gate then, and the items of this module are
 //! `pub` for them to reach (the module itself is public only under that flag).
 

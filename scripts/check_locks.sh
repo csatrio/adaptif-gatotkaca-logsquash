@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fails if a `Mutex<`, `RwLock<` or `Condvar` appears in src/ outside the places DESIGN.md section 16.1 lists:
 # src/lock.rs, src/gate.rs, src/words.rs, src/dataframe.rs, the writer token in src/store.rs, and the `mod tests`
-# at the end of a file. Comment lines are not looked at.
+# at the end of a file (private or `pub(crate)`). Comment lines are not looked at.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 found=$(
     rg --files src -g '*.rs' -g '!lock.rs' -g '!gate.rs' -g '!words.rs' -g '!dataframe.rs' | sort | while IFS= read -r file; do
         awk -v file="$file" '
-            previous ~ /^#\[cfg\(test\)\]/ && /^mod tests/ { exit }
+            previous ~ /^#\[cfg\(test\)\]/ && /^[[:space:]]*(pub\(crate\) )?mod tests/ { exit }
             { previous = $0 }
             /^[[:space:]]*\/\// { next }
             file == "src/store.rs" && /^[[:space:]]*writer: Arc<Mutex<WriterState>>,$/ { next }

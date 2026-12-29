@@ -58,10 +58,10 @@ This is a library. A server or web app calls it; neither is part of this crate.
   waits for a push, a commit or a seal, and a commit holds no lock while it compresses and writes.
 - **Blocking and async.** `Store` blocks the calling thread on file I/O. `AsyncStore` is the same store, written by
   the same code, with every call that touches a file returning a future. It needs no async runtime and works with
-  any; see [Async](#async).
+  any; the program supplies the blocking executor that runs its file calls; see [Async](#async).
 - **Pluggable file I/O.** A store is generic over the file system it reads and writes through (`FileSystem`,
-  `AsyncFileSystem`), dispatched statically. The defaults are `std::fs` and `std::fs` on a small thread pool; see
-  [File systems](#file-systems).
+  `AsyncFileSystem`), dispatched statically. The defaults are `std::fs` and `std::fs` on a blocking executor that the
+  caller supplies; see [File systems](#file-systems).
 - **An ingest thread, on request.** `Frame::ingest` starts one thread that pushes the rows any number of producers
   send it, so producers do not wait for each other; see [The ingest writer](#the-ingest-writer). Otherwise the
   library starts no thread for a blocking store.
@@ -256,7 +256,12 @@ frame.write_string(42, 2, &mut buf)?;                 // append the text to a re
 `AsyncStore` and `AsyncFrame` have the methods of `Store` and `Frame`; those that read or write a file are `async`.
 
 ```rust
-let store = AsyncStore::create(dir, StoreOptions::default()).await?;
+// The blocking executor is the program's: the crate brings none and depends on no concrete pool. Give the store a
+// handle of a `BlockingExecutor` (`adaptif-gatotkaca-threadpool-interface`); here `GkThreadPool` of
+// `adaptif-gatotkaca-threadpool`, kept by the program and given as a clone.
+let pool = GkThreadPool::builder().core_threads(2).max_threads(8).build()?;
+let builder = AsyncStoreBuilder::new().thread_pool(pool.clone());
+let store = builder.create(dir, StoreOptions::default()).await?;
 let logs = store.create_frame("logs", schema).await?;
 ```
 ```rust
@@ -270,7 +275,8 @@ let logs = store.create_frame("logs", schema).await?;
         store.commit_if_due().await?;
 ```
 ```rust
-    let store = AsyncStore::open_read_only(dir, StoreOptions::default()).await?;
+    let builder = AsyncStoreBuilder::new().thread_pool(pool);
+    let store = builder.open_read_only(dir, StoreOptions::default()).await?;
     let logs = store.frame("logs").await?;
     let query = Query::new().equals(1, Value::Str("ERROR")).word_ci(2, "REFUSED");
     println!("{} matches", logs.count(&query).await?);
@@ -279,29 +285,28 @@ let logs = store.create_frame("logs", schema).await?;
 These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.rs)
 (`cargo run --release --example async_quickstart`), which also pages, reads rows and walks a search cursor.
 
-- **No runtime is needed, and any works.** File calls run on a `GkThreadPool` of blocking threads
-  (`adaptif-gatotkaca-threadpool`); the futures are `Send`. A store opened without a file system (`AsyncStore::create`
-  and the like) makes a pool of its own, 2 threads named `logsquash-io-<n>` (they exit when the store is dropped).
-- **The pool that the store made ends with the store.** The store holds its owner (`GkThreadPool::is_my_pool` is `true` on
-  it), and the owner's drop shuts the pool down for every clone: keep the `AsyncStore` alive as long as you use its
-  dataframes, or their file calls fail with `Error::Io` ("task was cancelled"). A read-only store that follows a writer fails
-  with "the store was dropped" at once. A pool you gave lives on while you keep its owner.
+- **No runtime is needed, and any works.** File calls run on the blocking executor the program supplies; the futures
+  are `Send`. This crate depends on `adaptif-gatotkaca-threadpool-interface` alone and brings no executor of its own:
+  a program adds a crate that implements its `BlockingExecutor` (for example `adaptif-gatotkaca-threadpool`) or
+  implements the trait for its own runtime's blocking pool. A pool is a `StorePool`: a `BlockingExecutor` that is
+  `Clone + Send + Sync + 'static` (nothing else to implement).
+- **The pool belongs to the caller.** Give the store a **clone** of the handle and keep the owner: the pool then lives
+  on for the rest of the program. Give the owner itself and the pool ends with the store (its drop shuts the pool down
+  for every clone; a dataframe or cursor that outlived the store gets `Error::Io` ("task was cancelled") from its file
+  calls, and a read-only reader that follows a writer gets "the store was dropped"). Keep the `AsyncStore` alive as
+  long as you use its dataframes when the store owns the pool.
 - **`push_row` is synchronous.** It touches no file of the store's file system. It can block for milliseconds when the
   mapped pending buffer needs a new chunk file; a program with many async producers uses
   [the ingest writer](#the-ingest-writer).
 - **A call is CPU-bound between its awaits.** Compressing a commit and evaluating a query run on the task that awaits
   them; only the file calls go to the pool. Give a commit a task of its own, as a blocking program gives it a thread.
-- **Share the pool, or let the store make its own.** A `GkThreadPool` is a handle: the program's other blocking work
-  runs on the same threads. Keep the owner (what `GkThreadPool::builder()...build()` returned) and give the store a **clone**:
-  `AsyncStore::builder().thread_pool(pool.clone()).open(path, options)`; only the owner can shut the pool down, and a clone
-  cannot. `AsyncStore::open(path, options)` and the other constructors without a builder make a pool for the store instead
-  (2 threads), and `store.get_threadpool()` hands back a handle on which `is_my_pool()` tells which. A
-  pool of your own is made with `GkThreadPool::builder().core_threads(2).max_threads(16).build()?`. `store.get_threadpool()`
-  gives the pool back (`None` for a store made with a file system of your own). The pool is any `StorePool`: a
-  `BlockingExecutor` of `adaptif-gatotkaca-threadpool` that can be cloned, so another engine's handle works too. What
-  `get_threadpool()` returns is the `BlockingExecutor` interface (`spawn`, `is_my_pool`, `is_shutdown`); `stats()` and
-  `shutdown_timeout()` are the `GkThreadPool`'s, on the clone you kept. File calls wait behind whatever else a shared pool runs, so size it for both. A thread that awaits a
-  file call keeps a queue lane of the pool until it ends (the pool's README says what that costs).
+- **Share the pool with the rest of the program.** Give the store a handle through the builder
+  (`AsyncStoreBuilder::new().thread_pool(pool.clone()).create(path, options)`, and `open`, `open_read_only`,
+  `build_indexes`) or as the first argument of `AsyncStore::create(pool.clone(), path, options)` (and `open`,
+  `open_read_only`, `build_indexes`). The store keeps the handle it is given; `store.get_threadpool()` returns it as
+  the pool's own type (`&P`, so `is_my_pool()`, `stats()` and `shutdown_timeout()` are there when the pool has them).
+  File calls wait in the pool's queue behind the program's own work, so size it for both. A thread that awaits a file
+  call keeps a queue lane of the `GkThreadPool` until it ends (the pool's README says what that costs).
 - **Do not drop a commit half way.** The future of `commit`, `commit_if_due`, `commit_if_full`, `seal` or
   `create_frame` that is dropped while it writes (a timeout, a `select`) leaves the store unable to commit: later
   commits, seals and `create_frame` fail with `Error::Corrupt` until the store is opened again, which finishes the commit. Rows stay
@@ -318,7 +323,9 @@ These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.
 ## File systems
 
 `Store<F>` reads and writes the files of its folder through `F: FileSystem` (default `StdFs`, which is `std::fs`), and
-`AsyncStore<F>` through `F: AsyncFileSystem` (default `PoolFs`). Both traits have the same eight methods (`open`,
+`AsyncStore<F>` through `F: AsyncFileSystem` (`PoolFs<P>`, which runs the `std::fs` calls on the blocking executor `P`
+that the caller supplies, when the store is made with a pool; `create_in` and the other `_in` constructors take any
+`AsyncFileSystem`). Both traits have the same eight methods (`open`,
 `read`, `rename`, `remove_file`, `create_dir_all`, `read_dir`, `stat`, `sync_dir`), and their files five
 (`read_exact_at`, `write_all_at`, `stat`, `set_len`, `sync_all`); the async ones return futures. Pass your own with
 `Store::create_in(fs, path, options)`, `open_in`, `open_read_only_in` or `build_indexes_in` (the same names on
@@ -436,7 +443,7 @@ builds `StoreOptions` with every field listed.
 | Commit by age or size | `commit_policy: CommitPolicy { max_bytes, max_age: Some(Duration::from_secs(600)) }` |
 | Searches that log text from other people cannot steer | `text_match: TextMatch::HashAndBytes` (an `equals` on a text and a `word_ci` check the text of what the index finds by hash; `word_ci` about 55 times and `equals` 6 times as slow) |
 | Many producing threads or tasks | `frame.ingest(IngestOptions::default())`, one `sender()` per producer |
-| The pool of file calls shared with the rest of the program, or sized by you | `AsyncStore::builder().thread_pool(pool).open(..)` (without a pool the store makes its own, 2 threads) |
+| The pool of file calls shared with the rest of the program, or sized by you | `AsyncStoreBuilder::new().thread_pool(pool.clone()).open(..)` or `AsyncStore::open(pool.clone(), ..)` (the pool is always supplied; keep the owner and give a clone to share it) |
 
 Leave `block_rows`, `segment_rows`, `zstd_level 19` and the tokenizer thresholds alone: sweeps on 775 MB of real logs
 showed no useful gain. Details: DESIGN.md section 13.
@@ -842,8 +849,8 @@ The full list is in [CHANGELOG.md](CHANGELOG.md).
 ## MSRV
 
 The minimum supported Rust version is **1.88** (edition 2024). Raising the MSRV counts as a minor version bump.
-It was 1.85 until `adaptif-gatotkaca-threadpool` (1.88) became a dependency (`DESIGN.md` decision 199). The tests run on
-the pinned toolchain (`rust-toolchain.toml`).
+It was 1.85 until the blocking-pool interface (`adaptif-gatotkaca-threadpool-interface`, 1.88) became a dependency
+(`DESIGN.md` decisions 199 and 220). The tests run on the pinned toolchain (`rust-toolchain.toml`).
 
 Dependencies added in 0.4.0: `arc-swap`, `adaptif-gatotkaca-utils` and, on Unix, `nix` (which replaces `rustix`).
 
@@ -892,10 +899,14 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 - `src/words.rs`: `Words`, the word store that is read without a lock, and its one writer.
 - `src/ingest.rs`: `IngestWriter`, a thread that pushes the rows other threads send it.
 - `src/store/async_store.rs`: `AsyncStore` and `AsyncFrame`, the async face of `store.rs`.
-- `tests/loom_*.rs`: the loom models, one file per module. Built only with `--cfg gk_loom`; not published.
+- `logsquash-tests/`: the integration tests and the loom models (`tests/*.rs`, `tests/loom_*.rs`), in a crate of their
+  own that is not published (`publish = false`). Only it depends on a concrete executor (`adaptif-gatotkaca-threadpool`,
+  `tests/async_store.rs`); the main crate depends on `adaptif-gatotkaca-threadpool-interface` alone. The loom models are
+  built only with `--cfg gk_loom`.
 - `examples/`: `quickstart.rs`, and the harnesses that measure size and speed on a corpus. `commit_spike.rs` and
   `cache_budget.rs` measure a commit and the cache phase by phase (`just bench-commit`, `just bench-cache`), with
-  `common/measure.rs`: instructions, CPU time and peak memory, without a benchmark crate.
+  `common/measure.rs`: instructions, CPU time and peak memory, without a benchmark crate. The asynchronous examples
+  use the small executor of `common/executor.rs`, so that they need no crate beyond the main one.
 - `benches/store.rs`: criterion benchmarks on synthetic logs, built only with the feature `bench-heavy` (`just bench`).
 - `scratch/`: the local sample corpus, ignored by git. It is never committed.
 - `scripts/`: the source checks of `just check`, the time box of `just miri` and `just loom`,

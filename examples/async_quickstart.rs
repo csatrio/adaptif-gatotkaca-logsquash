@@ -1,21 +1,28 @@
 //! The asynchronous quick start of the README and of AGENTS.md: write, commit and seal a folder with an `AsyncStore`,
 //! reopen it read-only and search. Run with `cargo run --release --example async_quickstart`.
 //!
-//! The crate needs no async runtime and brings none. In a program that has one, `run` below is awaited as it is; here
-//! it is driven by `gk_block_on` of `adaptif-gatotkaca-utils`.
+//! The crate needs no async runtime and brings none, and it brings no blocking executor either: the program supplies
+//! one through `adaptif-gatotkaca-threadpool-interface`'s `BlockingExecutor` (for example `GkThreadPool` of
+//! `adaptif-gatotkaca-threadpool`). This example implements a small executor of its own (`common/executor.rs`), so it
+//! needs no crate beyond the main one. In a program that has an async runtime, `run` below is awaited as it is; here it
+//! is driven by `gk_block_on` of `adaptif-gatotkaca-utils`.
+
+#[path = "common/executor.rs"]
+mod executor;
+use executor::Executor;
 
 use adaptif_gatotkaca_logsquash::{
-    AsyncStore, Column, ColumnType, Error, GkThreadPool, OrderBy, OwnedValue, Page, Query, Schema, StoreOptions, Value,
+    AsyncStoreBuilder, Column, ColumnType, Error, OrderBy, OwnedValue, Page, Query, Schema, StoreOptions, Value,
 };
 use adaptif_gatotkaca_utils::gk_block_on;
 use std::path::Path;
 
 async fn run(dir: &Path) -> Result<(), Error> {
-    // Optional: the pool that runs the file calls. Given none (`AsyncStore::create(dir, options)`), the store makes one of
-    // its own (2 threads) and owns it: `store.get_threadpool()` then has `is_my_pool()` true. A pool is a `GkThreadPool`, so the
-    // program can share it: keep the owner, give the store a clone. The pool that the store made ends with the store: keep
-    // the store as long as you use its dataframes.
-    let pool = GkThreadPool::builder().core_threads(2).max_threads(8).thread_name("my-io").build()?;
+    // The executor that runs the file calls: the store makes none of its own. A real program gives a handle of its
+    // blocking executor here (`adaptif-gatotkaca-threadpool`'s `GkThreadPool`, or an adapter over its runtime); this
+    // example's executor runs a few threads of its own. Keep the owner and give the store a clone, so that the pool
+    // can be shared; giving the owner makes the store shut it down when the store is dropped.
+    let pool = Executor::new(4);
 
     let schema = Schema::new(vec![
         Column::new("ts", ColumnType::TimestampMs),
@@ -24,7 +31,7 @@ async fn run(dir: &Path) -> Result<(), Error> {
     ])?;
 
     // Write: one writer per folder, as with `Store`.
-    let store = AsyncStore::builder().thread_pool(pool.clone()).create(dir, StoreOptions::default()).await?;
+    let store = AsyncStoreBuilder::new().thread_pool(pool.clone()).create(dir, StoreOptions::default()).await?;
     let logs = store.create_frame("logs", schema).await?;
     for i in 0..1000u64 {
         let message = format!("request {i} failed: connection refused by upstream");
@@ -42,7 +49,7 @@ async fn run(dir: &Path) -> Result<(), Error> {
     drop(store);
 
     // Read: any number of readers, no lock.
-    let store = AsyncStore::builder().thread_pool(pool).open_read_only(dir, StoreOptions::default()).await?;
+    let store = AsyncStoreBuilder::new().thread_pool(pool).open_read_only(dir, StoreOptions::default()).await?;
     let logs = store.frame("logs").await?;
     let query = Query::new().equals(1, Value::Str("ERROR")).word_ci(2, "REFUSED");
     println!("{} matches", logs.count(&query).await?);
@@ -73,7 +80,7 @@ fn main() -> Result<(), Error> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    // `gk_block_on` of `adaptif-gatotkaca-utils` is all the executor an `AsyncStore` needs; a program with an async
-    // runtime awaits `run` on that.
+    // `gk_block_on` of `adaptif-gatotkaca-utils` drives the future on this thread; a program with an async runtime
+    // awaits `run` on that.
     gk_block_on(run(&dir))
 }

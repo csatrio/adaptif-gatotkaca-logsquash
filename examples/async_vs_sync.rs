@@ -8,8 +8,9 @@
 //! row-heap block of 1 MiB and with 64 KiB (more blocks per segment, so more loads per query). Each row goes into two
 //! dataframes: `indexed` (word and equality indexes) and `plain` (no index, so a query scans).
 //!
-//! What is measured, for `Store<StdFs>` and for `AsyncStore<PoolFs>` driven by `gk_block_on` of `adaptif-gatotkaca-utils` (a thread that
-//! parks until it is woken; the file calls run on the two threads of the pool that each `AsyncStore` makes for itself):
+//! What is measured, for `Store<StdFs>` and for `AsyncStore<PoolFs<Executor>>` driven by `gk_block_on` of
+//! `adaptif-gatotkaca-utils` (a thread that parks until it is woken; the file calls run on the small executor of
+//! `common/executor.rs`, which stands in for the blocking executor that a program supplies):
 //!
 //! - `row`: the read of one row. Cold: the first read of a row whose blocks the store has not read (rows far apart, on
 //!   a store just opened). Warm: the same rows again, from the block cache.
@@ -19,6 +20,10 @@
 //! "Cold" is cold for the store, not for the machine: the files were just written, so the operating system has them in
 //! its page cache and no call waits for a disk. That is the case where the cost of going through the pool, and of
 //! evaluating a segment again after a block was missing, shows most. Opening the store is not in any figure.
+
+#[path = "common/executor.rs"]
+mod executor;
+use executor::Executor;
 
 use adaptif_gatotkaca_logsquash::{AsyncStore, Column, ColumnType, Query, Schema, Store, StoreOptions, Value};
 use adaptif_gatotkaca_utils::gk_block_on;
@@ -104,7 +109,7 @@ fn sample_rows(rows: u64) -> Vec<u64> {
 fn measure(dir: &Path, options: &StoreOptions, rows: u64) {
     const OPENS: usize = 7;
     let open_blocking = || Store::open_read_only(dir, options.clone()).expect("open");
-    let open_async = || gk_block_on(AsyncStore::open_read_only(dir, options.clone())).expect("open");
+    let open_async = || gk_block_on(AsyncStore::open_read_only(Executor::new(4), dir, options.clone())).expect("open");
     let samples = sample_rows(rows);
 
     // one row, cold: every sample on each of OPENS stores that have read nothing

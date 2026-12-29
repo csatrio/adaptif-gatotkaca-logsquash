@@ -2353,15 +2353,19 @@ impl<F> Store<F>, async trait StoreAsync {
 
     /// [`Store::open`] through the file system `fs`.
     pub fn open_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        aw!(Self::open_with(&fs, path.as_ref(), options, true))
+        // The file system is kept in the store as it was given (not a clone of it), so that a file system carrying an
+        // owner handle of a pool (`PoolFs`) is dropped with the store and not before: its drop ends the pool.
+        let mut fs = Some(fs);
+        aw!(Self::open_with(&mut fs, path.as_ref(), options, true))
     }
 
     /// [`Store::open_read_only`] through the file system `fs`.
     pub fn open_read_only_in(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
-        aw!(Self::open_with(&fs, path.as_ref(), options, false))
+        let mut fs = Some(fs);
+        aw!(Self::open_with(&mut fs, path.as_ref(), options, false))
     }
 
-    fn open_with(fs: &F, dir: &Path, options: StoreOptions, writable: bool) -> Result<Self> {
+    fn open_with(fs: &mut Option<F>, dir: &Path, options: StoreOptions, writable: bool) -> Result<Self> {
         let options = options.resolved()?;
         // absolute, as in `create_in`
         let dir = &std::path::absolute(dir)?;
@@ -2370,13 +2374,15 @@ impl<F> Store<F>, async trait StoreAsync {
         // it starts over from the new manifest (DESIGN.md decision 128). The writer lock keeps the manifest of a writer.
         let mut tries = 0;
         loop {
-            let manifest = aw!(fs.read_manifest(dir))?;
+            let manifest = aw!(fs.as_ref().expect("the file system").read_manifest(dir))?;
             let epoch = manifest.epoch;
             let opened = aw!(Self::open_from(fs, dir, &options, &mut lock, manifest));
             if let Ok(Some(store)) = opened {
                 return Ok(store);
             }
-            let outdated = !writable && tries < READER_RETRIES && aw!(fs.read_manifest(dir))?.epoch != epoch;
+            let outdated = !writable
+                && tries < READER_RETRIES
+                && aw!(fs.as_ref().expect("the file system").read_manifest(dir))?.epoch != epoch;
             match opened {
                 _ if outdated => {}
                 Ok(_) => return Err(Error::Corrupt("the pending files of the manifest keep disappearing")),
@@ -2388,7 +2394,15 @@ impl<F> Store<F>, async trait StoreAsync {
 
     /// Opens the store as `manifest` describes it. A reader gets `None` if the pending files are gone because the
     /// manifest is outdated.
-    fn open_from(fs: &F, dir: &Path, options: &StoreOptions, lock: &mut Option<FileLock>, manifest: Manifest) -> Result<Option<Self>> {
+    fn open_from(
+        fs: &mut Option<F>,
+        dir: &Path,
+        options: &StoreOptions,
+        lock: &mut Option<FileLock>,
+        manifest: Manifest,
+    ) -> Result<Option<Self>> {
+        let fs_ref = fs;
+        let fs = fs_ref.as_ref().expect("the file system");
         let mut manifest = manifest;
         let writable = lock.is_some();
         if writable && manifest.sealed {
@@ -2583,7 +2597,7 @@ impl<F> Store<F>, async trait StoreAsync {
             _ => None,
         };
         let shared = Arc::new(Shared {
-            fs: fs.clone(),
+            fs: fs_ref.take().expect("the file system"),
             dir: dir.to_path_buf(),
             options: options.clone(),
             words,
@@ -3913,10 +3927,11 @@ pub struct IndexReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BlockingExecutor;
     use crate::dataframe::decode_value;
+    use crate::fs::tests::TestPool;
     use crate::fs::{AsyncFileSystem, PoolFile, PoolFs};
     use crate::gate::tests::block_on;
-    use adaptif_gatotkaca_threadpool::{BlockingExecutor, GkThreadPool};
 
     fn read_manifest(dir: &Path) -> Result<Manifest> {
         StdFs.read_manifest(dir)
@@ -4059,10 +4074,33 @@ mod tests {
     mod blocking {
         use super::*;
 
-        /// The store of the scenario.
-        pub(super) type S<F = StdFs> = Store<F>;
         /// The file system of the scenarios that count calls or inject failures.
         pub(super) type Fs = TestFs;
+
+        pub(super) fn create_store(path: impl AsRef<Path>, options: StoreOptions) -> Result<Store<StdFs>> {
+            Store::create(path, options)
+        }
+        pub(super) fn open_store(path: impl AsRef<Path>, options: StoreOptions) -> Result<Store<StdFs>> {
+            Store::open(path, options)
+        }
+        pub(super) fn open_store_read_only(path: impl AsRef<Path>, options: StoreOptions) -> Result<Store<StdFs>> {
+            Store::open_read_only(path, options)
+        }
+        pub(super) fn build_store_indexes(path: impl AsRef<Path>, options: StoreOptions) -> Result<IndexReport> {
+            Store::build_indexes(path, options)
+        }
+        pub(super) fn create_store_in<F: FileSystem>(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Store<F>> {
+            Store::create_in(fs, path, options)
+        }
+        pub(super) fn open_store_in<F: FileSystem>(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Store<F>> {
+            Store::open_in(fs, path, options)
+        }
+        pub(super) fn open_store_read_only_in<F: FileSystem>(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<Store<F>> {
+            Store::open_read_only_in(fs, path, options)
+        }
+        pub(super) fn build_store_indexes_in<F: FileSystem>(fs: F, path: impl AsRef<Path>, options: StoreOptions) -> Result<IndexReport> {
+            Store::build_indexes_in(fs, path, options)
+        }
 
         /// A call of the store or of a dataframe, run to its end: here the call itself.
         macro_rules! run_blocking {
@@ -4087,8 +4125,60 @@ mod tests {
     mod asynchronous {
         use super::*;
 
-        pub(super) type S<F = PoolFs> = AsyncStore<F>;
         pub(super) type Fs = AsyncTestFs;
+
+        pub(super) fn create_store(
+            path: impl AsRef<Path>,
+            options: StoreOptions,
+        ) -> impl std::future::Future<Output = Result<AsyncStore<PoolFs<TestPool>>>> {
+            AsyncStore::create(TestPool::new(2), path, options)
+        }
+        pub(super) fn open_store(
+            path: impl AsRef<Path>,
+            options: StoreOptions,
+        ) -> impl std::future::Future<Output = Result<AsyncStore<PoolFs<TestPool>>>> {
+            AsyncStore::open(TestPool::new(2), path, options)
+        }
+        pub(super) fn open_store_read_only(
+            path: impl AsRef<Path>,
+            options: StoreOptions,
+        ) -> impl std::future::Future<Output = Result<AsyncStore<PoolFs<TestPool>>>> {
+            AsyncStore::open_read_only(TestPool::new(2), path, options)
+        }
+        pub(super) fn build_store_indexes(
+            path: impl AsRef<Path>,
+            options: StoreOptions,
+        ) -> impl std::future::Future<Output = Result<IndexReport>> {
+            AsyncStore::build_indexes(TestPool::new(2), path, options)
+        }
+        pub(super) fn create_store_in<F: AsyncFileSystem>(
+            fs: F,
+            path: impl AsRef<Path>,
+            options: StoreOptions,
+        ) -> impl std::future::Future<Output = Result<AsyncStore<F>>> {
+            AsyncStore::create_in(fs, path, options)
+        }
+        pub(super) fn open_store_in<F: AsyncFileSystem>(
+            fs: F,
+            path: impl AsRef<Path>,
+            options: StoreOptions,
+        ) -> impl std::future::Future<Output = Result<AsyncStore<F>>> {
+            AsyncStore::open_in(fs, path, options)
+        }
+        pub(super) fn open_store_read_only_in<F: AsyncFileSystem>(
+            fs: F,
+            path: impl AsRef<Path>,
+            options: StoreOptions,
+        ) -> impl std::future::Future<Output = Result<AsyncStore<F>>> {
+            AsyncStore::open_read_only_in(fs, path, options)
+        }
+        pub(super) fn build_store_indexes_in<F: AsyncFileSystem>(
+            fs: F,
+            path: impl AsRef<Path>,
+            options: StoreOptions,
+        ) -> impl std::future::Future<Output = Result<IndexReport>> {
+            AsyncStore::build_indexes_in(fs, path, options)
+        }
 
         /// A call of the store or of a dataframe, run to its end: its future, polled on this thread until it is ready.
         macro_rules! run_asynchronous {
@@ -4212,7 +4302,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let before;
             {
-                let store = run!(S::create(dir.path(), options())).unwrap();
+                let store = run!(create_store(dir.path(), options())).unwrap();
                 let frame = run!(store.create_frame("logs", schema())).unwrap();
                 for id in 0..100 {
                     assert_eq!(push(&frame, id), id);
@@ -4225,7 +4315,7 @@ mod tests {
                 assert_eq!((run!(frame.len()).unwrap(), run!(frame.pending_rows()).unwrap(), run!(store.pending_rows()).unwrap()), (150, 0, 0));
                 before = all_rows(&frame);
             }
-            let store = run!(S::open(dir.path(), options())).unwrap();
+            let store = run!(open_store(dir.path(), options())).unwrap();
             let frame = run!(store.frame("logs")).unwrap();
             assert_eq!((run!(frame.len()).unwrap(), run!(frame.is_empty()).unwrap()), (150, false));
             assert_eq!(all_rows(&frame), before);
@@ -4248,7 +4338,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let options = || StoreOptions { pending: PendingMode::Memory, ..options() };
             {
-                let store = run!(S::create(dir.path(), options())).unwrap();
+                let store = run!(create_store(dir.path(), options())).unwrap();
                 let frame = run!(store.create_frame("logs", schema())).unwrap();
                 for id in 0..10 {
                     push(&frame, id);
@@ -4261,7 +4351,7 @@ mod tests {
                 assert_eq!(frame.read_row(12).unwrap()[0], OwnedValue::U64(12)); // from the buffer
                 assert_eq!(frame.read_row(3).unwrap()[0], OwnedValue::U64(3)); // from a segment
             }
-            let store = run!(S::open(dir.path(), options())).unwrap();
+            let store = run!(open_store(dir.path(), options())).unwrap();
             assert_eq!(run!(store.frame("logs")).unwrap().row_count(), 10);
             assert_eq!(store.recovery(), RecoveryReport::default());
     }
@@ -4272,7 +4362,7 @@ mod tests {
         fn uncommitted_rows_survive_a_close_in_mapped_mode() {
             let dir = tempfile::tempdir().unwrap();
             let expected = {
-                let store = run!(S::create(dir.path(), options())).unwrap();
+                let store = run!(create_store(dir.path(), options())).unwrap();
                 let frame = run!(store.create_frame("logs", schema())).unwrap();
                 for id in 0..10 {
                     push(&frame, id);
@@ -4283,7 +4373,7 @@ mod tests {
                 }
                 all_rows(&frame)
             };
-            let store = run!(S::open(dir.path(), options())).unwrap();
+            let store = run!(open_store(dir.path(), options())).unwrap();
             assert_eq!(store.recovery(), RecoveryReport { pending_rows: 5, pending_files_missing: false });
             let frame = run!(store.frame("logs")).unwrap();
             assert_eq!((run!(frame.len()).unwrap(), run!(frame.pending_rows()).unwrap()), (15, 5));
@@ -4293,7 +4383,7 @@ mod tests {
             run!(store.commit()).unwrap();
             drop(store);
             // the reader stays: a dataframe cannot read once its store is dropped
-            let reader = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let reader = run!(open_store_read_only(dir.path(), options())).unwrap();
             let frame = run!(reader.frame("logs")).unwrap();
             assert_eq!((run!(frame.len()).unwrap(), run!(frame.pending_rows()).unwrap()), (16, 0));
             assert_eq!(&all_rows(&frame)[..15], &expected[..]);
@@ -4305,7 +4395,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let count;
             {
-                let store = run!(S::create(dir.path(), options())).unwrap();
+                let store = run!(create_store(dir.path(), options())).unwrap();
                 let frame = run!(store.create_frame("logs", schema())).unwrap();
                 for id in 0..50 {
                     push(&frame, id);
@@ -4313,7 +4403,7 @@ mod tests {
                 run!(store.commit()).unwrap();
                 count = store.words().word_count();
             }
-            let store = run!(S::open(dir.path(), options())).unwrap();
+            let store = run!(open_store(dir.path(), options())).unwrap();
             let frame = run!(store.frame("logs")).unwrap();
             assert_eq!(store.words().word_count(), count);
             for id in 0..50 {
@@ -4322,7 +4412,7 @@ mod tests {
             assert_eq!(store.words().word_count(), count);
             run!(store.commit()).unwrap();
             drop(store);
-            let store = run!(S::open(dir.path(), options())).unwrap();
+            let store = run!(open_store(dir.path(), options())).unwrap();
             assert_eq!(run!(store.frame("logs")).unwrap().row_count(), 100);
             assert_eq!(run!(store.frame("logs")).unwrap().read_row(77).unwrap()[0], OwnedValue::U64(27));
     }
@@ -4331,7 +4421,7 @@ mod tests {
     both_stores! {
         fn two_dataframes_share_one_heap() {
             let dir = tempfile::tempdir().unwrap();
-            let store = run!(S::create(dir.path(), options())).unwrap();
+            let store = run!(create_store(dir.path(), options())).unwrap();
             let a = run!(store.create_frame("a", schema())).unwrap();
             let b = run!(store.create_frame("b", schema())).unwrap();
             assert!(matches!(run!(store.create_frame("a", schema())), Err(Error::FrameExists)));
@@ -4341,7 +4431,7 @@ mod tests {
             assert_eq!(store.words().word_count(), count);
             run!(store.commit()).unwrap();
             drop(store);
-            let store = run!(S::open(dir.path(), options())).unwrap();
+            let store = run!(open_store(dir.path(), options())).unwrap();
             assert_eq!(run!(store.frame("b")).unwrap().read_row(0).unwrap(), run!(store.frame("a")).unwrap().read_row(0).unwrap());
     }
     }
@@ -4350,7 +4440,7 @@ mod tests {
         fn a_second_writer_is_refused_but_readers_see_committed_data() {
             let dir = tempfile::tempdir().unwrap();
             let options = || StoreOptions { pending: PendingMode::Memory, ..options() };
-            let store = run!(S::create(dir.path(), options())).unwrap();
+            let store = run!(create_store(dir.path(), options())).unwrap();
             let frame = run!(store.create_frame("logs", schema())).unwrap();
             for id in 0..20 {
                 push(&frame, id);
@@ -4359,8 +4449,8 @@ mod tests {
             for id in 20..30 {
                 push(&frame, id); // not committed
             }
-            assert!(matches!(run!(S::open(dir.path(), options())), Err(Error::Locked)));
-            let reader = run!(S::open_read_only(dir.path(), options())).unwrap();
+            assert!(matches!(run!(open_store(dir.path(), options())), Err(Error::Locked)));
+            let reader = run!(open_store_read_only(dir.path(), options())).unwrap();
             let seen = run!(reader.frame("logs")).unwrap();
             assert_eq!(run!(seen.len()).unwrap(), 20);
             assert_eq!(seen.read_row(19).unwrap()[0], OwnedValue::U64(19));
@@ -4368,7 +4458,7 @@ mod tests {
             assert!(matches!(run!(reader.commit()), Err(Error::ReadOnly)));
             assert!(matches!(run!(reader.create_frame("x", schema())), Err(Error::ReadOnly)));
             run!(store.commit()).unwrap();
-            assert_eq!(run!(run!(S::open_read_only(dir.path(), options())).unwrap().frame("logs")).unwrap().row_count(), 30);
+            assert_eq!(run!(run!(open_store_read_only(dir.path(), options())).unwrap().frame("logs")).unwrap().row_count(), 30);
     }
     }
 
@@ -4406,7 +4496,7 @@ mod tests {
         fn sealing_ends_writing() {
             let dir = tempfile::tempdir().unwrap();
             {
-                let store = run!(S::create(dir.path(), options())).unwrap();
+                let store = run!(create_store(dir.path(), options())).unwrap();
                 let frame = run!(store.create_frame("logs", schema())).unwrap();
                 for id in 0..5 {
                     push(&frame, id);
@@ -4416,8 +4506,8 @@ mod tests {
                 assert!(matches!(frame.push_row(&vec![Value::Null; 5]), Err(Error::ReadOnly)));
                 assert!(matches!(run!(store.commit()), Err(Error::ReadOnly)));
             }
-            assert!(matches!(run!(S::open(dir.path(), options())), Err(Error::ReadOnly)));
-            assert_eq!(run!(run!(S::open_read_only(dir.path(), options())).unwrap().frame("logs")).unwrap().row_count(), 5);
+            assert!(matches!(run!(open_store(dir.path(), options())), Err(Error::ReadOnly)));
+            assert_eq!(run!(run!(open_store_read_only(dir.path(), options())).unwrap().frame("logs")).unwrap().row_count(), 5);
     }
     }
 
@@ -4425,7 +4515,7 @@ mod tests {
         fn leftovers_of_an_interrupted_commit_are_cleaned_up() {
             let dir = tempfile::tempdir().unwrap();
             {
-                let store = run!(S::create(dir.path(), options())).unwrap();
+                let store = run!(create_store(dir.path(), options())).unwrap();
                 let frame = run!(store.create_frame("logs", schema())).unwrap();
                 for id in 0..40 {
                     push(&frame, id);
@@ -4437,7 +4527,7 @@ mod tests {
             heap.write_all(b"half written words").unwrap();
             std::fs::write(dir.path().join("f0-000099.seg"), b"stray segment").unwrap();
             std::fs::write(dir.path().join("manifest.tmp"), b"stray manifest").unwrap();
-            let store = run!(S::open(dir.path(), options())).unwrap();
+            let store = run!(open_store(dir.path(), options())).unwrap();
             assert_eq!(run!(store.frame("logs")).unwrap().row_count(), 40);
             assert_eq!(std::fs::metadata(dir.path().join("heap.bin")).unwrap().len(), committed);
             assert!(!dir.path().join("f0-000099.seg").exists() && !dir.path().join("manifest.tmp").exists());
@@ -4549,7 +4639,7 @@ mod tests {
         fn commit_if_full_and_concurrent_writers() {
             let dir = tempfile::tempdir().unwrap();
             let small = StoreOptions { segment_rows: 50, ..options() };
-            let store = run!(S::create(dir.path(), small.clone())).unwrap();
+            let store = run!(create_store(dir.path(), small.clone())).unwrap();
             let frame = run!(store.create_frame("logs", schema())).unwrap();
             std::thread::scope(|scope| {
                 for thread in 0..4u64 {
@@ -4567,7 +4657,7 @@ mod tests {
             run!(store.commit()).unwrap();
             assert_eq!(run!(frame.len()).unwrap(), 400);
             drop(store);
-            let store = run!(S::open(dir.path(), small)).unwrap();
+            let store = run!(open_store(dir.path(), small)).unwrap();
             let rows = all_rows(&run!(store.frame("logs")).unwrap());
             let mut ids: Vec<u64> = rows.iter().map(|r| if let OwnedValue::U64(id) = r[0] { id } else { panic!() }).collect();
             assert!(read_manifest(dir.path()).unwrap().frames[0].segments.len() > 1);
@@ -4719,10 +4809,10 @@ mod tests {
         ($options:expr) => {{
             let options: StoreOptions = $options;
             let dir = tempfile::tempdir().unwrap();
-            let store = run!(S::create(dir.path(), options.clone())).unwrap();
+            let store = run!(create_store(dir.path(), options.clone())).unwrap();
             let indexed = run!(store.create_frame("indexed", search_schema(true))).unwrap();
             let plain = run!(store.create_frame("plain", search_schema(false))).unwrap();
-            let reader = run!(S::open_read_only(dir.path(), options.clone())).unwrap();
+            let reader = run!(open_store_read_only(dir.path(), options.clone())).unwrap();
             let live = options.mapped();
             let check_reader = |label: &str| {
                 if live {
@@ -4761,7 +4851,7 @@ mod tests {
                 assert!(shared(&reader).word_table.get().is_some(), "the reader took over the word table of the seal");
             }
             drop(store);
-            let store = run!(S::open_read_only(dir.path(), options)).unwrap();
+            let store = run!(open_store_read_only(dir.path(), options)).unwrap();
             check_search(&run!(store.frame("indexed")).unwrap(), "indexed, reopened, 3 segments");
             check_search(&run!(store.frame("plain")).unwrap(), "plain, reopened");
             run!(store.verify()).unwrap();
@@ -4800,7 +4890,7 @@ mod tests {
     both_stores! {
         fn the_buffer_index_is_refreshed_after_inserts_and_commits() {
             let dir = tempfile::tempdir().unwrap();
-            let store = run!(S::create(dir.path(), options())).unwrap();
+            let store = run!(create_store(dir.path(), options())).unwrap();
             let frame = run!(store.create_frame("indexed", search_schema(true))).unwrap();
             let q = Query::new().word(2, "request");
             for i in 0..10 {
@@ -4823,7 +4913,7 @@ mod tests {
     both_stores! {
         fn sorting_and_pagination() {
             let dir = tempfile::tempdir().unwrap();
-            let store = run!(S::create(dir.path(), options())).unwrap();
+            let store = run!(create_store(dir.path(), options())).unwrap();
             let frame = run!(store.create_frame("indexed", search_schema(true))).unwrap();
             for i in 0..40 {
                 push_search_row(&frame, i);
@@ -4859,7 +4949,7 @@ mod tests {
             }
             run!(store.seal()).unwrap();
             drop((frame, store));
-            let store = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let store = run!(open_store_read_only(dir.path(), options())).unwrap();
             let frame = run!(store.frame("indexed")).unwrap();
             let in_range = Query::new().range(0, None, Some(Value::I64(49)));
             let page = |order_by, offset, limit| run!(frame.search_page(&in_range, &Page { order_by, offset, limit })).unwrap();
@@ -4872,7 +4962,7 @@ mod tests {
     both_stores! {
         fn invalid_queries_are_errors() {
             let dir = tempfile::tempdir().unwrap();
-            let store = run!(S::create(dir.path(), options())).unwrap();
+            let store = run!(create_store(dir.path(), options())).unwrap();
             let frame = run!(store.create_frame("f", search_schema(true))).unwrap();
             push_search_row(&frame, 1);
             assert!(matches!(run!(frame.search(&Query::new().word(2, ""))), Err(Error::InvalidQuery(_))));
@@ -4890,7 +4980,7 @@ mod tests {
     both_stores! {
         fn an_inline_run_of_letters_and_digits_is_a_word_and_a_uuid_is_found_by_equality() {
             let dir = tempfile::tempdir().unwrap();
-            let store = run!(S::create(dir.path(), options())).unwrap();
+            let store = run!(create_store(dir.path(), options())).unwrap();
             let schema = Schema::new(vec![
                 Column::new("id", ColumnType::String).index_equality(),
                 Column::new("text", ColumnType::String).index_words(),
@@ -4917,7 +5007,7 @@ mod tests {
     both_stores! {
         fn word_table_gives_prefix_suggestions_before_and_after_sealing() {
             let dir = tempfile::tempdir().unwrap();
-            let store = run!(S::create(dir.path(), options())).unwrap();
+            let store = run!(create_store(dir.path(), options())).unwrap();
             let frame = run!(store.create_frame("f", search_schema(true))).unwrap();
             for i in 0..30 {
                 push_search_row(&frame, i);
@@ -4928,7 +5018,7 @@ mod tests {
             run!(store.seal()).unwrap();
             assert_eq!(run!(store.words_with_prefix("us", 3)).unwrap(), ["user0", "user1", "user2"]);
             drop(store);
-            let reopened = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let reopened = run!(open_store_read_only(dir.path(), options())).unwrap();
             assert_eq!(run!(reopened.words_with_prefix("us", 100)).unwrap(), before);
             assert!(run!(reopened.words_with_prefix("zzz", 5)).unwrap().is_empty());
             assert_eq!(run!(reopened.lookup_word("timeout")).unwrap(), reopened.words().lookup("timeout"));
@@ -4942,14 +5032,14 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let opts = StoreOptions { compress_indexes: compress, ..options() };
                 {
-                    let store = run!(S::create(dir.path(), opts.clone())).unwrap();
+                    let store = run!(create_store(dir.path(), opts.clone())).unwrap();
                     let frame = run!(store.create_frame("f", search_schema(true))).unwrap();
                     for i in 0..30 {
                         push_search_row(&frame, i);
                     }
                     run!(store.seal()).unwrap();
                 }
-                let verify = || match run!(S::open_read_only(dir.path(), opts.clone())) {
+                let verify = || match run!(open_store_read_only(dir.path(), opts.clone())) {
                     Ok(store) => run!(store.verify()),
                     Err(e) => Err(e),
                 };
@@ -4983,13 +5073,13 @@ mod tests {
         fn index_files_of_an_interrupted_commit_are_cleaned_up() {
             let dir = tempfile::tempdir().unwrap();
             {
-                let store = run!(S::create(dir.path(), options())).unwrap();
+                let store = run!(create_store(dir.path(), options())).unwrap();
                 let frame = run!(store.create_frame("f", search_schema(true))).unwrap();
                 push_search_row(&frame, 1);
                 run!(store.commit()).unwrap();
             }
             std::fs::write(dir.path().join("f0-000077.idx"), b"stray").unwrap();
-            let store = run!(S::open(dir.path(), options())).unwrap();
+            let store = run!(open_store(dir.path(), options())).unwrap();
             assert!(!dir.path().join("f0-000077.idx").exists() && dir.path().join("f0-000000.idx").exists());
             assert_eq!(run!(store.frame("f")).unwrap().matches(&Query::new().word(2, "request")), 1);
     }
@@ -5000,7 +5090,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let off = StoreOptions { indexing: false, ..options() };
             {
-                let store = run!(S::create(dir.path(), off.clone())).unwrap();
+                let store = run!(create_store(dir.path(), off.clone())).unwrap();
                 let frame = run!(store.create_frame("indexed", search_schema(true))).unwrap();
                 for i in 0..70 {
                     push_search_row(&frame, i);
@@ -5018,13 +5108,13 @@ mod tests {
             assert_eq!((files(".seg"), files(".idx")), (2, 1)); // only words.idx, which sealing always writes
             std::fs::remove_file(dir.path().join("words.idx")).unwrap();
 
-            let report = run!(S::build_indexes(dir.path(), options())).unwrap();
+            let report = run!(build_store_indexes(dir.path(), options())).unwrap();
             assert_eq!(report, IndexReport { segments_indexed: 2, word_table_written: true });
             assert_eq!((files(".idx"), files(".tmp")), (3, 0));
-            let again = run!(S::build_indexes(dir.path(), options())).unwrap();
+            let again = run!(build_store_indexes(dir.path(), options())).unwrap();
             assert_eq!(again, IndexReport { segments_indexed: 0, word_table_written: false });
 
-            let store = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let store = run!(open_store_read_only(dir.path(), options())).unwrap();
             check_search(&run!(store.frame("indexed")).unwrap(), "indexes built later");
             run!(store.verify()).unwrap();
             assert_eq!(run!(store.words_with_prefix("us", 2)).unwrap(), ["user0", "user1"]);
@@ -5481,9 +5571,9 @@ mod tests {
         #[cfg(feature = "mmap")]
         fn a_reader_follows_commits_new_frames_and_a_running_search_keeps_its_snapshot() {
             let dir = tempfile::tempdir().unwrap();
-            let store = run!(S::create(dir.path(), options())).unwrap();
+            let store = run!(create_store(dir.path(), options())).unwrap();
             let writer = run!(store.create_frame("indexed", search_schema(true))).unwrap();
-            let reader = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let reader = run!(open_store_read_only(dir.path(), options())).unwrap();
             let frame = run!(reader.frame("indexed")).unwrap();
             for i in 0..40 {
                 push_search_row(&writer, i);
@@ -5747,7 +5837,7 @@ mod tests {
             let reference = Store::open_read_only(dir.path(), options()).unwrap();
             let expected = all_rows(&reference.frame("indexed").unwrap());
             for (label, cache) in settings {
-                let store = run!(S::open_read_only(dir.path(), StoreOptions { cache, ..options() })).unwrap();
+                let store = run!(open_store_read_only(dir.path(), StoreOptions { cache, ..options() })).unwrap();
                 let frame = run!(store.frame("indexed")).unwrap();
                 for round in 0..2 {
                     check_search(&frame, &format!("{label}, round {round}"));
@@ -5788,7 +5878,7 @@ mod tests {
             let shared = StoreOptions { cache: on_demand, cache_budget: Some(budget.clone()), ..options() };
             let mut stores = Vec::new();
             for dir in &dirs {
-                stores.push(run!(S::open_read_only(dir.path(), shared.clone())).unwrap());
+                stores.push(run!(open_store_read_only(dir.path(), shared.clone())).unwrap());
             }
             for round in 0..2 {
                 for (at, store) in stores.iter().enumerate() {
@@ -6087,7 +6177,7 @@ mod tests {
                     let label = format!("seal {seal}, {pending:?}, step {n}");
                     let dir = tempfile::tempdir().unwrap();
                     let fs = Fs::default();
-                    let store = run!(S::create_in(fs.clone(), dir.path(), options.clone())).unwrap();
+                    let store = run!(create_store_in(fs.clone(), dir.path(), options.clone())).unwrap();
                     let frame = run!(store.create_frame("indexed", search_schema(true))).unwrap();
                     (0..40).for_each(|i| push_search_row(&frame, i));
                     run!(store.commit()).unwrap();
@@ -6128,7 +6218,7 @@ mod tests {
                     let length = |name: &str| std::fs::metadata(dir.path().join(name)).unwrap().len();
                     assert_eq!((length("segments.bin"), length("indexes.bin")), (pack.segments_bytes, pack.indexes_bytes), "{label}");
 
-                    let reopened = run!(S::open_read_only_in(fs.clone(), dir.path(), options.clone())).expect(&label);
+                    let reopened = run!(open_store_read_only_in(fs.clone(), dir.path(), options.clone())).expect(&label);
                     let reread = run!(reopened.frame("indexed")).unwrap();
                     assert_eq!(all_rows(&reread), expected, "{label}");
                     check_search(&reread, &format!("{label}, reopened"));
@@ -6491,7 +6581,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let unindexed = StoreOptions { indexing: false, ..packed() };
             {
-                let store = run!(S::create(dir.path(), unindexed.clone())).unwrap();
+                let store = run!(create_store(dir.path(), unindexed.clone())).unwrap();
                 let frame = run!(store.create_frame("indexed", search_schema(true))).unwrap();
                 let plain = run!(store.create_frame("plain", search_schema(false))).unwrap();
                 for i in 0..100 {
@@ -6511,7 +6601,7 @@ mod tests {
             bare.pack.as_mut().unwrap().table = Part::NONE;
             std::fs::write(dir.path().join("manifest"), bare.encode()).unwrap();
 
-            let report = run!(S::build_indexes(dir.path(), options())).unwrap();
+            let report = run!(build_store_indexes(dir.path(), options())).unwrap();
             assert_eq!(report, IndexReport { segments_indexed: 2, word_table_written: true });
             assert_eq!(folder_files(dir.path()), PACKED_FILES);
             let built = read_manifest(dir.path()).unwrap();
@@ -6519,11 +6609,11 @@ mod tests {
             assert_eq!((indexed(&built, 0), indexed(&built, 1)), (2, 0), "only the dataframe with flagged columns");
             assert!(built.pack.unwrap().indexes_bytes > sealed.pack.unwrap().indexes_bytes && built.pack.unwrap().table != Part::NONE);
             let bytes = std::fs::read(dir.path().join("manifest")).unwrap();
-            let again = run!(S::build_indexes(dir.path(), options())).unwrap();
+            let again = run!(build_store_indexes(dir.path(), options())).unwrap();
             assert_eq!(again, IndexReport { segments_indexed: 0, word_table_written: false });
             assert_eq!(std::fs::read(dir.path().join("manifest")).unwrap(), bytes, "nothing to add writes nothing");
 
-            let store = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let store = run!(open_store_read_only(dir.path(), options())).unwrap();
             let frame = run!(store.frame("indexed")).unwrap();
             check_search(&frame, "indexes built later");
             check_search(&run!(store.frame("plain")).unwrap(), "plain");
@@ -6585,7 +6675,7 @@ mod tests {
         fn commit_if_due_commits_by_rows_bytes_and_age() {
             let dir = tempfile::tempdir().unwrap();
             let policy = CommitPolicy { max_bytes: u64::MAX, max_age: None };
-            let store = run!(S::create(dir.path(), StoreOptions { segment_rows: 10, commit_policy: policy, ..options() })).unwrap();
+            let store = run!(create_store(dir.path(), StoreOptions { segment_rows: 10, commit_policy: policy, ..options() })).unwrap();
             let frame = run!(store.create_frame("logs", schema())).unwrap();
             for id in 0..9 {
                 push(&frame, id);
@@ -6597,7 +6687,7 @@ mod tests {
             drop((frame, store));
 
             let by_bytes = StoreOptions { commit_policy: CommitPolicy { max_bytes: 4000, max_age: None }, ..options() };
-            let store = run!(S::open(dir.path(), by_bytes)).unwrap();
+            let store = run!(open_store(dir.path(), by_bytes)).unwrap();
             let frame = run!(store.frame("logs")).unwrap();
             let mut id = 10;
             let trigger = loop {
@@ -6615,17 +6705,17 @@ mod tests {
 
             let options =
                 StoreOptions { commit_policy: CommitPolicy { max_bytes: u64::MAX, max_age: Some(Duration::from_millis(40)) }, ..options() };
-            let store = run!(S::open(dir.path(), options.clone())).unwrap();
+            let store = run!(open_store(dir.path(), options.clone())).unwrap();
             assert_eq!(run!(store.commit_if_due()).unwrap(), None, "nothing pending");
             push(&run!(store.frame("logs")).unwrap(), 100);
             assert_eq!(run!(store.commit_if_due()).unwrap(), None, "too young");
             drop(store);
             std::thread::sleep(Duration::from_millis(60));
             // the age of the oldest pending row survives a restart
-            let store = run!(S::open(dir.path(), options)).unwrap();
+            let store = run!(open_store(dir.path(), options)).unwrap();
             assert_eq!(run!(store.commit_if_due()).unwrap(), Some(CommitTrigger::Age));
             assert_eq!(run!(store.commit_if_due()).unwrap(), None);
-            let reader = run!(S::open_read_only(dir.path(), StoreOptions::default())).unwrap();
+            let reader = run!(open_store_read_only(dir.path(), StoreOptions::default())).unwrap();
             assert!(matches!(run!(reader.commit_if_due()), Err(Error::ReadOnly)));
     }
     }
@@ -7188,7 +7278,7 @@ mod tests {
         fn one_open_segment_file_is_enough() {
             let dir = tempfile::tempdir().unwrap();
             {
-                let store = run!(S::create(dir.path(), options())).unwrap();
+                let store = run!(create_store(dir.path(), options())).unwrap();
                 let frame = run!(store.create_frame("logs", search_schema(true))).unwrap();
                 for segment in 0..6 {
                     (segment * 30..segment * 30 + 30).for_each(|i| push_search_row(&frame, i));
@@ -7196,7 +7286,7 @@ mod tests {
                 }
                 run!(store.seal()).unwrap();
             }
-            let store = run!(S::open_read_only(dir.path(), StoreOptions { cache_bytes: 0, ..options() })).unwrap();
+            let store = run!(open_store_read_only(dir.path(), StoreOptions { cache_bytes: 0, ..options() })).unwrap();
             let frame = run!(store.frame("logs")).unwrap();
             assert_eq!((store.max_open_segments(), store.open_segment_files()), (64, 6));
             let expected = all_rows(&frame);
@@ -7217,9 +7307,9 @@ mod tests {
     both_stores! {
         fn pushes_and_commits_on_other_threads_keep_every_row() {
             let dir = tempfile::tempdir().unwrap();
-            let store = Arc::new(run!(S::create(dir.path(), options())).unwrap());
+            let store = Arc::new(run!(create_store(dir.path(), options())).unwrap());
             let frame = run!(store.create_frame("logs", schema())).unwrap();
-            let reader = run!(S::open_read_only(dir.path(), options())).unwrap();
+            let reader = run!(open_store_read_only(dir.path(), options())).unwrap();
             let seen = run!(reader.frame("logs")).unwrap();
             let done = Arc::new(AtomicBool::new(false));
             // two of them: one finds the other at the commit gate and waits there (parked, or as a task)
@@ -7519,15 +7609,15 @@ mod tests {
     #[derive(Clone)]
     struct AsyncTestFs {
         controls: TestFs,
-        pool: PoolFs,
+        pool: PoolFs<TestPool>,
         /// The test's file system plays the store: it owns the pool that its [`PoolFs`] runs on.
-        _owner: Arc<GkThreadPool>,
+        _owner: Arc<TestPool>,
     }
 
     impl Default for AsyncTestFs {
         fn default() -> Self {
-            let owner = Arc::new(GkThreadPool::new(2));
-            Self { controls: TestFs::default(), pool: PoolFs::new(&*owner), _owner: owner }
+            let owner = Arc::new(TestPool::new(2));
+            Self { controls: TestFs::default(), pool: PoolFs::new((*owner).clone()), _owner: owner }
         }
     }
 
@@ -7540,7 +7630,7 @@ mod tests {
     }
 
     struct AsyncTestFile {
-        file: PoolFile,
+        file: PoolFile<TestPool>,
         path: PathBuf,
         state: Arc<TestFsState>,
     }
@@ -7640,7 +7730,7 @@ mod tests {
                 .unwrap()
             };
 
-            let store = run!(S::create_in(fs.clone(), dir.path(), options())).unwrap();
+            let store = run!(create_store_in(fs.clone(), dir.path(), options())).unwrap();
             let (_, created) = fs.counts();
             assert!(created >= 2, "the heap header and the manifest are written through the file system");
             let frame = run!(store.create_frame("logs", schema())).unwrap();
@@ -7652,7 +7742,7 @@ mod tests {
             (50..60).for_each(|id| _ = row(&frame, id));
             drop((frame, store));
 
-            let store = run!(S::open_in(fs.clone(), dir.path(), options())).unwrap();
+            let store = run!(open_store_in(fs.clone(), dir.path(), options())).unwrap();
             let frame = run!(store.frame("logs")).unwrap();
             // the pending rows are recovered from the mapped files, which the file system does not see
             let recovered = if cfg!(feature = "mmap") { 10 } else { 0 };
@@ -7669,7 +7759,7 @@ mod tests {
             drop((frame, store));
 
             let (before, writes) = fs.counts();
-            let store = run!(S::open_read_only_in(fs.clone(), dir.path(), options())).unwrap();
+            let store = run!(open_store_read_only_in(fs.clone(), dir.path(), options())).unwrap();
             let frame = run!(store.frame("logs")).unwrap();
             assert_eq!(run!(frame.len()).unwrap(), 61 + recovered);
             assert_eq!(run!(frame.row(60 + recovered)).unwrap()[0], OwnedValue::U64(70));
@@ -7680,7 +7770,7 @@ mod tests {
             let (after, _) = fs.counts();
             assert!(after >= before + 5, "the manifest, the heap and three segments are read: {before} -> {after}");
             assert_eq!(fs.counts().1, writes, "a read-only store writes nothing");
-            let report = run!(S::build_indexes_in(fs.clone(), dir.path(), options())).unwrap();
+            let report = run!(build_store_indexes_in(fs.clone(), dir.path(), options())).unwrap();
             assert_eq!(report, IndexReport { segments_indexed: 0, word_table_written: false });
 
             // every file of the folder was made through the file system, except the lock and the pending files
@@ -7736,7 +7826,7 @@ mod tests {
                     let label = format!("seal {seal}, {pending:?}, step {n}");
                     let dir = tempfile::tempdir().unwrap();
                     let fs = Fs::default();
-                    let store = run!(S::create_in(fs.clone(), dir.path(), options.clone())).unwrap();
+                    let store = run!(create_store_in(fs.clone(), dir.path(), options.clone())).unwrap();
                     let frame = run!(store.create_frame("logs", schema())).unwrap();
                     (0..20).for_each(|id| _ = push(&frame, id));
                     run!(store.commit()).unwrap();
@@ -7762,7 +7852,7 @@ mod tests {
                     assert_eq!(run!(frame.pending_rows()).unwrap(), 0, "{label}");
                     drop((frame, store));
 
-                    let reopened = run!(S::open_read_only_in(fs.clone(), dir.path(), options.clone())).expect(&label);
+                    let reopened = run!(open_store_read_only_in(fs.clone(), dir.path(), options.clone())).expect(&label);
                     let rows = all_rows(&run!(reopened.frame("logs")).unwrap());
                     assert_eq!(rows.len(), 42, "{label}");
                     assert_eq!(rows[..41], expected[..], "{label}");
@@ -7784,7 +7874,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let fs = Fs::default();
                 let options = StoreOptions { pending, ..options() };
-                let store = Arc::new(run!(S::create_in(fs.clone(), dir.path(), options.clone())).unwrap());
+                let store = Arc::new(run!(create_store_in(fs.clone(), dir.path(), options.clone())).unwrap());
                 let frame = run!(store.create_frame("logs", schema())).unwrap();
                 (0..20).for_each(|id| _ = push(&frame, id));
                 run!(store.commit()).unwrap();
@@ -7826,7 +7916,7 @@ mod tests {
                 let rows = all_rows(&frame);
                 assert_eq!((rows.len(), &rows[..30]), (32, &expected[..]), "{label}");
                 drop((frame, store));
-                let reopened = run!(S::open_read_only_in(fs.clone(), dir.path(), options)).expect(&label);
+                let reopened = run!(open_store_read_only_in(fs.clone(), dir.path(), options)).expect(&label);
                 assert_eq!(all_rows(&run!(reopened.frame("logs")).unwrap()), rows, "{label}");
                 run!(reopened.verify()).expect(&label);
                 assert_eq!(reopened.recovery(), RecoveryReport::default(), "{label}");
@@ -7872,7 +7962,7 @@ mod tests {
         fn a_commit_that_panicked_is_an_error_afterwards() {
             let dir = tempfile::tempdir().unwrap();
             let fs = Fs::default();
-            let store = run!(S::create_in(fs.clone(), dir.path(), options())).unwrap();
+            let store = run!(create_store_in(fs.clone(), dir.path(), options())).unwrap();
             let frame = run!(store.create_frame("logs", schema())).unwrap();
             (0..10).for_each(|id| _ = push(&frame, id));
             fs.state.panics.store(true, Ordering::SeqCst);
@@ -7888,7 +7978,7 @@ mod tests {
             assert_eq!(all_rows(&frame).len(), 10, "the rows stay readable");
             drop((frame, store));
             // the panic came before the manifest: the rows are still pending for the next writer (in mapped files)
-            let reopened = run!(S::open_in(fs, dir.path(), options())).unwrap();
+            let reopened = run!(open_store_in(fs, dir.path(), options())).unwrap();
             let rows = if cfg!(feature = "mmap") { 10 } else { 0 };
             assert_eq!(all_rows(&run!(reopened.frame("logs")).unwrap()).len(), rows);
             run!(reopened.commit()).unwrap();
@@ -7941,25 +8031,26 @@ mod tests {
     fn async_futures_are_send() {
         fn is_send<T: Send>(_: &T) {}
         fn is_send_and_sync<T: Send + Sync>() {}
-        is_send_and_sync::<AsyncStore>();
-        is_send_and_sync::<AsyncFrame>();
-        is_send_and_sync::<AsyncRowIds<'static>>();
-        is_send_and_sync::<AsyncFrameRows<'static>>();
+        type TestFs = PoolFs<TestPool>;
+        is_send_and_sync::<AsyncStore<TestFs>>();
+        is_send_and_sync::<AsyncFrame<TestFs>>();
+        is_send_and_sync::<AsyncRowIds<'static, TestFs>>();
+        is_send_and_sync::<AsyncFrameRows<'static, TestFs>>();
 
         let dir = tempfile::tempdir().unwrap();
-        let owner = Arc::new(GkThreadPool::new(2));
-        let (path, fs) = (dir.path().join("store"), PoolFs::new(&*owner));
-        is_send(&AsyncStore::create(&path, options()));
-        is_send(&AsyncStore::open(&path, options()));
-        is_send(&AsyncStore::open_read_only(&path, options()));
-        is_send(&AsyncStore::build_indexes(&path, options()));
+        let owner = Arc::new(TestPool::new(2));
+        let (path, fs) = (dir.path().join("store"), PoolFs::new((*owner).clone()));
+        is_send(&AsyncStore::create((*owner).clone(), &path, options()));
+        is_send(&AsyncStore::open((*owner).clone(), &path, options()));
+        is_send(&AsyncStore::open_read_only((*owner).clone(), &path, options()));
+        is_send(&AsyncStore::build_indexes((*owner).clone(), &path, options()));
         is_send(&AsyncStore::create_in(fs.clone(), &path, options()));
         is_send(&AsyncStore::open_in(fs.clone(), path.clone(), options()));
         is_send(&AsyncStore::open_read_only_in(fs.clone(), path.as_path(), options()));
         is_send(&AsyncStore::build_indexes_in(fs, &path, options()));
         assert!(!path.exists(), "a future that is not polled does nothing");
 
-        let store = block_on(AsyncStore::create(&path, options())).0.unwrap();
+        let store = block_on(AsyncStore::create((*owner).clone(), &path, options())).0.unwrap();
         is_send(&store.create_frame("other", schema()));
         is_send(&store.frame("logs"));
         is_send(&store.frame_names());
@@ -8185,7 +8276,7 @@ mod tests {
                 store.seal().unwrap();
             }
             {
-                let store = block_on(AsyncStore::create(async_dir.path(), options.clone())).0.unwrap();
+                let store = block_on(AsyncStore::create(TestPool::new(2), async_dir.path(), options.clone())).0.unwrap();
                 let logs = block_on(store.create_frame("logs", schema())).0.unwrap();
                 let search = block_on(store.create_frame("search", search_schema(true))).0.unwrap();
                 fill(0..70, &logs, &search);
@@ -8211,7 +8302,7 @@ mod tests {
 
             // each reads what the other wrote
             let blocking = Store::open_read_only(async_dir.path(), options.clone()).unwrap();
-            let asynchronous = block_on(AsyncStore::open_read_only(sync_dir.path(), options.clone())).0.unwrap();
+            let asynchronous = block_on(AsyncStore::open_read_only(TestPool::new(2), sync_dir.path(), options.clone())).0.unwrap();
             for name in ["logs", "search"] {
                 let (a, b) = (blocking.frame(name).unwrap(), block_on(asynchronous.frame(name)).0.unwrap());
                 assert_eq!(a.all_rows(), b.all_rows(), "variant {n}: {name}");
@@ -8224,7 +8315,10 @@ mod tests {
             // and an index built later by either is the same file
             if !options.indexing {
                 assert_eq!(Store::build_indexes(sync_dir.path(), options.clone()).unwrap().segments_indexed, 3);
-                assert_eq!(block_on(AsyncStore::build_indexes(async_dir.path(), options.clone())).0.unwrap().segments_indexed, 3);
+                assert_eq!(
+                    block_on(AsyncStore::build_indexes(TestPool::new(2), async_dir.path(), options.clone())).0.unwrap().segments_indexed,
+                    3
+                );
                 let (expected, got) = (committed(sync_dir.path()), committed(async_dir.path()));
                 assert_eq!(names(&got), names(&expected), "variant {n}");
                 assert!(got == expected, "variant {n}: the index files built later differ");
@@ -8232,55 +8326,51 @@ mod tests {
         }
     }
 
-    /// Whether the store holds the owner of its pool: the pool's own answer (`GkThreadPool::is_my_pool`).
-    fn owns_pool<F: AsyncFileSystem>(store: &AsyncStore<F>) -> bool {
-        store.get_threadpool().is_some_and(|pool| pool.is_my_pool())
-    }
-
     /// A store that is given a pool (a clone) runs on it, shares it with the program and does not own it.
     #[test]
     fn an_async_store_given_a_pool_runs_on_it() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = GkThreadPool::new(3);
-        let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
-        assert!(!owns_pool(&store));
-        assert_eq!(store.pool_handle().unwrap().stats().threads, 3);
+        let pool = TestPool::new(3);
+        let store = block_on(AsyncStoreBuilder::new().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
+        assert!(!store.get_threadpool().is_my_pool());
+        assert_eq!(store.get_threadpool().stats().threads, 3);
         // the store works on it, and the program can spawn on it too
         block_on(store.create_frame("logs", schema())).0.unwrap();
         assert_eq!(block_on(pool.spawn(|| 5)).0.unwrap(), 5);
         drop(store);
-        // the other ways in with a pool of the program's: the builder's other methods, and a file system of the caller's
-        let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).open(dir.path(), options())).0.unwrap();
-        assert!(!owns_pool(&store));
+        // the other ways in with a pool of the program's: the builder's other methods and the constructors with a pool
+        let store = block_on(AsyncStore::open(pool.clone(), dir.path(), options())).0.unwrap();
+        assert!(!store.get_threadpool().is_my_pool());
         drop(store);
-        let reader = block_on(AsyncStore::builder().thread_pool(pool.clone()).open_read_only(dir.path(), options())).0.unwrap();
-        assert!(!owns_pool(&reader));
+        let reader = block_on(AsyncStore::build_indexes(pool.clone(), dir.path(), options())).0;
+        assert!(reader.is_ok());
+        let reader = block_on(AsyncStoreBuilder::new().thread_pool(pool.clone()).open_read_only(dir.path(), options())).0.unwrap();
+        assert!(!reader.get_threadpool().is_my_pool());
         drop(reader);
-        block_on(AsyncStore::builder().thread_pool(pool.clone()).build_indexes(dir.path(), options())).0.unwrap();
-        // a file system of the caller's runs on whatever its caller keeps: the store holds no pool for it
-        let store = block_on(AsyncStore::open_in(PoolFs::new(&pool), dir.path(), options())).0.unwrap();
-        assert!(!owns_pool(&store));
-        assert!(store.get_threadpool().is_none());
+        block_on(AsyncStoreBuilder::new().thread_pool(pool.clone()).build_indexes(dir.path(), options())).0.unwrap();
+        // a file system of the caller's runs on whatever its caller keeps: the store holds that file system's pool
+        let store = block_on(AsyncStore::open_in(PoolFs::new(pool.clone()), dir.path(), options())).0.unwrap();
+        assert!(!store.get_threadpool().is_my_pool());
         // the program's owner is the one that can shut it down
         drop(store);
         assert!(pool.is_my_pool() && pool.shutdown_timeout(std::time::Duration::from_secs(30)));
     }
 
-    /// The pool of a store is any [`StorePool`]: a type of another engine's shape, which forwards to a `GkThreadPool`, runs
-    /// a store as the `GkThreadPool` does, with only `BlockingExecutor` implemented.
+    /// The pool of a store is any [`StorePool`]: a type of another engine's shape, which forwards to a [`TestPool`], runs
+    /// a store as that pool does, with only `BlockingExecutor` implemented.
     #[test]
     fn an_async_store_given_another_pool_type_runs_on_it() {
-        use adaptif_gatotkaca_threadpool::{JoinError, JoinHandle};
+        use crate::fs::tests::{TestHandle, TestPoolError};
 
-        /// A handle of another engine's shape: it forwards every call to a `GkThreadPool`.
+        /// A handle of another engine's shape: it forwards every call to a [`TestPool`].
         #[derive(Clone)]
-        struct Forwarding(GkThreadPool);
+        struct Forwarding(TestPool);
 
         impl BlockingExecutor for Forwarding {
-            type Error = JoinError;
-            type Handle<R: Send + 'static> = JoinHandle<R>;
+            type Error = TestPoolError;
+            type Handle<R: Send + 'static> = TestHandle<R>;
 
-            fn spawn<F, R>(&self, func: F) -> JoinHandle<R>
+            fn spawn<F, R>(&self, func: F) -> TestHandle<R>
             where
                 F: FnOnce() -> R + Send + 'static,
                 R: Send + 'static,
@@ -8299,50 +8389,24 @@ mod tests {
 
         // nothing else to implement: a `BlockingExecutor` that is `Clone + Send + Sync + 'static` is a pool of a store
         let dir = tempfile::tempdir().unwrap();
-        let pool = GkThreadPool::new(2);
-        let store = block_on(AsyncStore::builder().thread_pool(Forwarding(pool.clone())).create(dir.path(), options())).0.unwrap();
-        assert!(!store.get_threadpool().is_some_and(|handle| handle.is_my_pool()));
+        let pool = TestPool::new(2);
+        let store = block_on(AsyncStoreBuilder::new().thread_pool(Forwarding(pool.clone())).create(dir.path(), options())).0.unwrap();
+        assert!(!store.get_threadpool().is_my_pool());
         let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
         (0..5).for_each(|id| _ = push(&frame, id));
         block_on(store.commit()).0.unwrap();
         drop((frame, store));
-        let reader = block_on(AsyncStore::builder().thread_pool(Forwarding(pool.clone())).open_read_only(dir.path(), options())).0.unwrap();
+        let reader =
+            block_on(AsyncStoreBuilder::new().thread_pool(Forwarding(pool.clone())).open_read_only(dir.path(), options())).0.unwrap();
         assert_eq!(block_on(block_on(reader.frame("logs")).0.unwrap().len()).0.unwrap(), 5);
         drop(reader);
         assert!(pool.is_my_pool() && pool.shutdown_timeout(std::time::Duration::from_secs(30)));
     }
 
-    /// A store that is given none makes its own pool and holds its owner.
+    /// A store that is given the owner of a pool ends the pool with its drop, whatever is left of its dataframes: a file
+    /// call of a dataframe that outlived the store is cancelled.
     #[test]
-    fn an_async_store_without_a_pool_makes_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = block_on(AsyncStore::create(dir.path(), options())).0.unwrap();
-        assert!(owns_pool(&store));
-        assert_eq!(store.pool_handle().unwrap().stats().threads, 2);
-        let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
-        (0..5).for_each(|id| _ = push(&frame, id));
-        block_on(store.commit()).0.unwrap();
-        drop((frame, store));
-        for builder in [AsyncStore::builder(), AsyncStore::builder().clone()] {
-            let reader = block_on(builder.open_read_only(dir.path(), options())).0.unwrap();
-            assert!(owns_pool(&reader));
-            assert_eq!(block_on(block_on(reader.frame("logs")).0.unwrap().len()).0.unwrap(), 5);
-        }
-        assert!(owns_pool(&block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap()));
-        // each store made its own: shutting one down leaves the other working
-        let (first, second) = (
-            block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap(),
-            block_on(AsyncStore::open_read_only(dir.path(), options())).0.unwrap(),
-        );
-        assert!(first.pool_handle().unwrap().shutdown_timeout(std::time::Duration::from_secs(30)));
-        assert_eq!(block_on(block_on(second.frame("logs")).0.unwrap().row(0)).0.unwrap()[0], OwnedValue::U64(0));
-    }
-
-    /// The pool that a store made ends with the store, whatever is left of its dataframes: the owner's drop shuts it down
-    /// for every clone, and a file call of a dataframe that outlived the store is cancelled. A pool that the program gave
-    /// goes on working: the store held a clone, and the program holds the owner.
-    #[test]
-    fn a_pool_that_a_store_made_ends_with_the_store() {
+    fn a_store_given_the_owner_of_a_pool_ends_it_with_the_store() {
         let dir = tempfile::tempdir().unwrap();
         // sealed: a reader follows nobody, so a read goes straight to the file calls
         let writer = Store::create(dir.path(), options()).unwrap();
@@ -8350,31 +8414,44 @@ mod tests {
         (0..5).for_each(|id| _ = push(&logs, id));
         writer.seal().unwrap();
         drop((logs, writer));
-        let program_pool = GkThreadPool::new(2);
-        for given in [None, Some(program_pool.clone())] {
-            let builder = given.map_or_else(AsyncStore::builder, |pool| AsyncStore::builder().thread_pool(pool));
-            // a fresh reader: the first row's block is not cached, so the read needs a file call
-            let reader = block_on(builder.open_read_only(dir.path(), options())).0.unwrap();
-            let frame = block_on(reader.frame("logs")).0.unwrap();
-            let (own, observer) = (owns_pool(&reader), reader.pool_handle().unwrap().clone());
-            drop(reader);
-            if own {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while observer.stats().threads != 0 {
-                    assert!(std::time::Instant::now() < deadline, "the pool of a dropped store kept its threads");
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                let error = block_on(frame.row(0)).0.unwrap_err();
-                assert!(matches!(&error, Error::Io(_)) && error.to_string().contains("cancelled"), "{error}");
-            } else {
-                assert_eq!(block_on(frame.row(0)).0.unwrap()[0], OwnedValue::U64(0), "a given pool keeps working");
-            }
+        let pool = TestPool::new(2);
+        // a fresh reader: the first row's block is not cached, so the read needs a file call
+        let reader = block_on(AsyncStoreBuilder::new().thread_pool(pool).open_read_only(dir.path(), options())).0.unwrap();
+        let frame = block_on(reader.frame("logs")).0.unwrap();
+        assert!(reader.get_threadpool().is_my_pool());
+        let observer = reader.get_threadpool().clone();
+        assert!(!observer.is_my_pool());
+        drop(reader);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while observer.stats().threads != 0 {
+            assert!(std::time::Instant::now() < deadline, "the pool of a dropped store kept its threads");
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        let error = block_on(frame.row(0)).0.unwrap_err();
+        assert!(matches!(&error, Error::Io(_)) && error.to_string().contains("cancelled"), "{error}");
+    }
+
+    /// A pool that the program gave (a clone of the owner it keeps) goes on working after the store is dropped: the store
+    /// held a clone.
+    #[test]
+    fn a_store_given_a_clone_of_a_pool_leaves_it_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Store::create(dir.path(), options()).unwrap();
+        let logs = writer.create_frame("logs", schema()).unwrap();
+        (0..5).for_each(|id| _ = push(&logs, id));
+        writer.seal().unwrap();
+        drop((logs, writer));
+        let program_pool = TestPool::new(2);
+        let reader = block_on(AsyncStoreBuilder::new().thread_pool(program_pool.clone()).open_read_only(dir.path(), options())).0.unwrap();
+        let frame = block_on(reader.frame("logs")).0.unwrap();
+        assert!(!reader.get_threadpool().is_my_pool());
+        drop(reader);
+        assert_eq!(block_on(frame.row(0)).0.unwrap()[0], OwnedValue::U64(0), "a given pool keeps working");
         assert_eq!(block_on(program_pool.spawn(|| 9)).0.unwrap(), 9);
     }
 
     /// A dataframe of a read-only store that follows a writer cannot pick up the writer's commits once its store is dropped:
-    /// its reads fail (with the pool of the store, or without), not answer from the last snapshot.
+    /// its reads fail, not answer from the last snapshot.
     #[test]
     #[cfg(feature = "mmap")]
     fn a_following_dataframe_fails_when_its_store_is_dropped() {
@@ -8383,14 +8460,12 @@ mod tests {
         let logs = writer.create_frame("logs", schema()).unwrap();
         (0..5).for_each(|id| _ = push(&logs, id));
         writer.commit().unwrap();
-        for given in [None, Some(GkThreadPool::new(2))] {
-            let builder = given.map_or_else(AsyncStore::builder, |pool| AsyncStore::builder().thread_pool(pool));
-            let reader = block_on(builder.open_read_only(dir.path(), options())).0.unwrap();
-            let frame = block_on(reader.frame("logs")).0.unwrap();
-            drop(reader);
-            for error in [block_on(frame.len()).0.unwrap_err(), block_on(frame.row(0)).0.unwrap_err()] {
-                assert!(matches!(&error, Error::Io(_)) && error.to_string().contains(crate::fs::STORE_GONE), "{error}");
-            }
+        let pool = TestPool::new(2);
+        let reader = block_on(AsyncStoreBuilder::new().thread_pool(pool.clone()).open_read_only(dir.path(), options())).0.unwrap();
+        let frame = block_on(reader.frame("logs")).0.unwrap();
+        drop(reader);
+        for error in [block_on(frame.len()).0.unwrap_err(), block_on(frame.row(0)).0.unwrap_err()] {
+            assert!(matches!(&error, Error::Io(_)) && error.to_string().contains(crate::fs::STORE_GONE), "{error}");
         }
         drop((logs, writer));
     }
@@ -8403,8 +8478,8 @@ mod tests {
         use std::task::{Context, Waker};
         let dir = tempfile::tempdir().unwrap();
         // a pool of its own, which the test can hold still
-        let pool = GkThreadPool::new(1);
-        let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
+        let pool = TestPool::new(1);
+        let store = block_on(AsyncStoreBuilder::new().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
         let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
         (0..30).for_each(|id| _ = push(&frame, id));
         block_on(store.commit()).0.unwrap();
@@ -8433,7 +8508,7 @@ mod tests {
         drop((frame, store));
 
         // with a mapped buffer nothing is lost: the open finishes the commit that was left
-        let reopened = block_on(AsyncStore::open(dir.path(), options())).0.unwrap();
+        let reopened = block_on(AsyncStore::open(TestPool::new(2), dir.path(), options())).0.unwrap();
         let frame = block_on(reopened.frame("logs")).0.unwrap();
         let rows = if cfg!(feature = "mmap") { 61 } else { 50 };
         assert_eq!(frame.all_rows().len(), rows);
@@ -8816,8 +8891,8 @@ mod tests {
         drop((writer, store));
         // a pool of its own, which the test can hold still, and a fresh reader: the first row's block is not cached, so
         // `next` awaits a file call
-        let pool = GkThreadPool::new(1);
-        let reader = block_on(AsyncStore::builder().thread_pool(pool.clone()).open_read_only(dir.path(), options())).0.unwrap();
+        let pool = TestPool::new(1);
+        let reader = block_on(AsyncStoreBuilder::new().thread_pool(pool.clone()).open_read_only(dir.path(), options())).0.unwrap();
         let frame = block_on(reader.frame("logs")).0.unwrap();
         let mut rows = frame.rows();
         let release = crate::fs::tests::block(&pool);
@@ -8837,8 +8912,8 @@ mod tests {
     fn a_create_frame_future_dropped_half_way_stops_further_changes() {
         use std::task::{Context, Waker};
         let dir = tempfile::tempdir().unwrap();
-        let pool = GkThreadPool::new(1);
-        let store = block_on(AsyncStore::builder().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
+        let pool = TestPool::new(1);
+        let store = block_on(AsyncStoreBuilder::new().thread_pool(pool.clone()).create(dir.path(), options())).0.unwrap();
         let frame = block_on(store.create_frame("logs", schema())).0.unwrap();
         (0..10).for_each(|id| _ = push(&frame, id));
         let release = crate::fs::tests::block(&pool);
@@ -8854,7 +8929,7 @@ mod tests {
         }
         drop((frame, store));
 
-        let reopened = block_on(AsyncStore::open(dir.path(), options())).0.unwrap();
+        let reopened = block_on(AsyncStore::open(TestPool::new(2), dir.path(), options())).0.unwrap();
         let names = block_on(reopened.frame_names()).0.unwrap();
         assert!(names == ["logs"] || names == ["logs", "more"], "{names:?}");
         let frame = block_on(reopened.frame("logs")).0.unwrap();

@@ -3,10 +3,16 @@
 version = 4
 
 [[package]]
+name = "adaptif-gatotkaca-arc"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9034e1ce24d2b5f6d3fc8748d52e4377ec0d16513062c7e6ff3625fa1a18cfa"
+
+[[package]]
 name = "adaptif-gatotkaca-logsquash"
 version = "0.10.0"
 dependencies = [
- "adaptif-gatotkaca-threadpool",
+ "adaptif-gatotkaca-threadpool-interface",
  "adaptif-gatotkaca-utils",
  "arc-swap",
  "base64",
@@ -31,12 +37,20 @@ dependencies = [
 
 [[package]]
 name = "adaptif-gatotkaca-threadpool"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5f0e19606a52ac12ad93b6e89e4da282b77e4203e8569899f470f5638ab3c71"
+checksum = "70b7cb29b8c5f432cc177a11489b30c3d889ec1559100e1050b9fe7b2271ea92"
 dependencies = [
+ "adaptif-gatotkaca-arc",
+ "adaptif-gatotkaca-threadpool-interface",
  "crossbeam-utils",
 ]
+
+[[package]]
+name = "adaptif-gatotkaca-threadpool-interface"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd9694fb00625b7fd39158d0eaed5704001607b7fed900a7e0b62ee178f7250f"
 
 [[package]]
 name = "adaptif-gatotkaca-utils"
@@ -449,6 +463,17 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "logsquash-tests"
+version = "0.0.0"
+dependencies = [
+ "adaptif-gatotkaca-logsquash",
+ "adaptif-gatotkaca-threadpool",
+ "bytes",
+ "loom",
+ "tempfile",
+]
 
 [[package]]
 name = "loom"

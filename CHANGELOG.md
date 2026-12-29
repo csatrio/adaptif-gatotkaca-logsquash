@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+The crate depends on `adaptif-gatotkaca-threadpool-interface` alone; the caller supplies the blocking executor of an
+`AsyncStore` (`DESIGN.md` decision 220). Breaking for code that relied on the store making a pool or on the concrete
+`GkThreadPool`; the on-disk format is unchanged.
+
+### Added
+
+- `AsyncStoreBuilder::new()`: a builder that holds no pool until `thread_pool(pool)` gives one. `BlockingExecutor` (of
+  `adaptif-gatotkaca-threadpool-interface`) is re-exported at the crate root instead of `GkThreadPool`.
+- A separate, unpublished workspace crate `logsquash-tests/` (`publish = false`) holds the integration tests and the
+  loom models. Only it depends on `adaptif-gatotkaca-threadpool` (0.5.0); `logsquash-tests/tests/async_store.rs` runs an
+  `AsyncStore` on a `GkThreadPool`. The main crate's unit tests use a test-only `TestPool` (in `src/fs.rs`'s tests),
+  and the asynchronous examples implement a small executor in `examples/common/executor.rs`, so the main crate has no
+  `adaptif-gatotkaca-threadpool` in its dependencies or dev-dependencies.
+
+### Changed (breaking)
+
+- **`adaptif-gatotkaca-threadpool` is removed as a dependency:** the crate depends on
+  `adaptif-gatotkaca-threadpool-interface` 0.1.0 only and makes no pool of its own. There is no default executor, no
+  `own_pool`, no `logsquash-io-<n>` threads, and `GkThreadPool` is no longer re-exported.
+- **A pool is mandatory:** `AsyncStoreBuilder::new().thread_pool(pool)` (was `AsyncStore::builder().thread_pool(pool)`),
+  and the constructors without a builder take the pool first: `AsyncStore::create(pool, path, options)`, `open(pool,
+  path, options)`, `open_read_only(pool, path, options)` and `build_indexes(pool, path, options)`. `create`, `open`,
+  `open_read_only` and `build_indexes` of `AsyncStoreBuilder` exist only after `thread_pool` was called.
+- **Types:** `AsyncStore<F>` no longer has the pool type parameter (`AsyncStore<PoolFs<P>>` carries the pool in the file
+  system), and `AsyncStore`, `AsyncFrame`, `AsyncRowIds`, `AsyncFrameRows`, `PoolFs` and `PoolFile` have no default type
+  parameter any more. `get_threadpool()` is on `AsyncStore<PoolFs<P>>` and returns `&P` (was `Option<&(impl
+  BlockingExecutor + Clone)>` on any store; a store made with a file system of your own has no such method).
+- **Ownership is the handle's:** the store keeps the handle it is given. Give a **clone** and keep the owner to share
+  the pool and let it outlive the store; give the owner and the pool ends with the store (a dataframe or cursor that
+  outlived it gets `Error::Io` ("task was cancelled") from its file calls). `Store::open_in` and `open_read_only_in`
+  move their file system into the store rather than rebuilding it from a clone, so an owner handle is dropped with the
+  store and not before.
+
 ## [0.10.0] - 2026-12-28
 
 A commit takes a fraction of the memory it took, a store's cache has a limit by default, and several stores can share

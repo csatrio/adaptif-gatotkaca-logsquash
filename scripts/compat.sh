@@ -19,7 +19,7 @@ old="$repo/compat/v09/target/release/compat-v09"
 # The target directories are named here, so that the binaries are where this script looks for them whatever
 # CARGO_TARGET_DIR says.
 build_new() {
-    cargo build --release -q --manifest-path "$repo/Cargo.toml" --target-dir "$repo/target" --example compat_folder
+    cargo build --release -q -p adaptif-gatotkaca-logsquash --manifest-path "$repo/Cargo.toml" --target-dir "$repo/target" --example compat_folder
 }
 
 build_old() {

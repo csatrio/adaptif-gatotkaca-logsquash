@@ -34,7 +34,7 @@
 //! # Checks
 //!
 //! `just miri` runs the tests of this module that need no store, and `just loom` runs models of the close handshake
-//! and of the flush condition (`tests/loom_ingest.rs`) over the counters of this module (`Lane`, `Flush`) and a
+//! and of the flush condition (`logsquash-tests/tests/loom_ingest.rs`) over the counters of this module (`Lane`, `Flush`) and a
 //! stand-in for the channel; run both when this file changes. Under `--cfg gk_loom` the counters and the close flag
 //! are loom's, so only the loom models may use them then.
 
@@ -67,7 +67,7 @@ mod model {
     }
 }
 
-// The loom models (`tests/loom_ingest.rs`, built with `--cfg gk_loom` only) reach the counters through these names.
+// The loom models (`logsquash-tests/tests/loom_ingest.rs`, built with `--cfg gk_loom` only) reach the counters through these names.
 // They are no part of the API.
 #[cfg(gk_loom)]
 #[doc(hidden)]
@@ -920,7 +920,7 @@ mod tests {
     fn an_async_frame_feeds_a_writer() {
         let dir = tempfile::tempdir().unwrap();
         let (len, rows) = block_on(async {
-            let store = AsyncStore::create(dir.path(), options()).await.unwrap();
+            let store = AsyncStore::create(crate::fs::tests::TestPool::new(2), dir.path(), options()).await.unwrap();
             let frame = store.create_frame("logs", schema()).await.unwrap();
             let writer = frame.ingest(IngestOptions::default()).unwrap();
             let mut sender = writer.sender().unwrap();

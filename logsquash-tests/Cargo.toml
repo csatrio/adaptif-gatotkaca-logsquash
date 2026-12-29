@@ -1,0 +1,26 @@
+# The integration tests and the loom models of `adaptif-gatotkaca-logsquash`, in a crate of their own and not published:
+# only this crate depends on a concrete blocking executor (`adaptif-gatotkaca-threadpool`), so that the main crate can
+# require nothing beyond the `adaptif-gatotkaca-threadpool-interface` interface (`DESIGN.md` decision 220).
+[package]
+name = "logsquash-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+adaptif-gatotkaca-logsquash = { path = "..", default-features = false }
+# The executor that the tests give to `AsyncStore`, as a program using the crate does.
+adaptif-gatotkaca-threadpool = "0.5.0"
+bytes = "1.12.2"
+tempfile = "3.27.0"
+
+# The loom models (`tests/loom_*.rs`, `just loom`), built only with `--cfg gk_loom`.
+[target.'cfg(gk_loom)'.dependencies]
+loom = "0.7"
+
+[features]
+default = ["mmap"]
+mmap = ["adaptif-gatotkaca-logsquash/mmap"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(gk_loom)'] }

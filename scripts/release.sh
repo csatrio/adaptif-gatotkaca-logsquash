@@ -25,8 +25,8 @@ esac
 default_branch=master
 remote=origin
 
-version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-name=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].name')
+version=$(cargo metadata --no-deps --format-version 1 --manifest-path Cargo.toml | jq -r '.packages[] | select(.name == "adaptif-gatotkaca-logsquash") | .version')
+name=$(cargo metadata --no-deps --format-version 1 --manifest-path Cargo.toml | jq -r '.packages[] | select(.name == "adaptif-gatotkaca-logsquash") | .name')
 tag="v$version"
 
 fail() {
@@ -48,8 +48,8 @@ fi
 
 echo "release: $name $version from $branch at ${head_commit:0:7}"
 just verify
-cargo package --list >/dev/null
-cargo publish --dry-run
+cargo package -p adaptif-gatotkaca-logsquash --list >/dev/null
+cargo publish -p adaptif-gatotkaca-logsquash --dry-run
 
 if $dry_run; then
     echo "release: dry run passed. Nothing was tagged, pushed or published."
@@ -63,5 +63,5 @@ else
 fi
 git push "$remote" "$default_branch"
 git push "$remote" "$tag"
-cargo publish
+cargo publish -p adaptif-gatotkaca-logsquash
 echo "release: $name $version is tagged ($tag), pushed to $remote and published."

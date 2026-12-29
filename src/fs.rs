@@ -24,7 +24,7 @@
 
 use crate::error::Result;
 use crate::maybe::io_impl;
-use adaptif_gatotkaca_threadpool::{BlockingExecutor, GkThreadPool};
+use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
@@ -375,19 +375,11 @@ impl FileSystem for StdFs {
 // ---------------------------------------------------------------------------------------------------------------------
 // PoolFs
 
-/// Threads of the pool that an [`AsyncStore`](crate::AsyncStore) makes for itself when it is given none.
-const OWN_POOL_THREADS: usize = 2;
-
-/// The pool of an [`AsyncStore`](crate::AsyncStore) that was given none: [`OWN_POOL_THREADS`] threads, named
-/// `logsquash-io-<n>`. Fails if the operating system gives no thread (the pool starts its threads when it is made).
-pub(crate) fn own_pool() -> io::Result<GkThreadPool> {
-    GkThreadPool::builder().core_threads(OWN_POOL_THREADS).max_threads(OWN_POOL_THREADS).thread_name("logsquash-io").build()
-}
-
 /// What a pool must be to run the file calls of an [`AsyncStore`](crate::AsyncStore): a [`BlockingExecutor`] (the interface
-/// of `adaptif-gatotkaca-threadpool`) whose handle can be cloned and shared between threads. It is implemented for every
-/// such type, so nothing has to be implemented to give a store a pool: [`GkThreadPool`] and another engine's adapter both
-/// qualify. The store makes a pool of its own (a [`GkThreadPool`]) only when it is given none.
+/// of `adaptif-gatotkaca-threadpool-interface`) whose handle can be cloned and shared between threads. It is implemented
+/// for every such type, so nothing has to be implemented to give a store a pool: a pool of
+/// `adaptif-gatotkaca-threadpool`, an adapter over another engine, or a type of your own that implements
+/// [`BlockingExecutor`] all qualify. The caller supplies the pool; the crate has none of its own.
 pub trait StorePool: BlockingExecutor + Clone + Send + Sync + 'static {}
 
 impl<T: BlockingExecutor + Clone + Send + Sync + 'static> StorePool for T {}
@@ -408,38 +400,43 @@ async fn run<P: BlockingExecutor, T: Send + 'static>(pool: &P, job: impl FnOnce(
 pub(crate) const STORE_GONE: &str = "the store was dropped";
 
 /// The file system of the operating system for asynchronous code: each call runs the same `std::fs` call as [`StdFs`]
-/// on a [`StorePool`] of blocking threads (by default a [`GkThreadPool`]) and returns a future of its result. It needs no
+/// on a [`StorePool`] of blocking threads (the one the caller supplies) and returns a future of its result. It needs no
 /// async runtime and works with any.
 ///
-/// - A `PoolFs` **is never the owner of its pool**: it holds a clone of the handle (`is_my_pool` is `false` on it), and a
-///   clone cannot shut the pool down. It is made by the [`AsyncStore`](crate::AsyncStore), which holds the handle that it
-///   was given or made (`AsyncStore::builder()`), so a `PoolFs` can be named in `AsyncStore<PoolFs>` but not constructed.
-/// - When the pool was made by the store, **the pool ends with the store**: the store holds its owner, and the owner's drop
-///   shuts the pool down at once for every clone. A dataframe, a cursor or a file that outlived the store then gets
-///   "task was cancelled" from its file calls (a call that was already started still runs). A pool the program gave
-///   lives on as long as the program keeps its owner.
+/// - A `PoolFs` holds the handle that the caller supplied to [`AsyncStore`](crate::AsyncStore) (or a clone of it). It is
+///   made by the store, so a `PoolFs` can be named in `AsyncStore<PoolFs<P>>` but not constructed.
+/// - **The pool belongs to the caller.** Give the store a **clone** of the handle and keep the owner: the store's drop
+///   then leaves the pool running for the program. Give the owner itself and the pool ends with the store (its drop
+///   shuts the pool down at once for every clone); a dataframe, a cursor or a file that outlived the store then gets
+///   "task was cancelled" from its file calls (a call that was already started still runs).
 /// - The futures are `Send`. A call starts when its future is first polled. Dropping the future after that does not
 ///   stop the call: it still runs (also at the shutdown of the pool), and its result is dropped.
 /// - The calls wait in the queue of the pool with the rest of its work, so a pool that is shared with long-running
 ///   blocking work delays them.
 #[derive(Clone, Debug)]
-pub struct PoolFs<P = GkThreadPool> {
-    /// A clone, never the owner.
+pub struct PoolFs<P> {
+    /// The handle of the pool that runs the file calls (a clone or the owner, as the caller gave it).
     pool: P,
 }
 
 /// An open file of [`PoolFs`]. The file closes when this is dropped and the calls already started on it are done.
 #[derive(Debug)]
-pub struct PoolFile<P = GkThreadPool> {
+pub struct PoolFile<P> {
     /// Shared with the jobs that run on the file.
     file: Arc<StdFile>,
     pool: P,
 }
 
 impl<P: StorePool> PoolFs<P> {
-    /// A file system that runs its calls on `pool`: it keeps a clone, which is not the owner whatever `pool` is.
-    pub(crate) fn new(pool: &P) -> Self {
-        Self { pool: pool.clone() }
+    /// A file system that runs its calls on `pool`. It keeps the handle itself: give a clone and keep the owner, or give
+    /// the owner and the pool ends with whatever holds this file system.
+    pub(crate) fn new(pool: P) -> Self {
+        Self { pool }
+    }
+
+    /// The pool that runs the calls of this file system.
+    pub(crate) fn pool(&self) -> &P {
+        &self.pool
     }
 }
 
@@ -563,7 +560,201 @@ impl<F> F, pub(crate) trait FsExt, async trait AsyncFsExt {
 pub(crate) mod tests {
     use super::*;
     use crate::gate::tests::block_on;
-    use std::task::{Context, Waker};
+    use std::fmt;
+    use std::future::Future;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    /// What a blocking executor returns when a job produced no answer.
+    #[derive(Debug)]
+    pub(crate) struct TestPoolError(&'static str);
+
+    impl fmt::Display for TestPoolError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for TestPoolError {}
+
+    struct JobState<R> {
+        result: Option<std::result::Result<R, TestPoolError>>,
+        waker: Option<Waker>,
+    }
+
+    /// The future of a job of [`TestPool`].
+    pub(crate) struct TestHandle<R> {
+        state: Arc<Mutex<JobState<R>>>,
+    }
+
+    impl<R> Unpin for TestHandle<R> {}
+
+    impl<R> Future for TestHandle<R> {
+        type Output = std::result::Result<R, TestPoolError>;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let mut state = self.state.lock().unwrap();
+            if let Some(result) = state.result.take() {
+                return Poll::Ready(result);
+            }
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct TestPoolStats {
+        pub threads: usize,
+        pub queued: usize,
+        pub idle_threads: usize,
+    }
+
+    struct PoolInner {
+        threads: usize,
+        shutdown: AtomicBool,
+        state: Mutex<PoolState>,
+        cv: Condvar,
+    }
+
+    #[derive(Default)]
+    struct PoolState {
+        active: usize,
+        queued: usize,
+    }
+
+    /// The blocking executor of the crate's unit tests: the interface (`BlockingExecutor`) implemented over `std`
+    /// threads with the ownership rules the tests check: a clone is not the owner, only the owner shuts the pool down
+    /// (`is_my_pool`, `shutdown_timeout`), and the owner's drop starts the shutdown for every handle. At most `threads`
+    /// jobs run at once; the rest wait in its queue. A job that was submitted before the shutdown still runs.
+    pub(crate) struct TestPool {
+        inner: Arc<PoolInner>,
+        owner: bool,
+    }
+
+    // not derived: a clone shares the pool and is never its owner
+    impl Clone for TestPool {
+        fn clone(&self) -> Self {
+            Self { inner: Arc::clone(&self.inner), owner: false }
+        }
+    }
+
+    impl TestPool {
+        pub(crate) fn new(threads: usize) -> Self {
+            assert!(threads > 0);
+            Self {
+                inner: Arc::new(PoolInner {
+                    threads,
+                    shutdown: AtomicBool::new(false),
+                    state: Mutex::new(PoolState::default()),
+                    cv: Condvar::new(),
+                }),
+                owner: true,
+            }
+        }
+
+        pub(crate) fn stats(&self) -> TestPoolStats {
+            let state = self.inner.state.lock().unwrap();
+            if self.is_shutdown() {
+                return TestPoolStats { threads: 0, queued: state.queued, idle_threads: 0 };
+            }
+            TestPoolStats {
+                threads: self.inner.threads,
+                queued: state.queued,
+                idle_threads: self.inner.threads.saturating_sub(state.active),
+            }
+        }
+
+        pub(crate) fn shutdown_timeout(&self, timeout: Duration) -> bool {
+            if !self.owner {
+                return false;
+            }
+            self.begin_shutdown();
+            let deadline = Instant::now() + timeout;
+            let mut state = self.inner.state.lock().unwrap();
+            while state.active != 0 || state.queued != 0 {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                let (next, _) = self.inner.cv.wait_timeout(state, left).unwrap();
+                state = next;
+            }
+            true
+        }
+
+        fn begin_shutdown(&self) {
+            if !self.inner.shutdown.swap(true, Ordering::AcqRel) {
+                self.inner.cv.notify_all();
+            }
+        }
+    }
+
+    impl Drop for TestPool {
+        fn drop(&mut self) {
+            if self.owner {
+                self.begin_shutdown();
+            }
+        }
+    }
+
+    impl BlockingExecutor for TestPool {
+        type Error = TestPoolError;
+        type Handle<R: Send + 'static> = TestHandle<R>;
+
+        fn spawn<F, R>(&self, func: F) -> TestHandle<R>
+        where
+            F: FnOnce() -> R + Send + 'static,
+            R: Send + 'static,
+        {
+            let state = Arc::new(Mutex::new(JobState { result: None, waker: None }));
+            if self.is_shutdown() {
+                state.lock().unwrap().result = Some(Err(TestPoolError("task was cancelled")));
+                return TestHandle { state };
+            }
+            let inner = Arc::clone(&self.inner);
+            let job = Arc::clone(&state);
+            {
+                let mut pool = inner.state.lock().unwrap();
+                pool.queued += 1;
+            }
+            std::thread::spawn(move || {
+                {
+                    let mut pool = inner.state.lock().unwrap();
+                    while pool.active >= inner.threads {
+                        pool = inner.cv.wait(pool).unwrap();
+                    }
+                    pool.queued -= 1;
+                    pool.active += 1;
+                }
+                let result = catch_unwind(AssertUnwindSafe(func)).map_err(|_| TestPoolError("task panicked"));
+                {
+                    let mut pool = inner.state.lock().unwrap();
+                    pool.active -= 1;
+                    inner.cv.notify_all();
+                }
+                let waker = {
+                    let mut job = job.lock().unwrap();
+                    job.result = Some(result);
+                    job.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+            TestHandle { state }
+        }
+
+        fn is_my_pool(&self) -> bool {
+            self.owner
+        }
+
+        fn is_shutdown(&self) -> bool {
+            self.inner.shutdown.load(Ordering::Acquire)
+        }
+    }
 
     #[test]
     fn std_fs_reads_and_writes_at_offsets() {
@@ -728,13 +919,14 @@ pub(crate) mod tests {
         assert!(expected.contains(&"whole file: [104, 101, 108, 108, 111, 32, 116, 104, 101, 114, 101, 0, 0, 33]".to_owned()));
         assert_eq!(expected.len(), 28, "{expected:#?}");
 
-        // a pool of two threads, and a pool of one thread: each file system works while its store (here, the `Arc`) lives
-        let (shared_pool, owned_pool) = (Arc::new(GkThreadPool::new(2)), Arc::new(GkThreadPool::new(1)));
-        let shared = PoolFs::new(&*shared_pool);
+        // a pool of two threads, and a pool of one thread: each file system works while its owner lives
+        let shared_owner = TestPool::new(2);
+        let shared = PoolFs::new(shared_owner.clone());
         let (seen, waits) = block_on(async { transcript!(&shared, dir.path().join("shared"), awaited) });
         assert_eq!(seen, expected);
         assert!(waits > 0, "the calls ran on another thread");
-        let owned = PoolFs::new(&*owned_pool);
+        let owned_owner = TestPool::new(1);
+        let owned = PoolFs::new(owned_owner.clone());
         let (seen, _) = block_on(async { transcript!(&owned, dir.path().join("owned"), awaited) });
         assert_eq!(seen, expected);
         // a clone uses the same pool, from any thread
@@ -747,8 +939,8 @@ pub(crate) mod tests {
     #[test]
     fn pool_fs_runs_many_calls_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = Arc::new(GkThreadPool::new(3));
-        let fs = PoolFs::new(&*pool);
+        let pool = TestPool::new(3);
+        let fs = PoolFs::new(pool.clone());
         let tasks: Vec<_> = (0..8u8)
             .map(|task| {
                 let (fs, path) = (fs.clone(), dir.path().join(format!("f{task}")));
@@ -784,7 +976,7 @@ pub(crate) mod tests {
     /// Keeps the one thread of `pool` busy until the returned sender is used (or dropped), so that whatever else is
     /// submitted to the pool waits in its queue: a call that a test polls once is then still pending, whatever the
     /// speed of the worker. Returns once the thread is running the blocker. `pool` must have one thread.
-    pub(crate) fn block(pool: &GkThreadPool) -> std::sync::mpsc::Sender<()> {
+    pub(crate) fn block(pool: &TestPool) -> std::sync::mpsc::Sender<()> {
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (started, running) = std::sync::mpsc::channel::<()>();
         drop(pool.spawn(move || {
@@ -796,7 +988,7 @@ pub(crate) mod tests {
     }
 
     /// Releases the blocker of [`block`] and waits until the pool has run everything that was queued behind it.
-    pub(crate) fn drain(pool: &GkThreadPool, release: std::sync::mpsc::Sender<()>) {
+    pub(crate) fn drain(pool: &TestPool, release: std::sync::mpsc::Sender<()>) {
         release.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
@@ -812,10 +1004,9 @@ pub(crate) mod tests {
     #[test]
     fn pool_fs_runs_its_calls_on_the_pool_of_its_owner() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = GkThreadPool::new(1);
+        let pool = TestPool::new(1);
         let release = block(&pool);
-        let owner = Arc::new(pool.clone());
-        let fs = PoolFs::new(&*owner);
+        let fs = PoolFs::new(pool.clone());
         let path = dir.path().join("a");
         std::fs::write(&path, b"x").unwrap();
         let mut read = std::pin::pin!(fs.read(&path));
@@ -834,8 +1025,8 @@ pub(crate) mod tests {
     fn pool_fs_ends_with_the_owner_of_its_pool() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a");
-        let owner = GkThreadPool::new(1);
-        let fs = PoolFs::new(&owner);
+        let owner = TestPool::new(1);
+        let fs = PoolFs::new(owner.clone());
         assert!(owner.is_my_pool() && !fs.pool.is_my_pool(), "the file system holds a clone");
         let file = block_on(fs.open(&path, OpenMode::CreateNew)).0.unwrap();
         block_on(file.write_all_at(b"abc".to_vec(), 0)).0.unwrap();
@@ -858,17 +1049,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn own_pool_has_two_named_threads() {
-        let own = own_pool().unwrap();
-        assert_eq!(own.stats().threads, 2);
-        let worker = block_on(own.spawn(|| std::thread::current().name().map(str::to_owned))).0.unwrap();
-        assert!(worker.unwrap().starts_with("logsquash-io"));
-    }
-
-    #[test]
     fn a_call_that_got_no_answer_is_an_io_error_with_its_reason() {
-        let pool = GkThreadPool::new(1);
-        let panicked = block_on(run::<GkThreadPool, ()>(&pool, || panic!("a call that panics (expected in this test)"))).0.unwrap_err();
+        let pool = TestPool::new(1);
+        let panicked = block_on(run::<TestPool, ()>(&pool, || panic!("a call that panics (expected in this test)"))).0.unwrap_err();
         assert_eq!(panicked.kind(), io::ErrorKind::Other);
         assert!(panicked.to_string().contains("panicked"), "{panicked}");
         // the worker goes on
@@ -883,8 +1066,8 @@ pub(crate) mod tests {
     fn a_started_call_runs_when_the_owner_of_the_pool_goes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a");
-        let pool = GkThreadPool::new(1);
-        let fs = PoolFs::new(&pool);
+        let pool = TestPool::new(1);
+        let fs = PoolFs::new(pool.clone());
         let file = block_on(fs.open(&path, OpenMode::CreateNew)).0.unwrap();
         let release = block(&pool);
         let mut write = Box::pin(file.write_all_at(b"kept".to_vec(), 0));
@@ -908,11 +1091,11 @@ pub(crate) mod tests {
     fn pool_fs_futures_are_send() {
         fn is_send<T: Send>(_: &T) {}
         fn is_send_and_sync<T: Send + Sync + 'static>() {}
-        is_send_and_sync::<PoolFs>();
-        is_send_and_sync::<PoolFile>();
+        is_send_and_sync::<PoolFs<TestPool>>();
+        is_send_and_sync::<PoolFile<TestPool>>();
         let dir = tempfile::tempdir().unwrap();
-        let (owner, path) = (Arc::new(GkThreadPool::new(1)), dir.path().join("a"));
-        let fs = PoolFs::new(&*owner);
+        let (owner, path) = (TestPool::new(1), dir.path().join("a"));
+        let fs = PoolFs::new(owner.clone());
         is_send(&fs.read(&path));
         is_send(&fs.rename(&path, &path));
         is_send(&fs.remove_file(&path));

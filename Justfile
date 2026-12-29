@@ -44,11 +44,11 @@ miri:
     set -euo pipefail
     trap 'rm -rf target/miri' EXIT
     export CARGO_TARGET_DIR=target/miri
-    cargo +nightly miri test --lib --no-run
+    cargo +nightly miri test -p adaptif-gatotkaca-logsquash --lib --no-run
     start=$SECONDS
     # group <module> <seeds>: the fewer seeds, the longer one pass of the module takes under Miri
     group() {
-        MIRIFLAGS="-Zmiri-many-seeds=0..$2" scripts/timebox.sh 180 "miri $1 ($2 seeds)" -- cargo +nightly miri test -q --lib "$1::tests::"
+        MIRIFLAGS="-Zmiri-many-seeds=0..$2" scripts/timebox.sh 180 "miri $1 ($2 seeds)" -- cargo +nightly miri test -q -p adaptif-gatotkaca-logsquash --lib "$1::tests::"
     }
     group gate 16
     group snapshot 8
@@ -63,17 +63,17 @@ miri:
 # end. A lost wake-up or a deadlock in a model is reported by loom itself. The models are built before the first box.
 # The target directory is deleted when the recipe ends, also when it fails.
 #
-# The loom models (`tests/loom_*.rs`), time-boxed. Not part of `verify`: run when a modelled module changes.
+# The loom models (`logsquash-tests/tests/loom_*.rs`), time-boxed. Not part of `verify`: run when a modelled module changes.
 loom:
     #!/usr/bin/env bash
     set -euo pipefail
     trap 'rm -rf target/loom' EXIT
     export CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg gk_loom"
     models=(loom_gate loom_ingest loom_words)
-    cargo test -q --release "${models[@]/#/--test=}" --no-run
+    cargo test -q --release -p logsquash-tests "${models[@]/#/--test=}" --no-run
     start=$SECONDS
     for model in "${models[@]}"; do
-        scripts/timebox.sh 180 "loom $model" -- cargo test -q --release --test "$model"
+        scripts/timebox.sh 180 "loom $model" -- cargo test -q --release -p logsquash-tests --test "$model"
     done
     echo "loom: every model passed inside its box; $((SECONDS - start)) s in all"
 
@@ -84,7 +84,7 @@ loom:
 # What a commit costs, phase by phase (`examples/commit_spike.rs`): instructions, CPU time, peak memory, bytes on disk.
 # Arguments: [rows] [text bytes per row] [zstd level] [mapped|memory]; the defaults are 50,000 rows of 3 KB at level 19.
 bench-commit *args:
-    cargo run --release -q --example commit_spike -- {{args}}
+    cargo run --release -q -p adaptif-gatotkaca-logsquash --example commit_spike -- {{args}}
 
 # What a limit on the cache costs in reads and saves in memory (`examples/cache_budget.rs`): the old default (no
 # limit), the default and a shared budget, each in a process of its own so that its memory is its own.
@@ -92,17 +92,17 @@ bench-commit *args:
 bench-cache days="8" rows="200000" reads="100000" pattern="recent" limits="unbounded default budget:128":
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build --release -q --example cache_budget
+    cargo build --release -q -p adaptif-gatotkaca-logsquash --example cache_budget
     for limit in {{limits}}; do
-        cargo run --release -q --example cache_budget -- {{days}} {{rows}} {{reads}} {{pattern}} "$limit"
+        cargo run --release -q -p adaptif-gatotkaca-logsquash --example cache_budget -- {{days}} {{rows}} {{reads}} {{pattern}} "$limit"
     done
 
 # The criterion suite (`benches/store.rs`), which is the only thing that builds criterion; linted first, since the
 # gate does not build it. Arguments go to criterion (`just bench --quick`, `just bench 'read/hydrate one'`).
 [positional-arguments]
 bench *args:
-    cargo clippy -q --features bench-heavy --bench store --message-format=short -- -D warnings
-    cargo bench --features bench-heavy --bench store -- "$@"
+    cargo clippy -q -p adaptif-gatotkaca-logsquash --features bench-heavy --bench store --message-format=short -- -D warnings
+    cargo bench -p adaptif-gatotkaca-logsquash --features bench-heavy --bench store -- "$@"
 
 # Not part of `verify`: it builds 0.9.0 from crates.io. Run before a release and when the bytes of a file may have
 # changed. The name has no dot because `just` allows none in a recipe's name.
@@ -135,14 +135,14 @@ fmt-rust:
 
 check-rust:
     cargo fmt --all -- --check -l
-    cargo clippy -q --all-targets --message-format=short -- -D warnings
-    cargo clippy -q --no-default-features --all-targets --message-format=short -- -D warnings
+    cargo clippy -q --workspace --all-targets --message-format=short -- -D warnings
+    cargo clippy -q --workspace --no-default-features --all-targets --message-format=short -- -D warnings
 
 test-rust:
-    cargo test -q --no-run
-    scripts/timebox.sh 300 "cargo test" -- cargo test -q
-    cargo test -q --no-default-features --no-run
-    scripts/timebox.sh 300 "cargo test (no default features)" -- cargo test -q --no-default-features
+    cargo test -q --workspace --no-run
+    scripts/timebox.sh 300 "cargo test" -- cargo test -q --workspace
+    cargo test -q --workspace --no-default-features --no-run
+    scripts/timebox.sh 300 "cargo test (no default features)" -- cargo test -q --workspace --no-default-features
 
 fmt-shell:
     shfmt -w {{shfmt_flags}} scripts
