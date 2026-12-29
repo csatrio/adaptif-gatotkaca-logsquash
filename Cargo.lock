@@ -10,7 +10,7 @@ checksum = "a9034e1ce24d2b5f6d3fc8748d52e4377ec0d16513062c7e6ff3625fa1a18cfa"
 
 [[package]]
 name = "adaptif-gatotkaca-logsquash"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "adaptif-gatotkaca-threadpool-interface",
  "adaptif-gatotkaca-utils",

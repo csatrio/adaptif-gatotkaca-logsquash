@@ -81,7 +81,7 @@ This is a library. A server or web app calls it; neither is part of this crate.
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-logsquash = "0.6"
+adaptif-gatotkaca-logsquash = "0.11"
 ```
 
 ```rust
@@ -283,7 +283,9 @@ let logs = store.create_frame("logs", schema).await?;
 ```
 
 These lines are from [`examples/async_quickstart.rs`](examples/async_quickstart.rs)
-(`cargo run --release --example async_quickstart`), which also pages, reads rows and walks a search cursor.
+(`cargo run --release --example async_quickstart`), which also pages, reads rows and walks a search cursor. A program
+using `GkThreadPool` adds `adaptif-gatotkaca-threadpool = "0.5"` to its dependencies; an example without any extra crate
+is `examples/common/executor.rs`.
 
 - **No runtime is needed, and any works.** File calls run on the blocking executor the program supplies; the futures
   are `Send`. This crate depends on `adaptif-gatotkaca-threadpool-interface` alone and brings no executor of its own:
@@ -764,9 +766,9 @@ entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
   was dropped while it wrote (see [Async](#async)); reads and `push_row` go on.
 - A `heap.bin` that is shorter than the manifest says, or that holds a word twice, fails to open with
   `Error::Corrupt` (0.4.0; the crate never wrote either).
-- Threads: a blocking `Store` starts none. The pool of a store that was given none (2 threads named `logsquash-io-<n>`)
-  starts when the store is made (a pool you give it is yours); each `IngestWriter` has one thread (`logsquash-ingest`). No thread commits:
-  that stays with `commit_if_due`.
+- Threads: a blocking `Store` starts none. An `AsyncStore` runs its file calls on the blocking executor that you
+  supply, whose threads are its own; each `IngestWriter` has one thread (`logsquash-ingest`). No thread commits: that
+  stays with `commit_if_due`.
 - Text types are validated: out-of-range numbers, bad dates and over-precise times are errors.
 
 ## Compatibility of stores
@@ -776,15 +778,19 @@ pending files when it was written with `PendingMode::Mapped`, the default.
 
 | Folder written by | Opened by | Result |
 |---|---|---|
+| 0.10.0 | 0.11.0 | Reads and writes it, sealed or not, pending rows included. |
+| 0.11.0 | 0.10.0 | The same: rolling back from 0.11.0 needs nothing. |
 | 0.9.0 | 0.10.0 | Reads and writes it, sealed or not, pending rows included. |
 | 0.10.0 | 0.9.0 | The same: rolling back from 0.10.0 needs nothing. |
-| 0.9.0 or 0.10.0 | 0.8.1 or older | Sealed, or written with `PendingMode::Memory`: opens, as far as its layout allows (below). Otherwise `Error::UnsupportedVersion`, for readers and writers. |
+| 0.9.0, 0.10.0 or 0.11.0 | 0.8.1 or older | Sealed, or written with `PendingMode::Memory`: opens, as far as its layout allows (below). Otherwise `Error::UnsupportedVersion`, for readers and writers. |
 | 0.5.0 or later, `StoreLayout::Packed` | 0.4.0 or older | `Error::UnsupportedVersion`. |
 | 0.2 or later, separate files | 0.2 or later | Opens, apart from the pending files of 0.9.0 and later (above). |
 | 0.1 | 0.2 or later | Opens; upgraded at the first writable open, after which 0.1 cannot read it. |
 
 The two rows between 0.9.0 and 0.10.0 are checked by `just compat-09`, in both layouts, with a sealed folder and with
-one that has pending rows, which the other version resumes, commits and hands back. It was last run on Linux x86_64
+one that has pending rows, which the other version resumes, commits and hands back. 0.11.0 changed only the API and
+dependencies, nothing on disk (`DESIGN.md` decision 220), so its two rows follow from those: a folder of 0.10.0 opens
+and continues in 0.11.0 as it did in 0.10.0. `just compat-09` was last run on Linux x86_64
 on 2026-12-28; no other platform was run. A compressed index file of more than 1 MiB written at `zstd_level` 10 or
 higher has other bytes in 0.10.0, and 0.9.0 reads it (the check writes such files). The other rows are what each
 release states in [CHANGELOG.md](CHANGELOG.md); `just compat-09` does not check them. Details are in
@@ -792,6 +798,24 @@ release states in [CHANGELOG.md](CHANGELOG.md); `just compat-09` does not check 
 
 To check a folder of your own with this version, run `just compat-check <dir>` on a copy of it: it opens the copy
 read-only, verifies it and reads every row.
+
+## Upgrading from 0.10.0
+
+Folders need nothing: nothing on disk changed ([Compatibility of stores](#compatibility-of-stores)). The change is the
+blocking executor of `AsyncStore` (`DESIGN.md` decision 220):
+
+- **`adaptif-gatotkaca-threadpool` is no longer a dependency of this crate.** The crate depends on
+  `adaptif-gatotkaca-threadpool-interface` 0.1.0 alone and re-exports its `BlockingExecutor`. Add a crate that
+  implements it (for example `adaptif-gatotkaca-threadpool` 0.5.0) or an adapter over your runtime's blocking pool, and
+  give the store a pool handle ([Async](#async)).
+- **A pool is always supplied.** `AsyncStoreBuilder::new().thread_pool(pool)` replaces
+  `AsyncStore::builder().thread_pool(pool)`; `AsyncStore::create(pool, path, options)` (and `open`, `open_read_only`,
+  `build_indexes`) take the pool first. A store can no longer make a pool of its own.
+- **Type names:** `AsyncStore<F>` has no pool type parameter (`AsyncStore<PoolFs<P>>` carries it), and `AsyncStore`,
+  `AsyncFrame`, `AsyncRowIds`, `AsyncFrameRows`, `PoolFs` and `PoolFile` have no default type parameter.
+  `AsyncStore::get_threadpool()` is on `AsyncStore<PoolFs<P>>` and returns `&P`.
+- **Ownership:** give a **clone** and keep the owner to share the pool with the rest of the program; give the owner
+  and the pool ends with the store.
 
 ## Upgrading from 0.9.0
 
