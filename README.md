@@ -895,7 +895,7 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 | Format check, clippy (with and without default features), shell lint, `just locks`, `just unsafe-modules`, `just zstd-calls`, `just no-dyn` | `just check` |
 | No lock outside the places `DESIGN.md` section 16.1 lists | `just locks` |
 | `unsafe` allowed in exactly the two modules | `just unsafe-modules` |
-| No one-shot `zstd::bulk::compress` outside `src/codec.rs` (it makes a context per block) | `just zstd-calls` |
+| No one-shot `zstd::bulk::compress` outside `src/encoding/codec.rs` (it makes a context per block) | `just zstd-calls` |
 | No `dyn` in the code, `README.md` or `AGENTS.md` (decision 189) | `just no-dyn` |
 | Tests (with and without default features) | `just test` |
 | **Done gate: run before a change is called finished** | `just verify` |
@@ -913,16 +913,19 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 
 - `src/`: the library. `lib.rs` declares the modules and the crate-level lint attributes. Unit tests sit in the module
   they test.
-- `src/mapped.rs`, `src/filebytes.rs`: the only modules with `unsafe`.
-- `src/lock.rs`: the writer lock, with separate Unix and Windows paths.
-- `src/fs.rs`: the file system traits (`FileSystem`, `AsyncFileSystem`) and their defaults, `StdFs` and `PoolFs`.
-- `src/snapshot.rs`: `Snapshot` and `SnapshotOption`, values read without a lock and replaced whole.
-- `src/gate.rs`: `Gate`, what serializes commits and reloads without a lock.
-- `src/maybe.rs`: `io_impl!`, which makes the blocking and the async version of a function from one body.
-- `src/utf8.rs`: the UTF-8 check of text read from a file (`simdutf8` for long inputs, `std` for short ones).
-- `src/words.rs`: `Words`, the word store that is read without a lock, and its one writer.
+- `src/concurrency/`, `src/data/`, `src/encoding/`, `src/frame/`, `src/io/`, `src/store/`, `src/text/`: the modules,
+  grouped by what they do. `lib.rs` also names each at the crate root (`crate::words`), so the folders are not part of
+  any path.
+- `src/io/mapped.rs`, `src/io/filebytes.rs`: the only modules with `unsafe`.
+- `src/io/lock.rs`: the writer lock, with separate Unix and Windows paths.
+- `src/io/fs.rs`: the file system traits (`FileSystem`, `AsyncFileSystem`) and their defaults, `StdFs` and `PoolFs`.
+- `src/concurrency/snapshot.rs`: `Snapshot` and `SnapshotOption`, values read without a lock and replaced whole.
+- `src/concurrency/gate.rs`: `Gate`, what serializes commits and reloads without a lock.
+- `src/io/maybe.rs`: `io_impl!`, which makes the blocking and the async version of a function from one body.
+- `src/text/utf8.rs`: the UTF-8 check of text read from a file (`simdutf8` for long inputs, `std` for short ones).
+- `src/text/words.rs`: `Words`, the word store that is read without a lock, and its one writer.
 - `src/ingest.rs`: `IngestWriter`, a thread that pushes the rows other threads send it.
-- `src/store/async_store.rs`: `AsyncStore` and `AsyncFrame`, the async face of `store.rs`.
+- `src/store/async_store.rs`: `AsyncStore` and `AsyncFrame`, the async face of `store/mod.rs`.
 - `logsquash-tests/`: the integration tests and the loom models (`tests/*.rs`, `tests/loom_*.rs`), in a crate of their
   own that is not published (`publish = false`). Only it depends on a concrete executor (`adaptif-gatotkaca-threadpool`,
   `tests/async_store.rs`); the main crate depends on `adaptif-gatotkaca-threadpool-interface` alone. The loom models are

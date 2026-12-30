@@ -1,4 +1,4 @@
-//! Loom models of the gate of `src/gate.rs`. Run them with `just loom`: they are compiled only with `--cfg gk_loom`,
+//! Loom models of the gate of `src/concurrency/gate.rs`. Run them with `just loom`: they are compiled only with `--cfg gk_loom`,
 //! which builds the gate's flag, its list lock and the parking of its threads from loom's types, so that loom tries
 //! every interleaving (and every stale read that the orderings allow) of the code that ships.
 //!

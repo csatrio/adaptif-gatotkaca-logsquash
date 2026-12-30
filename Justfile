@@ -14,7 +14,7 @@ check: check-rust check-shell locks unsafe-modules zstd-calls no-dyn
 locks:
     @scripts/check_locks.sh
 
-# Fails unless `unsafe` is allowed in exactly `src/mapped.rs` and `src/filebytes.rs`.
+# Fails unless `unsafe` is allowed in exactly `src/io/mapped.rs` and `src/io/filebytes.rs`.
 unsafe-modules:
     @scripts/check_unsafe.sh
 
@@ -22,10 +22,10 @@ unsafe-modules:
 no-dyn:
     @scripts/check_dyn.sh
 
-# Fails if `zstd::bulk::compress` is called in `src/` outside `src/codec.rs`: it makes a zstd context for every block,
+# Fails if `zstd::bulk::compress` is called in `src/` outside `src/encoding/codec.rs`: it makes a zstd context for every block,
 # where `codec::Compressor` keeps one for the blocks of a file (DESIGN.md decision 176).
 zstd-calls:
-    @! rg -n 'zstd::bulk::compress\(' src -g '!codec.rs' || { echo "zstd: a one-shot compress outside src/codec.rs makes a context per block; use codec::Compressor (DESIGN.md decision 176)"; exit 1; }
+    @! rg -n 'zstd::bulk::compress\(' src -g '!codec.rs' || { echo "zstd: a one-shot compress outside src/encoding/codec.rs makes a context per block; use codec::Compressor (DESIGN.md decision 176)"; exit 1; }
 
 # Tests.
 test: test-rust

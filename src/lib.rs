@@ -17,47 +17,41 @@
 // a row read (DESIGN.md decision 185). They use `ok_or_else`, which clippy takes for needless.
 #![allow(clippy::unnecessary_lazy_evaluations)]
 
-pub mod cell;
-pub(crate) mod codec;
-pub mod dataframe;
-pub mod datetime;
-pub mod dictionary;
+// The files are grouped in folders. Every module is also named at the root of the crate, which is the path that users
+// (for the public ones) and the code of the crate write.
+mod concurrency;
+mod data;
+mod encoding;
 pub mod error;
-pub(crate) mod filebytes;
-pub mod fs;
-// The loom models (`logsquash-tests/tests/loom_gate.rs`, built with `--cfg gk_loom` only) reach the gate through this path. It is no
-// part of the API.
+mod frame;
+pub mod ingest;
+mod io;
+pub mod store;
+mod text;
+
+// The loom models reach the gate through this path. It is no part of the API.
 #[cfg(gk_loom)]
 #[doc(hidden)]
-pub mod gate;
+pub use concurrency::gate;
 #[cfg(not(gk_loom))]
-pub(crate) mod gate;
-pub(crate) mod index;
-pub mod ingest;
-pub(crate) mod lock;
-pub(crate) mod maybe;
+pub(crate) use concurrency::gate;
+pub(crate) use concurrency::{snapshot, sync};
+pub use data::{datetime, schema, types};
+pub(crate) use encoding::codec;
+pub use encoding::{cell, varint};
+pub use frame::{dataframe, query};
+pub(crate) use frame::{index, segment};
+pub use io::fs;
+#[cfg(feature = "mmap")]
+pub(crate) use io::mapped;
+pub(crate) use io::{filebytes, lock, maybe};
+pub(crate) use store::pending;
+pub(crate) use text::utf8;
+pub use text::{dictionary, splitter, tokenizer, words};
+
 // fs4 locks files on Windows and reserves the space of mapped chunks; a Unix build without `mmap` needs neither
 #[cfg(all(unix, not(feature = "mmap")))]
 use fs4 as _;
-#[cfg(feature = "mmap")]
-pub(crate) mod mapped;
-#[cfg(feature = "mmap")]
-pub(crate) mod pending;
-#[cfg(not(feature = "mmap"))]
-#[path = "pending_stub.rs"]
-pub(crate) mod pending;
-pub mod query;
-pub mod schema;
-pub(crate) mod segment;
-pub(crate) mod snapshot;
-pub mod splitter;
-pub mod store;
-pub(crate) mod sync;
-pub mod tokenizer;
-pub mod types;
-pub(crate) mod utf8;
-pub mod varint;
-pub mod words;
 
 pub use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
 pub use dataframe::{DataFrame, DataFrameOptions, Rows};

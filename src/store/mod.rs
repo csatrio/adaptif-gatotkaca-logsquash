@@ -47,6 +47,11 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 mod async_store;
+#[cfg(feature = "mmap")]
+pub(crate) mod pending;
+#[cfg(not(feature = "mmap"))]
+#[path = "pending_stub.rs"]
+pub(crate) mod pending;
 pub use async_store::{AsyncFrame, AsyncFrameRows, AsyncRowIds, AsyncStore, AsyncStoreBuilder};
 
 const MANIFEST_MAGIC: &[u8; 8] = b"LSQMANI1";

@@ -405,7 +405,7 @@ mod tests {
     impl ChildProcess {
         fn spawn(role: &str, path: &Path) -> Self {
             let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "lock::tests::child_process_entry", "--test-threads=1", "--nocapture"])
+                .args(["--exact", "io::lock::tests::child_process_entry", "--test-threads=1", "--nocapture"])
                 .env("LSQ_LOCK_CHILD", format!("{role}:{}", path.display()))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

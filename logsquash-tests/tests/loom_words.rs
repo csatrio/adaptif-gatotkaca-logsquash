@@ -1,4 +1,4 @@
-//! Loom models of the chain protocol of `src/words.rs`: a lookup with no lock against the one writer that publishes
+//! Loom models of the chain protocol of `src/text/words.rs`: a lookup with no lock against the one writer that publishes
 //! words and replaces the table. Run them with `just loom` (compiled only with `--cfg gk_loom`).
 //!
 //! **This is a stand-in, not the code that ships.** `Words` keeps its texts in `OnceLock`s and its table in an
@@ -9,7 +9,7 @@
 //! `a_word_reached_through_a_chain_has_its_text`, `a_lookup_races_table_rebuilds`,
 //! `a_reader_of_an_old_table_races_the_rebuild_that_takes_its_links`). What each part mirrors:
 //!
-//! | Here | `src/words.rs` |
+//! | Here | `src/text/words.rs` |
 //! |---|---|
 //! | `Slot::text`, an atomic stored with `Release` and loaded with `Acquire` (0: not set) | `Slot::text`, a `OnceLock` (its `set` and `get` synchronise the same way) |
 //! | `Model::tables` and `Model::current` (`Release` store, `Acquire` load) | `Words::table`, a `Snapshot<Table>`: a table is built whole, then stored; a reader loads it |

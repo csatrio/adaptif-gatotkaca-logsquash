@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fails if a `Mutex<`, `RwLock<` or `Condvar` appears in src/ outside the places DESIGN.md section 16.1 lists:
-# src/lock.rs, src/gate.rs, src/words.rs, src/dataframe.rs, the writer token in src/store.rs, and the `mod tests`
+# src/io/lock.rs, src/concurrency/gate.rs, src/text/words.rs, src/frame/dataframe.rs, the writer token in src/store/mod.rs, and the `mod tests`
 # at the end of a file (private or `pub(crate)`). Comment lines are not looked at.
 set -euo pipefail
 
@@ -12,7 +12,7 @@ found=$(
             previous ~ /^#\[cfg\(test\)\]/ && /^[[:space:]]*(pub\(crate\) )?mod tests/ { exit }
             { previous = $0 }
             /^[[:space:]]*\/\// { next }
-            file == "src/store.rs" && /^[[:space:]]*writer: Arc<Mutex<WriterState>>,$/ { next }
+            file == "src/store/mod.rs" && /^[[:space:]]*writer: Arc<Mutex<WriterState>>,$/ { next }
             /Mutex<|RwLock<|Condvar/ { printf "%s:%d: %s\n", file, FNR, $0 }
         ' "$file"
     done
