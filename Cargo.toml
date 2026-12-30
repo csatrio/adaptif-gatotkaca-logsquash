@@ -2,7 +2,7 @@
 name = "adaptif-gatotkaca-logsquash"
 version = "0.11.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["PT Adaptif Sinergi Dinamis"]
 description = "Log squasher: stores logs in compact binary dataframes (word-level string dedup, tagged varint symbols, zstd blocks) with persisted word, equality and range indexes, for small files and fast search and rehydration."
 license = "MIT OR Apache-2.0"
@@ -37,13 +37,11 @@ zstd = "0.14.4"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# The identity of a lock file's handle (volume serial number and file index), without `unsafe` in this crate.
 [target.'cfg(windows)'.dependencies]
-winapi-util = "0.1.11"
-# file locks and reserved space (`src/helpers/fs4`)
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+# reserves the space of mapped chunk files (`src/helpers/fs4`)
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"], optional = true }
 
 [features]
 default = ["mmap"]
-mmap = ["dep:memmap2"]
+mmap = ["dep:memmap2", "dep:windows-sys"]
 json = ["dep:serde", "dep:serde_json"]

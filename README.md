@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/adaptif-gatotkaca-logsquash.svg)](https://crates.io/crates/adaptif-gatotkaca-logsquash)
 [![docs.rs](https://docs.rs/adaptif-gatotkaca-logsquash/badge.svg)](https://docs.rs/adaptif-gatotkaca-logsquash)
-![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-blue)
+![MSRV 1.89](https://img.shields.io/badge/MSRV-1.89-blue)
 [![license](https://img.shields.io/crates/l/adaptif-gatotkaca-logsquash.svg)](#license)
 
 Developed and maintained by **[PT Adaptif Sinergi Dinamis](https://adaptif.co.id/)**.
@@ -872,7 +872,8 @@ The full list is in [CHANGELOG.md](CHANGELOG.md).
 
 ## MSRV
 
-The minimum supported Rust version is **1.88** (edition 2024). Raising the MSRV counts as a minor version bump.
+The minimum supported Rust version is **1.89** (edition 2024). Raising the MSRV counts as a minor version bump.
+It was 1.88 until the Windows writer lock became `std`'s `File::try_lock` (1.89).
 It was 1.85 until the blocking-pool interface (`adaptif-gatotkaca-threadpool-interface`, 1.88) became a dependency
 (`DESIGN.md` decisions 199 and 220). The tests run on the pinned toolchain (`rust-toolchain.toml`).
 
@@ -882,7 +883,7 @@ Dependencies added in 0.4.0: `arc-swap`, `adaptif-gatotkaca-utils` and, on Unix,
 
 Built and tested locally only: the project has no CI, so the checks below are run by hand (`DESIGN.md` decision 123).
 The instructions for agents that change this repository are in [AGENTS.md](AGENTS.md), section 4; they hold for people
-too. The crate is a Rust library (edition 2024, minimum Rust 1.88). Priorities, in order: small files, then easy
+too. The crate is a Rust library (edition 2024, minimum Rust 1.89). Priorities, in order: small files, then easy
 rehydration and search (`DESIGN.md` section 11).
 
 ### Commands
@@ -904,7 +905,7 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 | What a limit on the cache costs in reads and saves in memory, by phase (not part of the gate) | `just bench-cache [days] [rows per day] [reads] [recent\|uniform] ["limits"]` |
 | The criterion suite; the only recipe that builds criterion (feature `bench-heavy`) | `just bench` (`just bench --quick` for a fast pass, `just bench 'read/'` for a group) |
 | Release the version in `Cargo.toml`: tags, pushes and publishes it (`just release --dry-run` changes nothing) | `just release` |
-| Type-check on the minimum Rust version (not part of the gate) | `cargo +1.88 check` |
+| Type-check on the minimum Rust version (not part of the gate) | `cargo +1.89 check` |
 | The concurrent modules under Miri (nightly; not part of the gate): `gate`, `snapshot`, `segment`, `words`, `ingest` | `just miri` |
 | The loom models (not part of the gate): `gate`, `ingest` and the chain protocol of `words` | `just loom` |
 | 0.9.0 (from crates.io) and this tree read and continue each other's folders (not part of the gate) | `just compat-09` |
@@ -919,7 +920,7 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 - `src/io/mapped.rs`, `src/io/filebytes.rs`, `src/io/sys.rs`: the only modules of the crate's own with `unsafe`.
 - `src/io/sys.rs`: the Unix system calls that `std` lacks (the byte lock, reserving file space), through `libc`.
 - `src/helpers/`: third-party code copied into the crate (see [Third-party code](#third-party-code)).
-- `src/io/lock.rs`: the writer lock, with separate Unix and Windows paths.
+- `src/io/lock.rs`, `src/io/lock_windows.rs`: the writer lock on Unix and on Windows.
 - `src/io/fs.rs`: the file system traits (`FileSystem`, `AsyncFileSystem`) and their defaults, `StdFs` and `PoolFs`.
 - `src/concurrency/snapshot.rs`: `Snapshot` and `SnapshotOption`, values read without a lock and replaced whole.
 - `src/concurrency/gate.rs`: `Gate`, what serializes commits and reloads without a lock.

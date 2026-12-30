@@ -1,13 +1,13 @@
 //! Exclusive advisory file locks, one holder per file in the whole system (DESIGN.md decisions 122 and 141), built
 //! the way SQLite's Unix VFS (`os_unix.c`) builds its locks.
 //!
-//! - **Unix:** a POSIX record lock (`fcntl(F_SETLK)`) on one byte, SQLite's `RESERVED_BYTE`: the lock of the one
+//! This is the Unix lock; Windows has `lock_windows.rs`.
+//!
+//! - A POSIX record lock (`fcntl(F_SETLK)`) on one byte, SQLite's `RESERVED_BYTE`: the lock of the one
 //!   process that writes. POSIX locks belong to the process, so a child process never holds a copy of one, and they
 //!   are released when the process ends. The bytes SQLite uses for readers (`PENDING_BYTE`, `SHARED_FIRST`) are
 //!   reserved and not locked: readers take no lock. A lock of the whole file (versions up to 0.2.2) covers the
 //!   byte, so writers of both kinds exclude each other.
-//! - **Windows (and other systems):** `LockFileEx` on the whole file, released with `UnlockFile` before the handle is
-//!   closed.
 //!
 //! POSIX locks have two traps, both handled as SQLite does, by a process-wide table of the locked files keyed by
 //! file identity (SQLite's `unixInodeInfo`), guarded by one mutex:
@@ -34,23 +34,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The byte a writer locks: SQLite's `RESERVED_BYTE` (`os.h`). A reader protocol would lock SQLite's `PENDING_BYTE`, the
 /// byte before it, and its shared range, the 510 bytes after it; readers take no lock today.
-#[cfg(unix)]
 const RESERVED_BYTE: u64 = 0x4000_0001;
 
 /// How many times a lock file that was deleted or replaced while it was being locked is tried again.
 const REPLACED_RETRIES: usize = 3;
 
-/// The identity of a file: device and inode on Unix, volume serial number and file index on Windows, the canonical
-/// path elsewhere (where a file replaced under the same name is not told apart).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Key {
-    #[cfg(unix)]
-    Inode(u64, u64),
-    #[cfg(windows)]
-    FileId(u64, u64),
-    #[cfg(not(any(unix, windows)))]
-    Path(PathBuf),
-}
+/// The identity of a file: device and inode.
+type Key = (u64, u64);
 
 /// A file this process holds the lock of.
 struct Inode {
@@ -71,47 +61,13 @@ fn table() -> MutexGuard<'static, Option<Table>> {
     TABLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(unix)]
 fn key_of_metadata(meta: &std::fs::Metadata) -> Key {
     use std::os::unix::fs::MetadataExt;
-    Key::Inode(meta.dev(), meta.ino())
+    (meta.dev(), meta.ino())
 }
 
-#[cfg(unix)]
 fn key_of_path(path: &Path) -> std::io::Result<Key> {
     Ok(key_of_metadata(&std::fs::metadata(path)?))
-}
-
-#[cfg(unix)]
-fn key_of_file(file: &File, _path: &Path) -> std::io::Result<Key> {
-    Ok(key_of_metadata(&file.metadata()?))
-}
-
-/// The file the path names now, through a handle of its own. On Windows a lock belongs to the handle it was taken
-/// through, so opening and closing another handle releases nothing (unlike POSIX, see K2). The handle asks for no
-/// access, so it conflicts with no other open.
-#[cfg(windows)]
-fn key_of_path(path: &Path) -> std::io::Result<Key> {
-    use std::os::windows::fs::OpenOptionsExt;
-    key_of_file(&OpenOptions::new().access_mode(0).open(path)?, path)
-}
-
-/// The file the handle is open on, whatever the path names now: a file deleted and created again under the same
-/// name has another index (K3).
-#[cfg(windows)]
-fn key_of_file(file: &File, _path: &Path) -> std::io::Result<Key> {
-    let info = winapi_util::file::information(file)?;
-    Ok(Key::FileId(info.volume_serial_number(), info.file_index()))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn key_of_path(path: &Path) -> std::io::Result<Key> {
-    Ok(Key::Path(std::fs::canonicalize(path)?))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn key_of_file(_file: &File, path: &Path) -> std::io::Result<Key> {
-    key_of_path(path)
 }
 
 /// The identity of the file the path names, `None` if it names none.
@@ -123,31 +79,13 @@ fn key_if_present(path: &Path) -> std::io::Result<Option<Key>> {
     }
 }
 
-#[cfg(unix)]
 fn try_lock_file(file: &File) -> std::io::Result<bool> {
     crate::io::sys::set_byte_lock(file, RESERVED_BYTE, true)
 }
 
-#[cfg(unix)]
 fn unlock_file(file: &File) {
     // nothing to do about a failure: the close that follows releases the lock too
     let _ = crate::io::sys::set_byte_lock(file, RESERVED_BYTE, false);
-}
-
-#[cfg(not(unix))]
-fn try_lock_file(file: &File) -> std::io::Result<bool> {
-    use crate::helpers::fs4;
-    match fs4::try_lock(file) {
-        Ok(()) => Ok(true),
-        Err(fs4::TryLockError::WouldBlock) => Ok(false),
-        Err(fs4::TryLockError::Error(e)) => Err(e),
-    }
-}
-
-#[cfg(not(unix))]
-fn unlock_file(file: &File) {
-    // explicit: Windows releases the lock of a closed handle only after a while
-    let _ = crate::helpers::fs4::unlock(file);
 }
 
 /// An exclusive lock on a file, held until dropped.
@@ -170,7 +108,7 @@ impl FileLock {
                 return Err(Error::Locked);
             }
             let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
-            let key = key_of_file(&file, path)?;
+            let key = key_of_metadata(&file.metadata()?);
             if let Some(held) = table.get_mut(&key) {
                 // The path named another file a moment ago (replaced by hand): this handle must stay open as long as the
                 // lock is held, closing it would release the lock.
@@ -186,7 +124,7 @@ impl FileLock {
             let now = key_if_present(path);
             if matches!(&now, Ok(Some(now)) if *now == key) {
                 let file = Arc::new(file);
-                table.insert(key.clone(), Inode { _file: file.clone(), unused: Vec::new() });
+                table.insert(key, Inode { _file: file.clone(), unused: Vec::new() });
                 return Ok(Self { key, file: Some(file), path: path.to_path_buf() });
             }
             unlock_file(&file);
@@ -201,7 +139,7 @@ impl FileLock {
         self.file.as_ref().expect("the handle is only taken by the drop")
     }
 
-    /// Deletes the file, then releases the lock; errors are ignored (Windows may refuse). A process that opened the
+    /// Deletes the file, then releases the lock; errors are ignored. A process that opened the
     /// file before the deletion finds it gone when it has the lock, and starts over with the path.
     pub(crate) fn remove(self) {
         let _ = std::fs::remove_file(&self.path);

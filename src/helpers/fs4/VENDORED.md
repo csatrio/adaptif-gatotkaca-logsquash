@@ -4,16 +4,15 @@ Copied from [fs4](https://github.com/al8n/fs4) 1.1.1, as published on crates.io 
 `77ef21c1191fc66f6f0b6d38ce4b22d589e42980abb4e27bb6c94e4ff4076d5a`). Copyright (c) 2015 The Rust Project Developers;
 authors Dan Burkert and Al Liu. Licensed `MIT OR Apache-2.0`: `LICENSE-MIT` and `LICENSE-APACHE` here.
 
-Only the Windows calls this crate makes on `std::fs::File` were copied: `allocate`, `try_lock` and `unlock`. Unix has its
-own code in `io/sys.rs`, whose `allocate` follows the logic of this release.
+Only `allocate` for `std::fs::File` on Windows was copied. Unix has its own code in `io/sys.rs`, whose `allocate` follows
+the logic of this release; the Windows writer lock is `std`'s (`io/lock_windows.rs`).
 
 Changes from upstream, none to the logic:
 
-- The macros that upstream expands for each file type are written out for `File`, and the methods of the `FileExt`
-  trait are free functions.
-- Removed: every other function, platform and file type, the async runtimes, the file system statistics, the tests, and
-  the `Display`, `Error` and `From` impls of `TryLockError`.
-- The Windows functions of `allocate` are behind the feature `mmap`, which is their only caller here.
+- The macros that upstream expands for each file type are written out for `File`, and the method of the `FileExt`
+  trait is a free function.
+- Removed: every other function, platform and file type, the async runtimes, the file system statistics and the tests.
+- The module is built with the feature `mmap` only, its one caller.
 
 `windows-sys` (Windows), which `fs4` used, is now a direct dependency. The files are not linted
 (`src/helpers/mod.rs`). To update, copy the new release the same way and read the diff between the two releases; upstream

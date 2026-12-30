@@ -126,7 +126,7 @@ an item only tests use goes in `logsquash-tests/unit/support/<path>`; a hook ins
 in `logsquash-tests/build.rs`, which fails when its anchor line changes. Compile errors of unit tests point into the copy
 under `target/`: fix the file in `src/`. A module with its first unit test needs no registration.
 
-This repository is a Rust library (edition 2024, minimum Rust 1.88) that stores logs in compact binary dataframes with
+This repository is a Rust library (edition 2024, minimum Rust 1.89) that stores logs in compact binary dataframes with
 search indexes. Its layout and its `just` recipes are in [README.md](README.md#contributing).
 
 ### Taking a request
@@ -283,5 +283,5 @@ silenced on one line carries a comment saying why.
 - **Corrupt data returns `Error::Corrupt`, never a panic**: folders are read back from disk and can be damaged.
 - **Folders on disk outlive the code.** A format change needs a version bump and a stated answer for folders written by
   earlier versions (`README.md`, "Limits and semantics").
-- **Minimum Rust is 1.88, and raising it is a minor version bump** (`README.md`, "MSRV"). The pinned toolchain is newer,
+- **Minimum Rust is 1.89, and raising it is a minor version bump** (`README.md`, "MSRV"). The pinned toolchain is newer,
   so the gate does not check this. Re-check it when dependencies change.

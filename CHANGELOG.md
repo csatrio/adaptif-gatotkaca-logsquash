@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fs4` is no longer a dependency either (`src/helpers/fs4`, from 1.1.1, Windows only), and `rustix` leaves the tree. `windows-sys`
   (Windows), which `fs4` used, is now a direct dependency.
 - Unix system calls go through `libc` (`src/io/sys.rs`); `nix` is no longer a dependency.
+- The Windows writer lock is `std`'s `File::try_lock`, and `winapi-util` is no longer a dependency. **The minimum Rust
+  is 1.89** (was 1.88).
 - The crate holds no test code: tests, the benchmark and the measuring examples are in the unpublished `logsquash-tests`
   crate. The published package has only the two quick start examples, and the feature `bench-heavy` is gone.
 

@@ -37,9 +37,14 @@ pub use encoding::{cell, varint};
 pub use frame::{dataframe, query};
 pub(crate) use frame::{index, segment};
 pub use io::fs;
+#[cfg(unix)]
+pub(crate) use io::lock;
 #[cfg(feature = "mmap")]
 pub(crate) use io::mapped;
-pub(crate) use io::{filebytes, lock, maybe};
+// the writer lock is `lock` on both systems
+#[cfg(windows)]
+pub(crate) use io::lock_windows as lock;
+pub(crate) use io::{filebytes, maybe};
 pub(crate) use store::pending;
 pub(crate) use text::utf8;
 pub use text::{dictionary, splitter, tokenizer, words};

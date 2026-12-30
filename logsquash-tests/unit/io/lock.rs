@@ -184,7 +184,7 @@ fn a_handle_opened_on_a_locked_file_is_kept_until_the_lock_is_released() {
     assert_eq!(table().as_ref().unwrap()[&lock.key].unused.len(), 1);
     let mut probe = ChildProcess::spawn("probe", &path);
     assert_eq!(probe.ask(), "held", "the refused attempt released the lock");
-    let key = lock.key.clone();
+    let key = lock.key;
     drop(lock);
     assert!(!table().as_ref().unwrap().contains_key(&key));
     assert_eq!(probe.ask(), "free");
