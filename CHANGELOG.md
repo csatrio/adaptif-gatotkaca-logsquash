@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `adaptif-gatotkaca-utils` is 0.20 (was 0.19).
 - `arc-swap` is no longer a dependency: the part the crate uses is copied into `src/helpers/arc_swap`, with its
   authors' licences (`DESIGN.md` decision 224).
+- `base64` is no longer a dependency, in the same way (`src/helpers/base64`).
 - The crate holds no test code: tests, the benchmark and the measuring examples are in the unpublished `logsquash-tests`
   crate. The published package has only the two quick start examples, and the feature `bench-heavy` is gone.
 

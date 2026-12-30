@@ -961,6 +961,9 @@ contributions: <https://github.com/csatrio/adaptif-gatotkaca-logsquash>.
 `src/helpers/arc_swap/` is the part of [arc-swap](https://github.com/vorner/arc-swap) 1.9.5 that the crate uses,
 Copyright (c) 2017 arc-swap developers, `MIT OR Apache-2.0`; its licences and the changes made are in that folder.
 
+`src/helpers/base64/` is the part of [rust-base64](https://github.com/marshallpierce/rust-base64) 0.23.1 that the crate
+uses, Copyright (c) 2025 Alice Maz, Marshall Pierce, `MIT OR Apache-2.0`, in the same way.
+
 ## License
 
 Licensed under either of

@@ -5,11 +5,10 @@
 //! (base64, UUID or hex; see [`TokenizerOptions`]).
 
 use crate::error::{Error, Result};
+use crate::helpers::base64::{self, STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use crate::splitter::Splitter;
 use crate::varint;
 use crate::words::{Words, WordsWriter};
-use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use bytes::{BufMut, BytesMut};
 use std::sync::Arc;
 

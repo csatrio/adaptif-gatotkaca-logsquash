@@ -465,7 +465,7 @@ Library crate (`lib.rs`) with modules: `splitter`, `tokenizer`, `words`, `dictio
 | `adaptif-gatotkaca-threadpool-interface` (0.1) | `BlockingExecutor`, the trait a blocking executor implements (`StorePool` is its `Clone + Send + Sync + 'static` bound) and that the crate re-exports (`fs.rs`, 16.5, decision 220). No concrete pool is a dependency of this crate; `logsquash-tests` (not published) uses `adaptif-gatotkaca-threadpool` 0.5.1 |
 | `caseless` | full Unicode case folding |
 | `zstd` | block compression |
-| `base64` | exact base64 detection and round-trip (4.2) |
+| copied: `base64` 0.23.1 (`src/helpers/base64`) | not a dependency since decision 224; exact base64 detection and round-trip (4.2) |
 | `serde` / `serde_json` (optional `json` feature) | JSON output for the separate server project |
 | dev: `serde_json`, `proptest`, `criterion`, `tempfile` | tests, the corpus harness in `examples/`, benchmarks (Q92) |
 | `loom` (only under `--cfg gk_loom`) | the models of the gate, the ingest handshake and the word chains, `logsquash-tests/tests/loom_*.rs` (`just loom`); never part of an ordinary build |

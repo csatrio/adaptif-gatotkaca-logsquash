@@ -7,3 +7,7 @@
 #[rustfmt::skip]
 #[allow(unsafe_code, unsafe_op_in_unsafe_fn)]
 pub(crate) mod arc_swap;
+
+#[rustfmt::skip]
+#[allow(clippy::all)]
+pub(crate) mod base64;
