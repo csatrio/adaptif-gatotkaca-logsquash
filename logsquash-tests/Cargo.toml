@@ -37,17 +37,13 @@ adaptif-gatotkaca-logsquash = { path = "..", default-features = false }
 adaptif-gatotkaca-threadpool = "0.5.1"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 
-[target.'cfg(windows)'.dependencies]
-# reserves the space of mapped chunk files (`src/helpers/fs4`)
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"], optional = true }
-
 # The loom models (`tests/loom_*.rs`, `just loom`), built only with `--cfg logsquash_loom`.
 [target.'cfg(logsquash_loom)'.dependencies]
 loom = "0.7"
 
 [features]
 default = ["mmap"]
-mmap = ["dep:memmap2", "dep:windows-sys", "adaptif-gatotkaca-logsquash/mmap"]
+mmap = ["dep:memmap2", "adaptif-gatotkaca-logsquash/mmap"]
 json = ["dep:serde", "adaptif-gatotkaca-logsquash/json"]
 # builds criterion, for `just bench`
 bench-heavy = ["dep:criterion"]

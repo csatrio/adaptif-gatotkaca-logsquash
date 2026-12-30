@@ -23,5 +23,6 @@ pub(crate) mod chrono;
 // Windows only: Unix makes its own calls (`io/sys.rs`)
 #[cfg(all(windows, feature = "mmap"))]
 #[rustfmt::skip]
-#[allow(unsafe_code, clippy::all)]
+// `ffi.rs` keeps the names of the Windows API, and whole structures of which not every field is read
+#[allow(unsafe_code, non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code, clippy::all)]
 pub(crate) mod fs4;

@@ -14,6 +14,14 @@ Changes from upstream, none to the logic:
 - Removed: every other function, platform and file type, the async runtimes, the file system statistics and the tests.
 - The module is built with the feature `mmap` only, its one caller.
 
-`windows-sys` (Windows), which `fs4` used, is now a direct dependency. The files are not linted
+## `ffi.rs`: from windows-sys
+
+`fs4` called Windows through [windows-sys](https://github.com/microsoft/windows-rs). `ffi.rs` holds the declarations that
+`windows.rs` needs, copied from 0.61.2 (Copyright (c) Microsoft Corporation, `MIT OR Apache-2.0`: `LICENSE-MIT-windows-sys` here, `LICENSE-APACHE` for the other): two functions of
+`kernel32`, two structures, two constants and three type aliases. Changed: the functions are declared in one
+`#[link(name = "kernel32")]` block instead of through `windows_link::link!`, and the derives are left out. Their sizes,
+field offsets, values and signatures were compared with `windows-sys` by the compiler for x86_64 Windows.
+
+The files are not linted
 (`src/helpers/mod.rs`). To update, copy the new release the same way and read the diff between the two releases; upstream
 fixes do not arrive by `cargo update` any more.

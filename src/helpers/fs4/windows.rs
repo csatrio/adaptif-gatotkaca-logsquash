@@ -1,12 +1,11 @@
+use super::ffi::{
+    FileAllocationInfo, FileStandardInfo, GetFileInformationByHandleEx, SetFileInformationByHandle, FILE_ALLOCATION_INFO,
+    FILE_STANDARD_INFO, HANDLE,
+};
 use std::fs::File;
 use std::io::{Error, Result};
 use std::mem;
 use std::os::windows::io::AsRawHandle;
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Storage::FileSystem::{
-    FileAllocationInfo, FileStandardInfo, GetFileInformationByHandleEx, SetFileInformationByHandle, FILE_ALLOCATION_INFO,
-    FILE_STANDARD_INFO,
-};
 
 fn standard_info(file: &File) -> Result<FILE_STANDARD_INFO> {
   unsafe {
