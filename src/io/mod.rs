@@ -6,3 +6,5 @@ pub(crate) mod lock;
 #[cfg(feature = "mmap")]
 pub(crate) mod mapped;
 pub(crate) mod maybe;
+#[cfg(unix)]
+pub(crate) mod sys;

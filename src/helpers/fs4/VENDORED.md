@@ -4,18 +4,15 @@ Copied from [fs4](https://github.com/al8n/fs4) 1.1.1, as published on crates.io 
 `77ef21c1191fc66f6f0b6d38ce4b22d589e42980abb4e27bb6c94e4ff4076d5a`). Copyright (c) 2015 The Rust Project Developers;
 authors Dan Burkert and Al Liu. Licensed `MIT OR Apache-2.0`: `LICENSE-MIT` and `LICENSE-APACHE` here.
 
-Only the calls this crate makes on `std::fs::File` were copied: `allocate` (Unix and Windows), and `try_lock` and
-`unlock` on Windows (on Unix the writer lock is a POSIX record lock of `io/lock.rs`).
+Only the Windows calls this crate makes on `std::fs::File` were copied: `allocate`, `try_lock` and `unlock`. Unix has its
+own code in `io/sys.rs`, whose `allocate` follows the logic of this release.
 
-Changes from upstream:
+Changes from upstream, none to the logic:
 
 - The macros that upstream expands for each file type are written out for `File`, and the methods of the `FileExt`
   trait are free functions.
-- Removed: every other function and file type, the async runtimes, the file system statistics, the tests, and the
-  `Display`, `Error` and `From` impls of `TryLockError`.
-- **Unix `allocate` calls `nix`, not `rustix`** (rewritten by us, same system calls): `fallocate` on Linux,
-  `posix_fallocate` on FreeBSD, Android, Fuchsia and Emscripten, and `F_PREALLOCATE` then `set_len` on Apple systems.
-  It has no `unsafe`. The target `nacl`, which the compiler no longer knows, was dropped.
+- Removed: every other function, platform and file type, the async runtimes, the file system statistics, the tests, and
+  the `Display`, `Error` and `From` impls of `TryLockError`.
 - The Windows functions of `allocate` are behind the feature `mmap`, which is their only caller here.
 
 `windows-sys` (Windows), which `fs4` used, is now a direct dependency. The files are not linted

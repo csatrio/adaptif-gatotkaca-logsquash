@@ -25,7 +25,7 @@ zstd = "0.14.4"
 
 # for the tests and the measuring programs
 criterion = { version = "0.7.0", default-features = false, features = ["cargo_bench_support", "rayon"], optional = true }
-# The counters of the measuring examples (`examples/common/measure.rs`: perf events, CPU time).
+# for the copy of the source (`io/sys.rs`) and the counters of the measuring examples (`examples/common/measure.rs`).
 libc = "0.2"
 proptest = "1.11.0"
 tempfile = "3.27.0"
@@ -36,9 +36,6 @@ adaptif-gatotkaca-logsquash = { path = "..", default-features = false }
 # The executor that the tests give to `AsyncStore`, as a program using the crate does.
 adaptif-gatotkaca-threadpool = "0.5.1"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
-
-[target.'cfg(unix)'.dependencies]
-nix = { version = "0.32.0", default-features = false, features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"

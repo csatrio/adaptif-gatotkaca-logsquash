@@ -20,8 +20,8 @@ pub(crate) mod caseless;
 #[allow(unsafe_code, clippy::all)]
 pub(crate) mod chrono;
 
-// on Unix only the mapped chunk files use it
-#[cfg(any(windows, feature = "mmap"))]
+// Windows only: Unix makes its own calls (`io/sys.rs`)
+#[cfg(windows)]
 #[rustfmt::skip]
 #[allow(unsafe_code, clippy::all)]
 pub(crate) mod fs4;

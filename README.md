@@ -916,7 +916,8 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 - `src/concurrency/`, `src/data/`, `src/encoding/`, `src/frame/`, `src/io/`, `src/store/`, `src/text/`: the modules,
   grouped by what they do. `lib.rs` also names each at the crate root (`crate::words`), so the folders are not part of
   any path.
-- `src/io/mapped.rs`, `src/io/filebytes.rs`: the only modules of the crate's own with `unsafe`.
+- `src/io/mapped.rs`, `src/io/filebytes.rs`, `src/io/sys.rs`: the only modules of the crate's own with `unsafe`.
+- `src/io/sys.rs`: the Unix system calls that `std` lacks (the byte lock, reserving file space), through `libc`.
 - `src/helpers/`: third-party code copied into the crate (see [Third-party code](#third-party-code)).
 - `src/io/lock.rs`: the writer lock, with separate Unix and Windows paths.
 - `src/io/fs.rs`: the file system traits (`FileSystem`, `AsyncFileSystem`) and their defaults, `StdFs` and `PoolFs`.

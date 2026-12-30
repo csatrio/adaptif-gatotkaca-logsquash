@@ -35,7 +35,7 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zstd = "0.14.4"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32.0", default-features = false, features = ["fs"] }
+libc = "0.2"
 
 # The identity of a lock file's handle (volume serial number and file index), without `unsafe` in this crate.
 [target.'cfg(windows)'.dependencies]

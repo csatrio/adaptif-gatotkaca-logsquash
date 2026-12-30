@@ -122,44 +122,15 @@ fn key_of_file(_file: &File, path: &Path) -> std::io::Result<Key> {
     key_of_path(path)
 }
 
-/// Sets (`F_WRLCK`) or clears (`F_UNLCK`) the writer's byte without waiting. `Ok(false)`: another process holds it.
-#[cfg(unix)]
-fn set_writer_byte(file: &File, lock: bool) -> std::io::Result<bool> {
-    use nix::errno::Errno;
-    use nix::fcntl::{FcntlArg, fcntl};
-    use nix::libc;
-    let kind = if lock { libc::F_WRLCK } else { libc::F_UNLCK };
-    // the casts: the types of these constants and fields differ between systems
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::unnecessary_cast)]
-    let region = libc::flock {
-        l_type: kind as _,
-        l_whence: libc::SEEK_SET as _,
-        l_start: RESERVED_BYTE as libc::off_t,
-        l_len: 1,
-        l_pid: 0,
-        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-        l_sysid: 0,
-    };
-    loop {
-        match fcntl(file, FcntlArg::F_SETLK(&region)) {
-            Ok(_) => return Ok(true),
-            // POSIX allows either for a lock held elsewhere
-            Err(Errno::EAGAIN | Errno::EACCES) => return Ok(false),
-            Err(Errno::EINTR) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
 #[cfg(unix)]
 fn try_lock_file(file: &File) -> std::io::Result<bool> {
-    set_writer_byte(file, true)
+    crate::io::sys::set_byte_lock(file, RESERVED_BYTE, true)
 }
 
 #[cfg(unix)]
 fn unlock_file(file: &File) {
     // nothing to do about a failure: the close that follows releases the lock too
-    let _ = set_writer_byte(file, false);
+    let _ = crate::io::sys::set_byte_lock(file, RESERVED_BYTE, false);
 }
 
 #[cfg(not(unix))]

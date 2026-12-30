@@ -57,8 +57,6 @@ fn child_process_entry() {
         }
         #[cfg(unix)]
         "old" => {
-            use nix::fcntl::{FcntlArg, fcntl};
-            use nix::libc;
             let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).unwrap();
             #[allow(clippy::unnecessary_cast)]
             let whole = libc::flock {
@@ -70,7 +68,11 @@ fn child_process_entry() {
                 #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
                 l_sysid: 0,
             };
-            fcntl(&file, FcntlArg::F_SETLK(&whole)).unwrap();
+            use std::os::fd::AsRawFd;
+            // SAFETY: an open descriptor and the `flock` that `F_SETLK` reads
+            #[allow(unsafe_code)]
+            let locked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &raw const whole) };
+            assert_eq!(locked, 0, "{}", std::io::Error::last_os_error());
             writeln!(out, "LSQ held").unwrap();
             out.flush().unwrap();
             for line in std::io::stdin().lock().lines() {
