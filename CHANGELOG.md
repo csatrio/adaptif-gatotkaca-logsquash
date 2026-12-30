@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-31
+
+A release about dependencies. Nothing changes on disk. **The feature `json` is removed and the minimum Rust is 1.89.**
+
 - `adaptif-gatotkaca-utils` is 0.20 (was 0.19).
 - `arc-swap` is no longer a dependency: the part the crate uses is copied into `src/helpers/arc_swap`, with its
   authors' licences (`DESIGN.md` decision 224).

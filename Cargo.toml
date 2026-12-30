@@ -1,6 +1,6 @@
 [package]
 name = "adaptif-gatotkaca-logsquash"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["PT Adaptif Sinergi Dinamis"]

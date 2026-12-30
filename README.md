@@ -82,7 +82,7 @@ This is a library. A server or web app calls it; neither is part of this crate.
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-logsquash = "0.11"
+adaptif-gatotkaca-logsquash = "0.12"
 ```
 
 ```rust
@@ -891,11 +891,13 @@ pending files when it was written with `PendingMode::Mapped`, the default.
 
 | Folder written by | Opened by | Result |
 |---|---|---|
+| 0.11.0 | 0.12.0 | Reads and writes it, sealed or not, pending rows included. |
+| 0.12.0 | 0.11.0 | The same: rolling back from 0.12.0 needs nothing. |
 | 0.10.0 | 0.11.0 | Reads and writes it, sealed or not, pending rows included. |
 | 0.11.0 | 0.10.0 | The same: rolling back from 0.11.0 needs nothing. |
 | 0.9.0 | 0.10.0 | Reads and writes it, sealed or not, pending rows included. |
 | 0.10.0 | 0.9.0 | The same: rolling back from 0.10.0 needs nothing. |
-| 0.9.0, 0.10.0 or 0.11.0 | 0.8.1 or older | Sealed, or written with `PendingMode::Memory`: opens, as far as its layout allows (below). Otherwise `Error::UnsupportedVersion`, for readers and writers. |
+| 0.9.0 to 0.12.0 | 0.8.1 or older | Sealed, or written with `PendingMode::Memory`: opens, as far as its layout allows (below). Otherwise `Error::UnsupportedVersion`, for readers and writers. |
 | 0.5.0 or later, `StoreLayout::Packed` | 0.4.0 or older | `Error::UnsupportedVersion`. |
 | 0.2 or later, separate files | 0.2 or later | Opens, apart from the pending files of 0.9.0 and later (above). |
 | 0.1 | 0.2 or later | Opens; upgraded at the first writable open, after which 0.1 cannot read it. |
@@ -903,14 +905,19 @@ pending files when it was written with `PendingMode::Mapped`, the default.
 The two rows between 0.9.0 and 0.10.0 are checked by `just compat-09`, in both layouts, with a sealed folder and with
 one that has pending rows, which the other version resumes, commits and hands back. 0.11.0 changed only the API and
 dependencies, nothing on disk (`DESIGN.md` decision 220), so its two rows follow from those: a folder of 0.10.0 opens
-and continues in 0.11.0 as it did in 0.10.0. `just compat-09` was last run on Linux x86_64
-on 2026-12-28; no other platform was run. A compressed index file of more than 1 MiB written at `zstd_level` 10 or
+and continues in 0.11.0 as it did in 0.10.0. 0.12.0 changed no format either (decision 229). `just compat-09` was last
+run on Linux x86_64 on 2026-12-31; no other platform was run. A compressed index file of more than 1 MiB written at `zstd_level` 10 or
 higher has other bytes in 0.10.0, and 0.9.0 reads it (the check writes such files). The other rows are what each
 release states in [CHANGELOG.md](CHANGELOG.md); `just compat-09` does not check them. Details are in
 [Limits and semantics](#limits-and-semantics).
 
 To check a folder of your own with this version, run `just compat-check <dir>` on a copy of it: it opens the copy
 read-only, verifies it and reads every row.
+
+## Upgrading from 0.11.0
+
+Nothing changes on disk. Two things can stop a build: the minimum Rust is 1.89, and the feature `json` is gone (it had no
+effect on the API: remove it from your `features` list).
 
 ## Upgrading from 0.10.0
 
