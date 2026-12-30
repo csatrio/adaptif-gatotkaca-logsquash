@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - `adaptif-gatotkaca-utils` is 0.20 (was 0.19).
+- The crate holds no test code: tests, the benchmark and the measuring examples are in the unpublished `logsquash-tests`
+  crate. The published package has only the two quick start examples, and the feature `bench-heavy` is gone.
 
 ## [0.11.0] - 2026-12-29
 

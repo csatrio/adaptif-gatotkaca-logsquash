@@ -3,7 +3,7 @@
 //! who count the words from the files, gave the words of the next epoch ordinals one too low (bug hunt of 2026-12-24).
 //! The freeze now writes such words into the epoch first (`Epoch::sync_words`).
 // mapped pending rows: what a reader of the commit and the next writer see
-#![cfg(all(not(gk_loom), feature = "mmap"))]
+#![cfg(all(not(logsquash_loom), feature = "mmap"))]
 
 use adaptif_gatotkaca_logsquash::{
     Column, ColumnType, Error, FileStat, FileSystem, FsBase, OpenMode, OwnedValue, RecoveryReport, Schema, StdFile, StdFs, Store,

@@ -1,1 +1,1 @@
-include!("../../../examples/compat_folder.rs");
+include!("../../../logsquash-tests/examples/compat_folder.rs");

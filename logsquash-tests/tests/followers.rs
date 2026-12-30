@@ -5,7 +5,7 @@
 //! `FOLLOWERS_MILLIS` is how long each race is tried (for a longer hunt), `FOLLOWERS_THREADS` the number of reading
 //! threads (default: twice the cores, the races need threads that are preempted), `FOLLOWERS_KEEP_GOING=1` goes on
 //! after the first failure and prints the kinds of failure with their counts.
-#![cfg(not(gk_loom))]
+#![cfg(not(logsquash_loom))]
 
 use adaptif_gatotkaca_logsquash::{Column, ColumnType, Frame, OwnedValue, Query, Schema, Store, StoreOptions, Value};
 use std::collections::BTreeMap;

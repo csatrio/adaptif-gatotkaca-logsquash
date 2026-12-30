@@ -1,26 +1,68 @@
-# The integration tests and the loom models of `adaptif-gatotkaca-logsquash`, in a crate of their own and not published:
-# only this crate depends on a concrete blocking executor (`adaptif-gatotkaca-threadpool`), so that the main crate can
-# require nothing beyond the `adaptif-gatotkaca-threadpool-interface` interface (`DESIGN.md` decision 220).
+# Every test of `adaptif-gatotkaca-logsquash` (unit, integration, loom), its benchmark and its measuring programs, in a
+# crate of their own that is not published. The main crate holds no test line (`DESIGN.md` decision 223). The library
+# of this crate is a copy of the main crate's `src/` with the unit tests attached (`build.rs`), so the dependencies of
+# the main crate are repeated here: keep them the same.
 [package]
 name = "logsquash-tests"
 version = "0.0.0"
 edition = "2024"
 publish = false
 
+[lib]
+# the examples in the copy's documentation are the main crate's, and run there
+doctest = false
+
 [dependencies]
+# those of the main crate, for the copy of its source
+adaptif-gatotkaca-threadpool-interface = "0.1.0"
+adaptif-gatotkaca-utils = "0.20.0"
+arc-swap = "1.9"
+base64 = "0.23.1"
+bytes = "1.12.2"
+caseless = "0.2.2"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+fs4 = "1.1.0"
+memmap2 = { version = "0.9.12", optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+simdutf8 = "0.1.5"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+zstd = "0.14.4"
+
+# for the tests and the measuring programs
+criterion = { version = "0.7.0", default-features = false, features = ["cargo_bench_support", "rayon"], optional = true }
+# The counters of the measuring examples (`examples/common/measure.rs`: perf events, CPU time).
+libc = "0.2"
+proptest = "1.11.0"
+tempfile = "3.27.0"
+
+# for the integration tests and the measuring programs, which use the crate as a program does
+[dev-dependencies]
 adaptif-gatotkaca-logsquash = { path = "..", default-features = false }
 # The executor that the tests give to `AsyncStore`, as a program using the crate does.
 adaptif-gatotkaca-threadpool = "0.5.1"
-bytes = "1.12.2"
-tempfile = "3.27.0"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
 
-# The loom models (`tests/loom_*.rs`, `just loom`), built only with `--cfg gk_loom`.
-[target.'cfg(gk_loom)'.dependencies]
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
+# The loom models (`tests/loom_*.rs`, `just loom`), built only with `--cfg logsquash_loom`.
+[target.'cfg(logsquash_loom)'.dependencies]
 loom = "0.7"
 
 [features]
 default = ["mmap"]
-mmap = ["adaptif-gatotkaca-logsquash/mmap"]
+mmap = ["dep:memmap2", "adaptif-gatotkaca-logsquash/mmap"]
+json = ["dep:serde", "adaptif-gatotkaca-logsquash/json"]
+# builds criterion, for `just bench`
+bench-heavy = ["dep:criterion"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(gk_loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(logsquash_loom)'] }
+
+[[bench]]
+name = "store"
+harness = false
+required-features = ["bench-heavy"]

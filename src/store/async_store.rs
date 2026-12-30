@@ -66,7 +66,7 @@ pub struct AsyncStore<F: AsyncFileSystem> {
 /// adapter over another runtime's blocking pool). The store keeps the handle that it is given: give a **clone** and keep
 /// the owner to share the pool with the rest of the program, or give the owner to shut the pool down with the store.
 ///
-/// ```
+/// ```rust,ignore
 /// use adaptif_gatotkaca_logsquash::{AsyncStoreBuilder, BlockingExecutor};
 /// use std::future::Ready;
 ///

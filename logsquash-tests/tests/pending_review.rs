@@ -4,7 +4,7 @@
 //! numbers; a lost link with a lost counter file was silent; a store moved with a link left at its old path was taken
 //! for a copy of itself; an owner record of zeros hid the pending rows; a reader of a copy failed while the original
 //! deleted an epoch (its owner record went first).
-#![cfg(all(not(gk_loom), feature = "mmap", unix))]
+#![cfg(all(not(logsquash_loom), feature = "mmap", unix))]
 use adaptif_gatotkaca_logsquash::*;
 use std::collections::BTreeMap;
 use std::ffi::OsString;

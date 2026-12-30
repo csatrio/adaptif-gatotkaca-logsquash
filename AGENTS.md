@@ -102,8 +102,8 @@ commands) are in [README.md](README.md). This guide describes 0.11.0.
 Use `tempfile::tempdir()` for the folder, `StoreOptions { zstd_level: 3, ..Default::default() }` to be fast, and compare a
 search result against a plain filter over the rows you inserted. The crate's own tests do the same, including
 `proptest` round trips, a reader process following a writer process, and a writer process killed mid-way. The
-integration tests and the loom models live in the separate, unpublished crate `logsquash-tests/` (it alone may depend on
-`adaptif-gatotkaca-threadpool`; see decision 220). To test async code without a runtime, poll the future on the test
+crate's tests, benchmark and measuring programs all live in the separate, unpublished crate `logsquash-tests/` (decisions
+220 and 223). To test async code without a runtime, poll the future on the test
 thread (a small `block_on` such as the one in `logsquash-tests/tests/async_store.rs` is enough). To test how your code
 handles I/O errors, give the store a `FileSystem` that fails on demand.
 
@@ -111,16 +111,20 @@ handles I/O errors, give the store a `FileSystem` that fails on demand.
 no CI jobs) and do not plan any. Before a change to the crate is done, run `just verify` locally. It runs
 `cargo fmt --check`, `cargo clippy --all-targets` and `cargo clippy --no-default-features --all-targets` with warnings
 as errors, the shell lint, two source checks (`just locks`: no lock outside the places the design allows;
-`just unsafe-modules`: `unsafe` only in `mapped.rs` and `filebytes.rs`; `just no-dyn`: no `dyn`), then `cargo test` and
+`just unsafe-modules`: `unsafe` only in `mapped.rs` and `filebytes.rs`; `just no-dyn`: no `dyn`; `just no-tests`: no test line in the main crate), then `cargo test` and
 `cargo test --no-default-features`. When a lock-free module changes (`gate.rs`, `snapshot.rs`, `words.rs`,
 `ingest.rs`, the block cache and the file pool in `segment.rs`), also run `just miri` and `just loom`: each runs its
 groups in a time box of 180 s, and a group that passes its box has failed (a deadlock or a lost wake-up).
-A build with `--cfg gk_loom` has a store made of loom types (`Store`, `IngestWriter`), so a program that
-sets that flag for loom models of its own must not use this crate's store in them.
 Platform-specific behaviour (for example Windows file deletion) is covered by tests that run when someone runs
 `cargo test` on that platform by hand.
 
 ## 4. Changing this repository
+
+**No test line in the main crate** (decision 223): no `#[test]`, `cfg(test)`, loom switch, compiled doc example or
+dev-dependency. A unit test of `src/<path>` goes in `logsquash-tests/unit/<path>`, where it is that module's `mod tests`;
+an item only tests use goes in `logsquash-tests/unit/support/<path>`; a hook inside a function or a loom type is a patch
+in `logsquash-tests/build.rs`, which fails when its anchor line changes. Compile errors of unit tests point into the copy
+under `target/`: fix the file in `src/`. A module with its first unit test needs no registration.
 
 This repository is a Rust library (edition 2024, minimum Rust 1.88) that stores logs in compact binary dataframes with
 search indexes. Its layout and its `just` recipes are in [README.md](README.md#contributing).
@@ -197,9 +201,9 @@ uses. The recipes keep their output short on purpose (quiet flags, concise forma
 gate runs on the host only.
 
 **The benchmarks are not part of the gate and are run by name**: `just bench-commit` and `just bench-cache` (the
-measuring examples: instructions, CPU time, peak memory and bytes on disk for each phase, `examples/common/measure.rs`)
+measuring examples: instructions, CPU time, peak memory and bytes on disk for each phase, `logsquash-tests/examples/common/measure.rs`)
 and `just bench` (criterion, the only recipe that builds it: it is behind the feature `bench-heavy`, decision 218). Do
-not add a benchmark crate as a dev-dependency: every `cargo test` would build it. On a machine that runs other work,
+not add a benchmark crate as a dependency that is always built. On a machine that runs other work,
 compare two builds by instructions and memory, not by wall-clock time.
 
 **Every Miri group and every loom binary runs in a time box of 180 s** (`scripts/timebox.sh`), and is sized to end well

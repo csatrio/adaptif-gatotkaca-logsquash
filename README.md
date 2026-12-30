@@ -207,7 +207,7 @@ fixed-size column without an index, using per-block min and max to skip blocks.
 ### Mapping common log shapes
 
 - **JSON lines:** parse each line; one column per top-level key (nulls for absent keys); nested objects/arrays as `String`
-  with `json_escapes()`. `examples/tune_corpus.rs` shows a loader with automatic schema inference.
+  with `json_escapes()`. `logsquash-tests/examples/tune_corpus.rs` shows a loader with automatic schema inference.
 - **nginx / Apache access:** `ts` as `TimestampTz` with `builtin:clf`, `status` `U16`, `bytes` `U64`, `method` and `path`
   `String`, `agent` `String`.
 - **syslog / app text logs:** `ts` `TimestampMs`, `host` and `level` with `index_equality()`, `message` with
@@ -456,7 +456,6 @@ showed no useful gain. Details: DESIGN.md section 13.
 |---|---|---|
 | `mmap` | on | Memory-map uncompressed index files and the pending buffer (`memmap2`). Without it index files are read into memory and pending rows stay in memory (`PendingMode::Memory`). |
 | (none) | | `AsyncStore`, the file system traits and the ingest writer are always built: they need no feature and no async runtime. |
-| `bench-heavy` | off | Not for users: builds criterion for this repository's benchmarks (`just bench`). |
 | `json` | off | Optional `serde` and `serde_json` dependencies, reserved for JSON helpers; no effect on the API yet. |
 
 ## Recipes
@@ -568,7 +567,7 @@ let yesterday = Store::open_read_only(root.join("2026-12-25"), options.clone())?
 - Each store still obeys `cache_bytes` (a segment) and `cache.store_bytes` (the store); a segment keeps at most the
   budget.
 - A budget smaller than what is read at random makes reads slow, as any cache that is too small: each miss
-  decompresses a block (`examples/cache_budget.rs` measures it).
+  decompresses a block (`logsquash-tests/examples/cache_budget.rs` measures it).
 - The same budget works for `AsyncStore` (it is part of `StoreOptions`). The cache has no lock: readers of one store
   never wait for readers or a commit of another.
 
@@ -623,7 +622,7 @@ Queries on the whole corpus, indexed versus a scan of the same data without inde
 Opening a store read-only takes 80–90 ms on the whole corpus. A single-character word such as `:` cannot use an
 index usefully and takes about 0.7 s.
 
-Micro-benchmarks (`just bench`, which is `cargo bench --features bench-heavy --bench store`, synthetic rows, warm cache, Apple Silicon; relative numbers; measured
+Micro-benchmarks (`just bench`, which is `cargo bench -p logsquash-tests --features bench-heavy --bench store`, synthetic rows, warm cache, Apple Silicon; relative numbers; measured
 on 0.1 and unchanged in this table since; the same suite on 0.2.2 and 0.4.0 on Linux is in [DESIGN.md](DESIGN.md),
 section 16.13):
 
@@ -643,7 +642,7 @@ What was measured for 0.4.0 (each once, on Apple Silicon; details in [DESIGN.md]
 - The words in memory take 50 bytes per word instead of 65 at 1,000,000 words, and 58 instead of 52 at 1,500,000
   (just after the structure doubled). Adding a new word takes about twice as long (100 to 140 ns instead of 49 ns).
 - A cold read through `AsyncStore` takes 0.96 to 1.13 times as long as through `Store` with the default 1 MiB
-  row-heap blocks, and up to 1.28 times with 64 KiB blocks (`cargo run --release --example async_vs_sync`).
+  row-heap blocks, and up to 1.28 times with 64 KiB blocks (`cargo run --release -p logsquash-tests --example async_vs_sync`).
 - One quick, noisy criterion run during development showed `push_row` 5 to 21% faster and two searches (phrase,
   equality) 2 to 16% slower than 0.2.2. The full run below does not confirm the slower searches.
 
@@ -660,7 +659,7 @@ are instructions, CPU time and memory, not wall-clock time; `DESIGN.md` decision
 
 What is left is the segment file, which a commit holds whole while it writes it (48 MB here: the text is random
 words). The first search of pending rows, which builds their index: +291.4 MiB to +41.8 MiB. The peak resident set of
-`examples/commit_memory.rs`: 190.6 MB to 62.5 MB. A row read is 12,812 instructions before and 12,846 after; a sorted
+`logsquash-tests/examples/commit_memory.rs`: 190.6 MB to 62.5 MB. A row read is 12,812 instructions before and 12,846 after; a sorted
 page and the scans have fewer.
 
 A row read of eight stores of 200,000 rows, opened together (`just bench-cache`; 278 MiB when every block is kept;
@@ -692,12 +691,12 @@ rounds of the criterion suite, three runs of the others; every figure is in [DES
   to 3%. The other searches are 1 to 49% faster (equality 25 to 26%), hydration 17 to 18%.
 - The peak memory of a commit of 100,000 rows is the same: a peak resident set of 192,348 KiB against 194,856 KiB
   (medians of three). *0.10.0 brought it to 62.5 MB on another machine, where 0.9.0 took 190 MB (below).*
-- Reads beside a writer that pushes 20,000 rows per second (`examples/contention.rs`, one row per read): 1.37 times
+- Reads beside a writer that pushes 20,000 rows per second (`logsquash-tests/examples/contention.rs`, one row per read): 1.37 times
   as many with 1 reader, 3.95 times as many with 8, where 0.2.2 reads fewer with 8 readers than with 4.
 
 Tuning experiments that did not help (zstd level 22, a trained zstd dictionary, other block and segment sizes, other
 entropy thresholds) are in [DESIGN.md](DESIGN.md), section 13. Reproduce with
-`cargo run --release --example tune_corpus -- <dir of .jsonl> 1 <work folder> -` (see the example's header for settings).
+`cargo run --release -p logsquash-tests --example tune_corpus -- <dir of .jsonl> 1 <work folder> -` (see the example's header for settings).
 
 ## Limits and semantics
 
@@ -892,10 +891,11 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 | Task | Command |
 |---|---|
 | Format everything | `just fmt` |
-| Format check, clippy (with and without default features), shell lint, `just locks`, `just unsafe-modules`, `just zstd-calls`, `just no-dyn` | `just check` |
+| Format check, clippy (with and without default features), shell lint, `just locks`, `just unsafe-modules`, `just zstd-calls`, `just no-dyn`, `just no-tests` | `just check` |
 | No lock outside the places `DESIGN.md` section 16.1 lists | `just locks` |
 | `unsafe` allowed in exactly the two modules | `just unsafe-modules` |
 | No one-shot `zstd::bulk::compress` outside `src/encoding/codec.rs` (it makes a context per block) | `just zstd-calls` |
+| No test line in the main crate (decision 223) | `just no-tests` |
 | No `dyn` in the code, `README.md` or `AGENTS.md` (decision 189) | `just no-dyn` |
 | Tests (with and without default features) | `just test` |
 | **Done gate: run before a change is called finished** | `just verify` |
@@ -911,8 +911,7 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 
 ### Layout
 
-- `src/`: the library. `lib.rs` declares the modules and the crate-level lint attributes. Unit tests sit in the module
-  they test.
+- `src/`: the library. `lib.rs` declares the modules and the crate-level lint attributes. It holds no test line.
 - `src/concurrency/`, `src/data/`, `src/encoding/`, `src/frame/`, `src/io/`, `src/store/`, `src/text/`: the modules,
   grouped by what they do. `lib.rs` also names each at the crate root (`crate::words`), so the folders are not part of
   any path.
@@ -926,19 +925,21 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 - `src/text/words.rs`: `Words`, the word store that is read without a lock, and its one writer.
 - `src/ingest.rs`: `IngestWriter`, a thread that pushes the rows other threads send it.
 - `src/store/async_store.rs`: `AsyncStore` and `AsyncFrame`, the async face of `store/mod.rs`.
-- `logsquash-tests/`: the integration tests and the loom models (`tests/*.rs`, `tests/loom_*.rs`), in a crate of their
-  own that is not published (`publish = false`). Only it depends on a concrete executor (`adaptif-gatotkaca-threadpool`,
-  `tests/async_store.rs`); the main crate depends on `adaptif-gatotkaca-threadpool-interface` alone. The loom models are
-  built only with `--cfg gk_loom`.
-- `examples/`: `quickstart.rs`, and the harnesses that measure size and speed on a corpus. `commit_spike.rs` and
+- `logsquash-tests/`: every test, benchmark and measuring program, in a crate of its own that is not published
+  (`publish = false`). `tests/` has the integration tests, the loom models (`loom_*.rs`, built only with `--cfg logsquash_loom`)
+  and the documentation's examples; `unit/` has the unit tests, at the paths of the modules they test, which `build.rs`
+  attaches to a copy of `src/`.
+- `logsquash-tests/examples/`: the harnesses that measure size and speed on a corpus. `commit_spike.rs` and
   `cache_budget.rs` measure a commit and the cache phase by phase (`just bench-commit`, `just bench-cache`), with
-  `common/measure.rs`: instructions, CPU time and peak memory, without a benchmark crate. The asynchronous examples
-  use the small executor of `common/executor.rs`, so that they need no crate beyond the main one.
-- `benches/store.rs`: criterion benchmarks on synthetic logs, built only with the feature `bench-heavy` (`just bench`).
+  `common/measure.rs`: instructions, CPU time and peak memory, without a benchmark crate.
+- `logsquash-tests/benches/store.rs`: criterion benchmarks on synthetic logs, built only with the feature `bench-heavy`
+  (`just bench`).
+- `examples/`: the quick starts, `quickstart.rs` and `async_quickstart.rs` with its small executor
+  (`common/executor.rs`), so that they need no crate beyond the main one.
 - `scratch/`: the local sample corpus, ignored by git. It is never committed.
 - `scripts/`: the source checks of `just check`, the time box of `just miri` and `just loom`,
   `ab.sh`, which runs two builds of an example alternately to compare a figure, and `compat.sh` (`just compat-09`).
-- `compat/v09/`: `examples/compat_folder.rs` built against 0.9.0, a crate of its own; not published.
+- `compat/v09/`: `logsquash-tests/examples/compat_folder.rs` built against 0.9.0, a crate of its own; not published.
 - `docs/`: the document index and gotchas.
 - `Cargo.toml` `include`: what is published. Check a change to it, or a new top-level file, with `cargo package --list`.
 

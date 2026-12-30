@@ -5,7 +5,7 @@
 //! and go on following the original when the copy got a writer of its own (bug hunt of 2026-12-24). The epochs record
 //! their owner now (`Epoch::record_owner`).
 // a reader sees pending rows only when the writer keeps them in mapped files
-#![cfg(all(not(gk_loom), feature = "mmap"))]
+#![cfg(all(not(logsquash_loom), feature = "mmap"))]
 
 use adaptif_gatotkaca_logsquash::{Column, ColumnType, Frame, OwnedValue, Schema, Store, StoreOptions, Value};
 use std::path::Path;

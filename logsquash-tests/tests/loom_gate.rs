@@ -1,4 +1,4 @@
-//! Loom models of the gate of `src/concurrency/gate.rs`. Run them with `just loom`: they are compiled only with `--cfg gk_loom`,
+//! Loom models of the gate of `src/concurrency/gate.rs`. Run them with `just loom`: they are compiled only with `--cfg logsquash_loom`,
 //! which builds the gate's flag, its list lock and the parking of its threads from loom's types, so that loom tries
 //! every interleaving (and every stale read that the orderings allow) of the code that ships.
 //!
@@ -12,9 +12,9 @@
 //! Each model is one race, and each tries every interleaving: none is bounded (the two models of three threads take
 //! a few seconds, the others less than one).
 
-#![cfg(gk_loom)]
+#![cfg(logsquash_loom)]
 
-use adaptif_gatotkaca_logsquash::gate::{Gate, GateGuard};
+use logsquash_tests::gate::{Gate, GateGuard};
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use loom::thread::{self, Thread};

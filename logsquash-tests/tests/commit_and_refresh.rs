@@ -1,7 +1,7 @@
 //! Two regressions that a review found in fixes of the bug hunt of 2026-12-25, before they were released: a commit by
 //! a thread that holds a `WordsWriter` of the store waited for itself (the freeze took the writer of the words), and a
 //! read of a follower read the manifest 65 times when the epoch it is on names a next epoch that is not there.
-#![cfg(all(not(gk_loom), feature = "mmap"))]
+#![cfg(all(not(logsquash_loom), feature = "mmap"))]
 
 use adaptif_gatotkaca_logsquash::{
     Column, ColumnType, Error, FileStat, FileSystem, FsBase, OpenMode, OwnedValue, Schema, StdFile, StdFs, Store, StoreOptions, Value,

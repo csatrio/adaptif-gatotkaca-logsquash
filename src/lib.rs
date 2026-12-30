@@ -29,13 +29,7 @@ mod io;
 pub mod store;
 mod text;
 
-// The loom models reach the gate through this path. It is no part of the API.
-#[cfg(gk_loom)]
-#[doc(hidden)]
-pub use concurrency::gate;
-#[cfg(not(gk_loom))]
-pub(crate) use concurrency::gate;
-pub(crate) use concurrency::{snapshot, sync};
+pub(crate) use concurrency::{gate, snapshot, sync};
 pub use data::{datetime, schema, types};
 pub(crate) use encoding::codec;
 pub use encoding::{cell, varint};

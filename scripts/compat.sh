@@ -4,7 +4,7 @@
 #     scripts/compat.sh cross         this tree and 0.9.0 (compat/v09) write, read and continue each other's folders
 #     scripts/compat.sh check <dir>   this tree opens <dir> read-only, verifies it and reads every row
 #
-# The program is examples/compat_folder.rs, built once against each version.
+# The program is logsquash-tests/examples/compat_folder.rs, built once against each version.
 set -euo pipefail
 
 usage() {
@@ -19,7 +19,7 @@ old="$repo/compat/v09/target/release/compat-v09"
 # The target directories are named here, so that the binaries are where this script looks for them whatever
 # CARGO_TARGET_DIR says.
 build_new() {
-    cargo build --release -q -p adaptif-gatotkaca-logsquash --manifest-path "$repo/Cargo.toml" --target-dir "$repo/target" --example compat_folder
+    cargo build --release -q -p logsquash-tests --manifest-path "$repo/Cargo.toml" --target-dir "$repo/target" --example compat_folder
 }
 
 build_old() {

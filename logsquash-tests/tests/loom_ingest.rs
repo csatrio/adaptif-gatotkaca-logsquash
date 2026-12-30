@@ -1,5 +1,5 @@
 //! Loom models of the two protocols of `src/ingest.rs`. Run them with `just loom`: they are compiled only with
-//! `--cfg gk_loom`, which builds the counters of a sender (`Lane`), the close flag and the fence between them from
+//! `--cfg logsquash_loom`, which builds the counters of a sender (`Lane`), the close flag and the fence between them from
 //! loom's types, so that loom tries every interleaving (and every stale read that the orderings allow).
 //!
 //! **What is the code that ships and what stands in for it.** The counters and everything done with them are the
@@ -17,16 +17,16 @@
 //!   time slice away), then `Stop`.
 //!
 //! Loom gives a `SeqCst` access no more than `AcqRel`. The close handshake is a store and then a load of the other
-//! variable on both sides, which only sequential consistency makes safe, so under `gk_loom` the crate puts a
+//! variable on both sides, which only sequential consistency makes safe, so under `logsquash_loom` the crate puts a
 //! `fence(SeqCst)` between the two on each side (`ingest::model::seq_cst`, nothing in a normal build): loom models
 //! the fence exactly, and it gives what the `SeqCst` accesses give in the build that ships.
 //!
 //! One model is bounded: the two senders against the close (four threads) tries every interleaving with at most 3
 //! preemptions, and its name says so. The others try every interleaving.
 
-#![cfg(gk_loom)]
+#![cfg(logsquash_loom)]
 
-use adaptif_gatotkaca_logsquash::ingest::{LoomFlush as Flush, LoomLane as Lane};
+use logsquash_tests::ingest::{LoomFlush as Flush, LoomLane as Lane};
 use loom::sync::Arc;
 use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use loom::thread::{self, Thread};

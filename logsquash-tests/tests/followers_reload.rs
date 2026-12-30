@@ -11,7 +11,7 @@
 //! `FOLLOWERS_MILLIS` is how long each test tries (it stops at the first problem), `FOLLOWERS_THREADS` the number of
 //! followers (each is used by two threads; default: twice the cores, the races need threads that are preempted).
 // a follower sees pending rows only when the writer keeps them in mapped files
-#![cfg(all(not(gk_loom), feature = "mmap"))]
+#![cfg(all(not(logsquash_loom), feature = "mmap"))]
 
 use adaptif_gatotkaca_logsquash::{Column, ColumnType, Frame, OrderBy, OwnedValue, Page, Query, Schema, Store, StoreOptions, Value};
 use std::collections::BTreeMap;

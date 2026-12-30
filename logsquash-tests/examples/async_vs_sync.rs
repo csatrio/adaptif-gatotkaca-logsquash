@@ -21,7 +21,7 @@
 //! its page cache and no call waits for a disk. That is the case where the cost of going through the pool, and of
 //! evaluating a segment again after a block was missing, shows most. Opening the store is not in any figure.
 
-#[path = "common/executor.rs"]
+#[path = "../../examples/common/executor.rs"]
 mod executor;
 use executor::Executor;
 

@@ -8,7 +8,7 @@ default:
 fmt: fmt-rust fmt-shell
 
 # Format check, lint, and the two source checks below. Writes nothing.
-check: check-rust check-shell locks unsafe-modules zstd-calls no-dyn
+check: check-rust check-shell locks unsafe-modules zstd-calls no-dyn no-tests
 
 # Fails if a `Mutex<`, `RwLock<` or `Condvar` is in `src/` outside the places that may hold one (DESIGN.md section 16.1).
 locks:
@@ -17,6 +17,10 @@ locks:
 # Fails unless `unsafe` is allowed in exactly `src/io/mapped.rs` and `src/io/filebytes.rs`.
 unsafe-modules:
     @scripts/check_unsafe.sh
+
+# Fails if the main crate has a test line: tests, benchmarks and measuring programs are in `logsquash-tests`.
+no-tests:
+    @! rg -n '#\[test\]|cfg(_attr)?\(.*\b(test|logsquash_loom)\b|mod tests|proptest|^\[(dev-dependencies|\[bench|\[test)' src examples Cargo.toml || { echo "no-tests: put it in logsquash-tests (DESIGN.md decision 223)"; exit 1; }
 
 # Fails if `dyn` is in the code, the README or AGENTS.md (DESIGN.md decision 189).
 no-dyn:
@@ -44,11 +48,11 @@ miri:
     set -euo pipefail
     trap 'rm -rf target/miri' EXIT
     export CARGO_TARGET_DIR=target/miri
-    cargo +nightly miri test -p adaptif-gatotkaca-logsquash --lib --no-run
+    cargo +nightly miri test -p logsquash-tests --lib --no-run
     start=$SECONDS
     # group <module> <seeds>: the fewer seeds, the longer one pass of the module takes under Miri
     group() {
-        MIRIFLAGS="-Zmiri-many-seeds=0..$2" scripts/timebox.sh 180 "miri $1 ($2 seeds)" -- cargo +nightly miri test -q -p adaptif-gatotkaca-logsquash --lib "$1::tests::"
+        MIRIFLAGS="-Zmiri-many-seeds=0..$2" scripts/timebox.sh 180 "miri $1 ($2 seeds)" -- cargo +nightly miri test -q -p logsquash-tests --lib "$1::tests::"
     }
     group gate 16
     group snapshot 8
@@ -68,7 +72,7 @@ loom:
     #!/usr/bin/env bash
     set -euo pipefail
     trap 'rm -rf target/loom' EXIT
-    export CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg gk_loom"
+    export CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg logsquash_loom"
     models=(loom_gate loom_ingest loom_words)
     cargo test -q --release -p logsquash-tests "${models[@]/#/--test=}" --no-run
     start=$SECONDS
@@ -81,28 +85,28 @@ loom:
 # need no benchmark crate (`examples/common/measure.rs`: perf counters, CPU time, a counting allocator); criterion is
 # built only by `bench`, behind the feature `bench-heavy` (DESIGN.md decision 218).
 #
-# What a commit costs, phase by phase (`examples/commit_spike.rs`): instructions, CPU time, peak memory, bytes on disk.
+# What a commit costs, phase by phase (`logsquash-tests/examples/commit_spike.rs`): instructions, CPU time, peak memory, bytes on disk.
 # Arguments: [rows] [text bytes per row] [zstd level] [mapped|memory]; the defaults are 50,000 rows of 3 KB at level 19.
 bench-commit *args:
-    cargo run --release -q -p adaptif-gatotkaca-logsquash --example commit_spike -- {{args}}
+    cargo run --release -q -p logsquash-tests --example commit_spike -- {{args}}
 
-# What a limit on the cache costs in reads and saves in memory (`examples/cache_budget.rs`): the old default (no
+# What a limit on the cache costs in reads and saves in memory (`logsquash-tests/examples/cache_budget.rs`): the old default (no
 # limit), the default and a shared budget, each in a process of its own so that its memory is its own.
 # `just bench-cache 8 200000 100000 uniform "unbounded budget:256"` sets everything.
 bench-cache days="8" rows="200000" reads="100000" pattern="recent" limits="unbounded default budget:128":
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build --release -q -p adaptif-gatotkaca-logsquash --example cache_budget
+    cargo build --release -q -p logsquash-tests --example cache_budget
     for limit in {{limits}}; do
-        cargo run --release -q -p adaptif-gatotkaca-logsquash --example cache_budget -- {{days}} {{rows}} {{reads}} {{pattern}} "$limit"
+        cargo run --release -q -p logsquash-tests --example cache_budget -- {{days}} {{rows}} {{reads}} {{pattern}} "$limit"
     done
 
 # The criterion suite (`benches/store.rs`), which is the only thing that builds criterion; linted first, since the
 # gate does not build it. Arguments go to criterion (`just bench --quick`, `just bench 'read/hydrate one'`).
 [positional-arguments]
 bench *args:
-    cargo clippy -q -p adaptif-gatotkaca-logsquash --features bench-heavy --bench store --message-format=short -- -D warnings
-    cargo bench -p adaptif-gatotkaca-logsquash --features bench-heavy --bench store -- "$@"
+    cargo clippy -q -p logsquash-tests --features bench-heavy --bench store --message-format=short -- -D warnings
+    cargo bench -p logsquash-tests --features bench-heavy --bench store -- "$@"
 
 # Not part of `verify`: it builds 0.9.0 from crates.io. Run before a release and when the bytes of a file may have
 # changed. The name has no dot because `just` allows none in a recipe's name.
@@ -130,11 +134,14 @@ export RUSTFLAGS := if os() == "macos" { "" } else if os_family() == "unix" { `c
 # `fmt-shell` and `check-shell`. Nothing else formats a file: no hook runs on edit, so run `just fmt` after an edit.
 shfmt_flags := "-i 4 -ci"
 
+# The unit tests are attached to the copy of the source by `logsquash-tests/build.rs`, so `cargo fmt` does not see them.
 fmt-rust:
     cargo fmt --all
+    rg --files logsquash-tests/unit | xargs rustfmt --edition 2024
 
 check-rust:
     cargo fmt --all -- --check -l
+    rg --files logsquash-tests/unit | xargs rustfmt --edition 2024 --check -l
     cargo clippy -q --workspace --all-targets --message-format=short -- -D warnings
     cargo clippy -q --workspace --no-default-features --all-targets --message-format=short -- -D warnings
 

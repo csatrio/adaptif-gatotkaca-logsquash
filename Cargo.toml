@@ -12,11 +12,11 @@ repository = "https://github.com/csatrio/adaptif-gatotkaca-logsquash"
 documentation = "https://docs.rs/adaptif-gatotkaca-logsquash"
 keywords = ["logs", "compression", "search", "dataframe", "zstd"]
 categories = ["compression", "database-implementations", "data-structures"]
-include = ["src/**", "examples/**", "benches/**", "Cargo.toml", "/README.md", "AGENTS.md", "CHANGELOG.md", "DESIGN.md", "LICENSE-*"]
+include = ["src/**", "examples/**", "Cargo.toml", "/README.md", "AGENTS.md", "CHANGELOG.md", "DESIGN.md", "LICENSE-*"]
 
 [workspace]
-# The integration tests and the loom models live in a crate of their own (`logsquash-tests`), so that only it depends on
-# a concrete blocking executor (`adaptif-gatotkaca-threadpool`); this crate depends on the interface alone.
+# Every test, benchmark and measuring program lives in a crate of its own (`logsquash-tests`): this crate holds no test
+# line, and only that one depends on a concrete blocking executor (`adaptif-gatotkaca-threadpool`); this crate depends on the interface alone.
 members = ["logsquash-tests"]
 # At the root `cargo publish` and `cargo package` act on this crate alone (`logsquash-tests` is not publishable);
 # `just verify` selects both members with `--workspace`.
@@ -35,9 +35,6 @@ fs4 = "1.1.0"
 memmap2 = { version = "0.9.12", optional = true }
 serde = { version = "1.0.230", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
-# Only for `benches/store.rs`, behind the feature `bench-heavy` (`just bench`): as a dev-dependency every `cargo test`
-# and every gate run built it and its tree (DESIGN.md decision 218).
-criterion = { version = "0.7.0", default-features = false, features = ["cargo_bench_support", "rayon"], optional = true }
 simdutf8 = "0.1.5"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zstd = "0.14.4"
@@ -49,30 +46,7 @@ nix = { version = "0.32.0", default-features = false, features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
 
-# The loom models of the gate, the ingest writer and the words (`logsquash-tests/tests/loom_*.rs`, `just loom`). `gk_loom` is the switch of
-# adaptif-gatotkaca-utils, never `loom` (dependencies react to that one).
-[target.'cfg(gk_loom)'.dependencies]
-loom = "0.7"
-
-[dev-dependencies]
-# The counters of the measuring examples (`examples/common/measure.rs`: perf events, CPU time). Already in the tree
-# through `nix` and `memmap2`, so it adds nothing to a build.
-libc = "0.2"
-proptest = "1.11.0"
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
-tempfile = "3.27.0"
-
 [features]
 default = ["mmap"]
 mmap = ["dep:memmap2"]
 json = ["dep:serde", "dep:serde_json"]
-# Not for users of the crate: it builds criterion for this repository's own benchmarks (`just bench`).
-bench-heavy = ["dep:criterion"]
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(gk_loom)'] }
-
-[[bench]]
-name = "store"
-harness = false
-required-features = ["bench-heavy"]

@@ -1,5 +1,5 @@
 //! Loom models of the chain protocol of `src/text/words.rs`: a lookup with no lock against the one writer that publishes
-//! words and replaces the table. Run them with `just loom` (compiled only with `--cfg gk_loom`).
+//! words and replaces the table. Run them with `just loom` (compiled only with `--cfg logsquash_loom`).
 //!
 //! **This is a stand-in, not the code that ships.** `Words` keeps its texts in `OnceLock`s and its table in an
 //! `arc-swap` cell, and loom can see into neither, so the structure is written again here from loom atomics, with the
@@ -24,7 +24,7 @@
 //!
 //! No model is bounded: each tries every interleaving.
 
-#![cfg(gk_loom)]
+#![cfg(logsquash_loom)]
 
 use loom::sync::Arc;
 use loom::sync::atomic::Ordering::{Acquire, Relaxed, Release};

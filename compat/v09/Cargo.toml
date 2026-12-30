@@ -1,4 +1,4 @@
-# The program of `examples/compat_folder.rs`, built against 0.9.0 from crates.io (`just compat-09`, DESIGN.md decision
+# The program of `logsquash-tests/examples/compat_folder.rs`, built against 0.9.0 from crates.io (`just compat-09`, DESIGN.md decision
 # 219). A crate of its own, so that the two versions are never linked into one program; it is not part of the package.
 [package]
 name = "compat-v09"

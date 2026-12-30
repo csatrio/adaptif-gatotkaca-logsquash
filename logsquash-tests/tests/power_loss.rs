@@ -3,7 +3,7 @@
 //! of the others; the manifest, `heap.bin` and the segments are synced. Every test here builds such a folder from
 //! copies taken while the writer was quiet. Before the checksums of the pending files (DESIGN.md decision 211) a
 //! writable open showed rows with other values than were pushed, and committed them.
-#![cfg(all(not(gk_loom), feature = "mmap", unix))]
+#![cfg(all(not(logsquash_loom), feature = "mmap", unix))]
 
 use adaptif_gatotkaca_logsquash::{
     Column, ColumnType, FileStat, FileSystem, FsBase, OpenMode, OwnedValue, Schema, StdFile, StdFs, Store, StoreOptions, Value,
