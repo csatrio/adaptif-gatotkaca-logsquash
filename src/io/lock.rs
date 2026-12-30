@@ -32,20 +32,10 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// SQLite's lock bytes (`os.h`). A reader protocol would lock `PENDING_BYTE` and the `SHARED_SIZE` bytes from
-/// `SHARED_FIRST`; today only the writer's byte is used.
+/// The byte a writer locks: SQLite's `RESERVED_BYTE` (`os.h`). A reader protocol would lock SQLite's `PENDING_BYTE`, the
+/// byte before it, and its shared range, the 510 bytes after it; readers take no lock today.
 #[cfg(unix)]
-#[allow(dead_code)] // the reader bytes are reserved, see the module documentation
-pub(crate) const PENDING_BYTE: u64 = 0x4000_0000;
-/// The byte a writer locks.
-#[cfg(unix)]
-pub(crate) const RESERVED_BYTE: u64 = 0x4000_0001;
-#[cfg(unix)]
-#[allow(dead_code)]
-pub(crate) const SHARED_FIRST: u64 = 0x4000_0002;
-#[cfg(unix)]
-#[allow(dead_code)]
-pub(crate) const SHARED_SIZE: u64 = 510;
+const RESERVED_BYTE: u64 = 0x4000_0001;
 
 /// How many times a lock file that was deleted or replaced while it was being locked is tried again.
 const REPLACED_RETRIES: usize = 3;
@@ -82,17 +72,19 @@ fn table() -> MutexGuard<'static, Option<Table>> {
 }
 
 #[cfg(unix)]
-fn key_of_path(path: &Path) -> std::io::Result<Key> {
+fn key_of_metadata(meta: &std::fs::Metadata) -> Key {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path)?;
-    Ok(Key::Inode(meta.dev(), meta.ino()))
+    Key::Inode(meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+fn key_of_path(path: &Path) -> std::io::Result<Key> {
+    Ok(key_of_metadata(&std::fs::metadata(path)?))
 }
 
 #[cfg(unix)]
 fn key_of_file(file: &File, _path: &Path) -> std::io::Result<Key> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata()?;
-    Ok(Key::Inode(meta.dev(), meta.ino()))
+    Ok(key_of_metadata(&file.metadata()?))
 }
 
 /// The file the path names now, through a handle of its own. On Windows a lock belongs to the handle it was taken
@@ -120,6 +112,15 @@ fn key_of_path(path: &Path) -> std::io::Result<Key> {
 #[cfg(not(any(unix, windows)))]
 fn key_of_file(_file: &File, path: &Path) -> std::io::Result<Key> {
     key_of_path(path)
+}
+
+/// The identity of the file the path names, `None` if it names none.
+fn key_if_present(path: &Path) -> std::io::Result<Option<Key>> {
+    match key_of_path(path) {
+        Ok(key) => Ok(Some(key)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(unix)]
@@ -165,11 +166,8 @@ impl FileLock {
         let table = guard.get_or_insert_with(HashMap::new);
         for _ in 0..REPLACED_RETRIES {
             // Never lock a file this process has locked: the second lock would succeed (see the module documentation).
-            match key_of_path(path) {
-                Ok(key) if table.contains_key(&key) => return Err(Error::Locked),
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+            if key_if_present(path)?.is_some_and(|key| table.contains_key(&key)) {
+                return Err(Error::Locked);
             }
             let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
             let key = key_of_file(&file, path)?;
@@ -185,20 +183,14 @@ impl FileLock {
             }
             // The lock is only worth something on the file the path names: a holder may have deleted it between the
             // open and the lock (`FileLock::remove`), and the next process would lock a new file of the same name.
-            match key_of_path(path) {
-                Ok(now) if now == key => {
-                    let file = Arc::new(file);
-                    table.insert(key.clone(), Inode { _file: file.clone(), unused: Vec::new() });
-                    return Ok(Self { key, file: Some(file), path: path.to_path_buf() });
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    unlock_file(&file);
-                    return Err(e.into());
-                }
+            let now = key_if_present(path);
+            if matches!(&now, Ok(Some(now)) if *now == key) {
+                let file = Arc::new(file);
+                table.insert(key.clone(), Inode { _file: file.clone(), unused: Vec::new() });
+                return Ok(Self { key, file: Some(file), path: path.to_path_buf() });
             }
             unlock_file(&file);
+            now?;
             // `file` closes here, inside the mutex, and the path is tried again
         }
         Err(Error::Io(std::io::Error::other("the lock file keeps being replaced")))
