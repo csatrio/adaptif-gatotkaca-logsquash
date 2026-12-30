@@ -29,7 +29,6 @@ adaptif-gatotkaca-utils = "0.20.0"
 bytes = "1.12.2"
 serde = { version = "1.0.230", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
-xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 zstd = "0.14.4"
 
 [target.'cfg(unix)'.dependencies]

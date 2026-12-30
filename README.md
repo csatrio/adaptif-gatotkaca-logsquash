@@ -972,6 +972,9 @@ Copyright (c) 2014--2026 Kang Seonghoon and contributors, `MIT OR Apache-2.0`.
 `src/helpers/simdutf8/` is the part of [simdutf8](https://github.com/rusticstuff/simdutf8) 0.1.5 that the crate uses,
 by Hans Kratz, under the MIT license.
 
+`src/helpers/xxhash/` is the part of [xxhash-rust](https://github.com/DoumanAsh/xxhash-rust) 0.8.21 that the crate uses,
+by Douman, under the Boost Software License 1.0.
+
 `src/helpers/mapped_windows/` is a reduced form of the Windows maps of
 [memmap2](https://github.com/RazrFalcon/memmap2-rs) 0.9.12, `MIT OR Apache-2.0`.
 

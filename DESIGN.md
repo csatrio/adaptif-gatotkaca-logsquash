@@ -457,7 +457,7 @@ Library crate (`lib.rs`) with modules: `splitter`, `tokenizer`, `words`, `dictio
 
 | Crate | Use |
 |-------|-----|
-| `xxhash-rust` (feature `xxh3`) | xxh3-64 hashing and checksums |
+| copied: `xxhash-rust` 0.8.21 (`src/helpers/xxhash`) | not a dependency since decision 224; xxh3-64 hashing and checksums, stored on disk |
 | copied: `chrono` 0.4.46 (`src/helpers/chrono`) | not a dependency since decision 224; date/time parsing and formatting (6.2.2) |
 | `bytes` (`BytesMut`) | scratch and in-memory buffers |
 | copied: `memmap2` 0.9.12 (`src/helpers/mapped_windows`, Windows; Unix uses `libc`, decision 227), feature `mmap`, on by default | memory-mapped reads of the index files and `words.idx` (Windows, Linux, macOS); compressed blocks use plain file reads (Q93). v2 adds the shared, writable maps of the pending buffer (14.3). All `unsafe` is confined to the `filebytes` and `mapped` modules, and since 0.4.0 `pool` (decision 150); the rest of the crate has `#![deny(unsafe_code)]`, and `just unsafe-modules` checks that only those three allow it (now `filebytes.rs`, `mapped.rs` and the copied code of `src/helpers`, decisions 199 and 224) |

@@ -28,6 +28,7 @@
 // Used by the pending buffer from step 2 of DESIGN.md 14.15 on; until then only the tests use it.
 
 use crate::error::{Error, Result};
+use crate::helpers::xxhash::xxh3::Xxh3;
 use crate::io::Map;
 use crate::snapshot::Snapshot;
 use std::fs::{File, OpenOptions};
@@ -35,7 +36,6 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use xxhash_rust::xxh3::Xxh3;
 
 /// Size of a counter file and of the header of a chunk file.
 pub(crate) const PAGE: u64 = 4096;

@@ -24,6 +24,12 @@ pub(crate) mod chrono;
 #[allow(unsafe_code, clippy::all)]
 pub(crate) mod simdutf8;
 
+#[rustfmt::skip]
+#[allow(unsafe_code, clippy::all)]
+// The streaming `Xxh3` serves the mapped pending buffer alone
+#[cfg_attr(not(feature = "mmap"), allow(dead_code))]
+pub(crate) mod xxhash;
+
 // Windows only: Unix makes its own calls (`io/sys.rs`)
 #[cfg(all(windows, feature = "mmap"))]
 #[rustfmt::skip]
