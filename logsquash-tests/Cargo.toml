@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 adaptif-gatotkaca-logsquash = { path = "..", default-features = false }
 # The executor that the tests give to `AsyncStore`, as a program using the crate does.
-adaptif-gatotkaca-threadpool = "0.5.0"
+adaptif-gatotkaca-threadpool = "0.5.1"
 bytes = "1.12.2"
 tempfile = "3.27.0"
 

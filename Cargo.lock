@@ -37,13 +37,12 @@ dependencies = [
 
 [[package]]
 name = "adaptif-gatotkaca-threadpool"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70b7cb29b8c5f432cc177a11489b30c3d889ec1559100e1050b9fe7b2271ea92"
+checksum = "d48bb05c3164a776b1a1665c53f254b43155b0dc1843c8b91d839308780cf001"
 dependencies = [
  "adaptif-gatotkaca-arc",
  "adaptif-gatotkaca-threadpool-interface",
- "crossbeam-utils",
 ]
 
 [[package]]
@@ -54,13 +53,9 @@ checksum = "bd9694fb00625b7fd39158d0eaed5704001607b7fed900a7e0b62ee178f7250f"
 
 [[package]]
 name = "adaptif-gatotkaca-utils"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8bb5b07d49e6a58963c6dc39ae75c7bda50a9f85c48d7d4d3ad9ef39bd2f46f"
-dependencies = [
- "crossbeam-utils",
- "loom",
-]
+checksum = "f7d7a1e498930ca8d45f3b0f2b1422b13f040b09a15108d9599f55196aa357fd"
 
 [[package]]
 name = "aho-corasick"
