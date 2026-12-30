@@ -19,3 +19,10 @@ pub(crate) mod caseless;
 #[rustfmt::skip]
 #[allow(unsafe_code, clippy::all)]
 pub(crate) mod chrono;
+
+// on Unix only the mapped chunk files use it
+#[cfg(any(windows, feature = "mmap"))]
+#[rustfmt::skip]
+// `unexpected_cfgs`: upstream's platform list names a target this compiler no longer knows
+#[allow(unsafe_code, unexpected_cfgs, clippy::all)]
+pub(crate) mod fs4;

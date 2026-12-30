@@ -44,10 +44,6 @@ pub(crate) use store::pending;
 pub(crate) use text::utf8;
 pub use text::{dictionary, splitter, tokenizer, words};
 
-// fs4 locks files on Windows and reserves the space of mapped chunks; a Unix build without `mmap` needs neither
-#[cfg(all(unix, not(feature = "mmap")))]
-use fs4 as _;
-
 pub use adaptif_gatotkaca_threadpool_interface::BlockingExecutor;
 pub use dataframe::{DataFrame, DataFrameOptions, Rows};
 pub use dictionary::{ENTRY_COST_BYTES, xxh3};

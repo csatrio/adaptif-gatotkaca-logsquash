@@ -27,7 +27,6 @@ resolver = "3"
 adaptif-gatotkaca-threadpool-interface = "0.1.0"
 adaptif-gatotkaca-utils = "0.20.0"
 bytes = "1.12.2"
-fs4 = "1.1.0"
 memmap2 = { version = "0.9.12", optional = true }
 serde = { version = "1.0.230", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
@@ -37,12 +36,16 @@ zstd = "0.14.4"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["fs"] }
+# reserves the space of mapped chunk files (`src/helpers/fs4`)
+rustix = { version = "1.1.6", features = ["fs"], optional = true }
 
 # The identity of a lock file's handle (volume serial number and file index), without `unsafe` in this crate.
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+# file locks and reserved space (`src/helpers/fs4`)
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [features]
 default = ["mmap"]
-mmap = ["dep:memmap2"]
+mmap = ["dep:memmap2", "dep:rustix"]
 json = ["dep:serde", "dep:serde_json"]

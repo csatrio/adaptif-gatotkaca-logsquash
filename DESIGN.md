@@ -458,7 +458,8 @@ Library crate (`lib.rs`) with modules: `splitter`, `tokenizer`, `words`, `dictio
 | copied: `chrono` 0.4.46 (`src/helpers/chrono`) | not a dependency since decision 224; date/time parsing and formatting (6.2.2) |
 | `bytes` (`BytesMut`) | scratch and in-memory buffers |
 | `memmap2` (feature `mmap`, on by default) | memory-mapped reads of the index files and `words.idx` (Windows, Linux, macOS); compressed blocks use plain file reads (Q93). v2 adds the shared, writable maps of the pending buffer (14.3). All `unsafe` is confined to the `filebytes` and `mapped` modules, and since 0.4.0 `pool` (decision 150); the rest of the crate has `#![deny(unsafe_code)]`, and `just unsafe-modules` checks that only those three allow it (now `filebytes.rs`, `mapped.rs` and the copied code of `src/helpers`, decisions 199 and 224) |
-| `fs4` | file locks on Windows (`LockFileEx`, decision 122) and the space of mapped chunk files (`allocate`) |
+| copied: `fs4` 1.1.1 (`src/helpers/fs4`) | not a dependency since decision 224; file locks on Windows (`LockFileEx`, decision 122) and the space of mapped chunk files (`allocate`) |
+| `rustix` (Unix, feature `mmap`), `windows-sys` (Windows) | the system calls of the copied `fs4` |
 | `nix` (Unix, feature `fs`) | POSIX record locks on a byte range (`fcntl(F_SETLK)`) for the writer lock, without `unsafe` (decisions 141 and 142). It replaced `rustix` in 0.4.0, whose `fcntl_lock` can only lock a whole file |
 | copied: `arc-swap` 1.9.5 (`src/helpers/arc_swap`) | not a dependency since decision 224; the atomically replaceable `Arc` behind `Snapshot` and `SnapshotOption` (`snapshot.rs`, the only module that names it; decision 145) |
 | `adaptif-gatotkaca-utils` (0.20) | `GkTreiberChannel`, the channel of the ingest writer (`ingest.rs`, decision 154); `gk_block_on`, the executor of the examples (decision 199). Not used since 0.19: `GkTreiberMpmc`, `FastU64Map`, the oneshot and the node pool (removed or no longer needed, decision 199) |
@@ -644,7 +645,7 @@ A **region** is one logical append-only byte stream (words, cells or row heap of
 - **Chunk files are never resized or truncated after they are created.** Windows cannot resize a file that another process has mapped (Q105), and on Unix this also rules out `SIGBUS` for readers.
 - **Creation:**
   1. Create `<name>.<nnnn>.tmp`.
-  2. Reserve space with `fs4::FileExt::allocate`, falling back to `set_len` where the file system does not support it. Reserving the space up front means a full disk fails here with `Error::Io` instead of `SIGBUS` on a later write.
+  2. Reserve space with `allocate` (copied from `fs4`), falling back to `set_len` where the file system does not support it. Reserving the space up front means a full disk fails here with `Error::Io` instead of `SIGBUS` on a later write.
   3. Write the header and rename the file into place.
 
   The chunk exists before any of its bytes are published.

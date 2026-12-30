@@ -15,13 +15,14 @@ dependencies = [
  "adaptif-gatotkaca-threadpool-interface",
  "adaptif-gatotkaca-utils",
  "bytes",
- "fs4",
  "memmap2",
  "nix",
+ "rustix",
  "serde",
  "serde_json",
  "simdutf8",
  "winapi-util",
+ "windows-sys",
  "xxhash-rust",
  "zstd",
 ]
@@ -294,16 +295,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
-name = "fs4"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5"
-dependencies = [
- "rustix",
- "windows-sys",
-]
-
-[[package]]
 name = "generator"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -427,17 +418,18 @@ dependencies = [
  "adaptif-gatotkaca-utils",
  "bytes",
  "criterion",
- "fs4",
  "libc",
  "loom",
  "memmap2",
  "nix",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "simdutf8",
  "tempfile",
  "winapi-util",
+ "windows-sys",
  "xxhash-rust",
  "zstd",
 ]

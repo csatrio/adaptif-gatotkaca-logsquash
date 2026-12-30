@@ -67,7 +67,7 @@ fn remove_if_present(path: &Path) -> Result<bool> {
 /// Reserves `len` bytes for `file`, so that writing through a map cannot fail later for lack of space (a full disk then
 /// fails here, with `Error::Io`). File systems without allocation support get a sparse file instead.
 fn reserve(file: &File, len: u64) -> Result<()> {
-    match fs4::FileExt::allocate(file, len) {
+    match crate::helpers::fs4::allocate(file, len) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::Unsupported => {}
         Err(e) => return Err(e.into()),

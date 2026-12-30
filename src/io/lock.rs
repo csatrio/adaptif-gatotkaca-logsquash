@@ -164,7 +164,8 @@ fn unlock_file(file: &File) {
 
 #[cfg(not(unix))]
 fn try_lock_file(file: &File) -> std::io::Result<bool> {
-    match fs4::FileExt::try_lock(file) {
+    use crate::helpers::fs4;
+    match fs4::try_lock(file) {
         Ok(()) => Ok(true),
         Err(fs4::TryLockError::WouldBlock) => Ok(false),
         Err(fs4::TryLockError::Error(e)) => Err(e),
@@ -174,7 +175,7 @@ fn try_lock_file(file: &File) -> std::io::Result<bool> {
 #[cfg(not(unix))]
 fn unlock_file(file: &File) {
     // explicit: Windows releases the lock of a closed handle only after a while
-    let _ = fs4::FileExt::unlock(file);
+    let _ = crate::helpers::fs4::unlock(file);
 }
 
 /// An exclusive lock on a file, held until dropped.

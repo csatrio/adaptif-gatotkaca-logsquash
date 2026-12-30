@@ -967,6 +967,9 @@ uses, Copyright (c) 2025 Alice Maz, Marshall Pierce, `MIT OR Apache-2.0`, in the
 `src/helpers/chrono/` is the part of [chrono](https://github.com/chronotope/chrono) 0.4.46 that the crate uses,
 Copyright (c) 2014--2026 Kang Seonghoon and contributors, `MIT OR Apache-2.0`.
 
+`src/helpers/fs4/` is the part of [fs4](https://github.com/al8n/fs4) 1.1.1 that the crate uses, Copyright (c) 2015 The
+Rust Project Developers, authors Dan Burkert and Al Liu, `MIT OR Apache-2.0`.
+
 `src/helpers/caseless/` is the default case folding of [rust-caseless](https://github.com/unicode-rs/rust-caseless) 0.2.2,
 Copyright (c) 2017 Simon Sapin, `MIT`, with a table generated from the Unicode Character Database, Copyright (c) Unicode,
 Inc.
