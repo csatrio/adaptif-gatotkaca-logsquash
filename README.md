@@ -73,9 +73,10 @@ This is a library. A server or web app calls it; neither is part of this crate.
   over in a moment and writes them without holding up `push_row`: call `commit_if_due` from a thread of its own and
   inserts go on while it compresses.
 - **Integrity.** `Store::verify` checks every checksum; corrupt data returns `Error::Corrupt`, never a panic.
-- **Safe Rust.** `#![deny(unsafe_code)]`; `unsafe` is confined to two modules: memory mapping in `filebytes.rs`
-  and `mapped.rs` (feature `mmap`), each with the rules that make it sound written at its top. The lock-free parts are
-  checked with Miri and with loom models.
+- **Safe Rust.** `#![deny(unsafe_code)]`; the crate's own `unsafe` is confined to two modules: memory mapping in
+  `filebytes.rs` and `mapped.rs` (feature `mmap`), each with the rules that make it sound written at its top. The copied
+  [third-party code](#third-party-code) has `unsafe` of its own. The lock-free parts are checked with Miri and with loom
+  models.
 
 ## Quick start
 
@@ -915,7 +916,8 @@ Run them with [`just`](https://github.com/casey/just); `just --list` shows the r
 - `src/concurrency/`, `src/data/`, `src/encoding/`, `src/frame/`, `src/io/`, `src/store/`, `src/text/`: the modules,
   grouped by what they do. `lib.rs` also names each at the crate root (`crate::words`), so the folders are not part of
   any path.
-- `src/io/mapped.rs`, `src/io/filebytes.rs`: the only modules with `unsafe`.
+- `src/io/mapped.rs`, `src/io/filebytes.rs`: the only modules of the crate's own with `unsafe`.
+- `src/helpers/`: third-party code copied into the crate (see [Third-party code](#third-party-code)).
 - `src/io/lock.rs`: the writer lock, with separate Unix and Windows paths.
 - `src/io/fs.rs`: the file system traits (`FileSystem`, `AsyncFileSystem`) and their defaults, `StdFs` and `PoolFs`.
 - `src/concurrency/snapshot.rs`: `Snapshot` and `SnapshotOption`, values read without a lock and replaced whole.
@@ -953,6 +955,11 @@ rules for coding agents that write code with this crate.
 `adaptif-gatotkaca-logsquash` is developed and maintained by
 [PT Adaptif Sinergi Dinamis](https://adaptif.co.id/). Source code, issues and
 contributions: <https://github.com/csatrio/adaptif-gatotkaca-logsquash>.
+
+## Third-party code
+
+`src/helpers/arc_swap/` is the part of [arc-swap](https://github.com/vorner/arc-swap) 1.9.5 that the crate uses,
+Copyright (c) 2017 arc-swap developers, `MIT OR Apache-2.0`; its licences and the changes made are in that folder.
 
 ## License
 

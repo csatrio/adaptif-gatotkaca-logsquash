@@ -1,5 +1,6 @@
 //! Values that many threads read without a lock and that one thread at a time replaces whole: [`Snapshot`] and
-//! [`SnapshotOption`], over the `arc-swap` crate (the only place that names it).
+//! [`SnapshotOption`], over the copy of `arc-swap` in `helpers` (the only place
+//! that names it).
 //!
 //! A reader gets an `Arc` of the value that was current when it loaded; a value is never changed in place, so what a
 //! reader holds stays consistent however long it keeps it.
@@ -10,7 +11,7 @@
 //! exclusion (several threads may replace them at once) are replaced with [`Snapshot::rcu`], or tolerate that the last
 //! store wins; the field says so.
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use crate::helpers::arc_swap::{ArcSwap, ArcSwapOption};
 use std::sync::Arc;
 
 /// A value read without a lock and replaced whole (see the [module documentation](self) for who may store).

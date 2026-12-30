@@ -24,6 +24,7 @@ mod data;
 mod encoding;
 pub mod error;
 mod frame;
+mod helpers;
 pub mod ingest;
 mod io;
 pub mod store;

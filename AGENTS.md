@@ -111,7 +111,7 @@ handles I/O errors, give the store a `FileSystem` that fails on demand.
 no CI jobs) and do not plan any. Before a change to the crate is done, run `just verify` locally. It runs
 `cargo fmt --check`, `cargo clippy --all-targets` and `cargo clippy --no-default-features --all-targets` with warnings
 as errors, the shell lint, two source checks (`just locks`: no lock outside the places the design allows;
-`just unsafe-modules`: `unsafe` only in `mapped.rs` and `filebytes.rs`; `just no-dyn`: no `dyn`; `just no-tests`: no test line in the main crate), then `cargo test` and
+`just unsafe-modules`: `unsafe` only in `mapped.rs`, `filebytes.rs` and the copied code of `src/helpers`; `just no-dyn`: no `dyn`; `just no-tests`: no test line in the main crate), then `cargo test` and
 `cargo test --no-default-features`. When a lock-free module changes (`gate.rs`, `snapshot.rs`, `words.rs`,
 `ingest.rs`, the block cache and the file pool in `segment.rs`), also run `just miri` and `just loom`: each runs its
 groups in a time box of 180 s, and a group that passes its box has failed (a deadlock or a lost wake-up).
@@ -274,7 +274,8 @@ silenced on one line carries a comment saying why.
 - **No `dyn`** (decision 189): use a generic, an enum with a `match` or an enum of the cases. `just no-dyn` checks it; the one
   exception is a signature the standard library chooses (`Error::source`), marked `// dyn-allowed: <reason>`.
 - **Both feature sets must work.** `mmap` is on by default and the crate must also pass without it; the gate runs both.
-- **`unsafe` stays in `mapped.rs` and `filebytes.rs`** (`lib.rs` has `#![deny(unsafe_code)]`;
+- **`unsafe` stays in `mapped.rs` and `filebytes.rs`**, apart from third-party code copied into `src/helpers` (decision
+  224: keep each copy's `VENDORED.md` and licences, and do not edit its logic) (`lib.rs` has `#![deny(unsafe_code)]`;
   `just unsafe-modules` checks it). The rules that make it sound are at the top of `mapped.rs` and of `filebytes.rs`: keep
   them true, and update them with the code. The crate supplies no blocking executor and depends on
   `adaptif-gatotkaca-threadpool-interface` alone: the caller supplies the pool, and only the `logsquash-tests` crate may
