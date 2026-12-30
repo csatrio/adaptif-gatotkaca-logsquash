@@ -332,7 +332,7 @@ that the caller supplies, when the store is made with a pool; `create_in` and th
 `read`, `rename`, `remove_file`, `create_dir_all`, `read_dir`, `stat`, `sync_dir`), and their files five
 (`read_exact_at`, `write_all_at`, `stat`, `set_len`, `sync_all`); the async ones return futures. Pass your own with
 `Store::create_in(fs, path, options)`, `open_in`, `open_read_only_in` or `build_indexes_in` (the same names on
-`AsyncStore`):
+`AsyncStore`, shown in [An async store over your own I/O](#an-async-store-over-your-own-io)):
 
 ```rust
 let fs = CountingFs::default();
@@ -349,6 +349,120 @@ The documentation of `FileSystem` has this example in full (a wrapper around `St
   thread, also concurrently on one file. No method may panic.
 - A type normally implements one of the two traits. One that implements both works with both stores, but its own
   callers have to name the trait in each call, because the method names are the same.
+
+### An async store over your own I/O
+
+`AsyncStore` needs no async runtime, and you choose how its file calls run:
+
+- **Only the threads differ** (the calls stay `std::fs`, on your runtime's blocking pool): implement `BlockingExecutor`
+  and give the store that pool, as in [Async](#async). You need no file system of your own.
+- **The I/O itself differs** (a runtime's file API, `io_uring`, tracing, injected faults): implement `AsyncFileSystem`
+  and `AsyncFileHandle`, and make the store with `AsyncStore::create_in`, `open_in` or `open_read_only_in`.
+
+A complete implementation, which delegates to `std::fs`:
+
+```rust
+use adaptif_gatotkaca_logsquash::{
+    AsyncFileHandle, AsyncFileSystem, AsyncStore, Column, ColumnType, Error, FileHandle, FileStat, FileSystem, FsBase, OpenMode,
+    Query, Schema, StdFile, StdFs, StoreOptions, Value,
+};
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+
+/// Your file system. It is cloned freely, so a clone must be cheap and reach the same files: keep shared state (a
+/// runtime handle, a ring, counters) behind an `Arc`.
+#[derive(Clone)]
+struct MyFs;
+
+/// Its open files. Dropping one closes it.
+struct MyFile(StdFile);
+
+impl FsBase for MyFs {
+    type File = MyFile;
+}
+
+// Each body hands the call to `std::fs` on the spot, which blocks the thread that polls the future. Put your own
+// asynchronous I/O here.
+impl AsyncFileSystem for MyFs {
+    async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<MyFile> {
+        StdFs.open(path, mode).map(MyFile)
+    }
+    async fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        StdFs.read(path)
+    }
+    async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        StdFs.rename(from, to)
+    }
+    async fn remove_file(&self, path: &Path) -> io::Result<()> {
+        StdFs.remove_file(path)
+    }
+    async fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        StdFs.create_dir_all(path)
+    }
+    async fn read_dir(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        StdFs.read_dir(dir)
+    }
+    async fn stat(&self, path: &Path) -> io::Result<Option<FileStat>> {
+        StdFs.stat(path)
+    }
+    async fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        StdFs.sync_dir(dir)
+    }
+}
+
+// Buffers come in owned and go back owned, so they can be moved to another thread or to the kernel.
+impl AsyncFileHandle for MyFile {
+    async fn read_exact_at(&self, buf: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
+        self.0.read_exact_at(buf, offset)
+    }
+    async fn write_all_at(&self, data: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
+        self.0.write_all_at(data, offset)
+    }
+    async fn stat(&self) -> io::Result<FileStat> {
+        self.0.stat()
+    }
+    async fn set_len(&self, len: u64) -> io::Result<()> {
+        self.0.set_len(len)
+    }
+    async fn sync_all(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+}
+
+/// From here on it is an ordinary `AsyncStore`, of the type `AsyncStore<MyFs>`.
+async fn run(path: &Path) -> Result<(), Error> {
+    let store = AsyncStore::create_in(MyFs, path, StoreOptions::default()).await?;
+    let schema = Schema::new(vec![Column::new("line", ColumnType::String).index_words()])?;
+    let logs = store.create_frame("logs", schema).await?;
+    logs.push_row(&[Value::Str("connection refused")])?;
+    store.commit().await?;
+    assert_eq!(logs.count(&Query::new().word(0, "refused")).await?, 1);
+    Ok(())
+}
+```
+
+Run `run(path)` on your runtime. What an implementation must do:
+
+| Method | Required behaviour |
+|---|---|
+| `open` | `OpenMode::Read`: the file must exist. `Write`: create if missing, keep the content. `Create`: create or truncate. `CreateNew`: fail with `AlreadyExists` if it exists. All but `Read` are for reading and writing. |
+| `read_exact_at` | Fill the whole buffer, or fail with `UnexpectedEof`. |
+| `write_all_at` | Write all of the data, extending the file if needed, and return the buffer. |
+| `rename` | Replace the target atomically. Commits depend on it. |
+| `remove_file` | Fail with `NotFound` if there is no file. |
+| `create_dir_all` | Succeed if the directory exists. |
+| `read_dir` | The names of the entries, not their paths. |
+| `stat` of a path | `Ok(None)` if nothing is there. |
+| `FileStat::id` | `(device, inode)` on Unix, `(0, 0)` elsewhere: the store uses it to notice a replaced file. |
+| `sync_all`, `sync_dir` | Return only when the data is durable. `sync_dir` does nothing where a directory cannot be synced. |
+
+- A method may be called from any thread, also concurrently on one file, so there is no shared cursor. No method may
+  panic.
+- The futures of the store are `Send` when yours are. The traits do not require it, so a single-threaded runtime can be
+  used.
+- `push_row` does not go through your file system, and neither do the writer lock and the memory-mapped files: see
+  below for local paths.
 
 ## The ingest writer
 

@@ -1,4 +1,5 @@
-//! The examples of the main crate's documentation. They are `ignore` there, so that it holds no test; keep the two alike.
+//! The examples of the main crate's documentation and README. They are not compiled there, so that the crate holds no
+//! test; keep them alike.
 
 mod words {
     use adaptif_gatotkaca_logsquash::Words;
@@ -154,5 +155,101 @@ mod async_store {
         let builder = AsyncStoreBuilder::new().thread_pool(Inline);
         // `builder.create(path, options).await` makes a store whose `get_threadpool()` is a handle on that pool.
         let _ = builder;
+    }
+}
+
+mod async_file_system_of_your_own {
+    use adaptif_gatotkaca_logsquash::{
+        AsyncFileHandle, AsyncFileSystem, AsyncStore, Column, ColumnType, Error, FileHandle, FileStat, FileSystem, FsBase, OpenMode, Query,
+        Schema, StdFile, StdFs, StoreOptions, Value,
+    };
+    use std::ffi::OsString;
+    use std::io;
+    use std::path::Path;
+
+    /// Your file system. It is cloned freely, so a clone must be cheap and reach the same files: keep shared state (a
+    /// runtime handle, a ring, counters) behind an `Arc`.
+    #[derive(Clone)]
+    struct MyFs;
+
+    /// Its open files. Dropping one closes it.
+    struct MyFile(StdFile);
+
+    impl FsBase for MyFs {
+        type File = MyFile;
+    }
+
+    // Each body hands the call to `std::fs` on the spot, which blocks the thread that polls the future. Put your own
+    // asynchronous I/O here.
+    impl AsyncFileSystem for MyFs {
+        async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<MyFile> {
+            StdFs.open(path, mode).map(MyFile)
+        }
+        async fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            StdFs.read(path)
+        }
+        async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            StdFs.rename(from, to)
+        }
+        async fn remove_file(&self, path: &Path) -> io::Result<()> {
+            StdFs.remove_file(path)
+        }
+        async fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            StdFs.create_dir_all(path)
+        }
+        async fn read_dir(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+            StdFs.read_dir(dir)
+        }
+        async fn stat(&self, path: &Path) -> io::Result<Option<FileStat>> {
+            StdFs.stat(path)
+        }
+        async fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            StdFs.sync_dir(dir)
+        }
+    }
+
+    // Buffers come in owned and go back owned, so they can be moved to another thread or to the kernel.
+    impl AsyncFileHandle for MyFile {
+        async fn read_exact_at(&self, buf: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
+            self.0.read_exact_at(buf, offset)
+        }
+        async fn write_all_at(&self, data: Vec<u8>, offset: u64) -> io::Result<Vec<u8>> {
+            self.0.write_all_at(data, offset)
+        }
+        async fn stat(&self) -> io::Result<FileStat> {
+            self.0.stat()
+        }
+        async fn set_len(&self, len: u64) -> io::Result<()> {
+            self.0.set_len(len)
+        }
+        async fn sync_all(&self) -> io::Result<()> {
+            self.0.sync_all()
+        }
+    }
+
+    /// From here on it is an ordinary `AsyncStore`, of the type `AsyncStore<MyFs>`.
+    async fn run(path: &Path) -> Result<(), Error> {
+        let store = AsyncStore::create_in(MyFs, path, StoreOptions::default()).await?;
+        let schema = Schema::new(vec![Column::new("line", ColumnType::String).index_words()])?;
+        let logs = store.create_frame("logs", schema).await?;
+        logs.push_row(&[Value::Str("connection refused")])?;
+        store.commit().await?;
+        assert_eq!(logs.count(&Query::new().word(0, "refused")).await?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn runs() {
+        let dir = tempfile::tempdir().unwrap();
+        block_on(run(&dir.path().join("2026-11-21"))).unwrap();
+    }
+
+    /// Enough for futures that never wait.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(future).poll(&mut context) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => unreachable!("every call of `MyFs` is ready at once"),
+        }
     }
 }
