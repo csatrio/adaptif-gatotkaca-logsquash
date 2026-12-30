@@ -26,3 +26,9 @@ pub(crate) mod chrono;
 // `ffi.rs` keeps the names of the Windows API, and whole structures of which not every field is read
 #[allow(unsafe_code, non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code, clippy::all)]
 pub(crate) mod windows_fs;
+
+#[cfg(all(windows, feature = "mmap"))]
+#[rustfmt::skip]
+// `ffi.rs` keeps the names of the Windows API, and a whole structure of which one field is read
+#[allow(unsafe_code, non_snake_case, non_camel_case_types, dead_code, clippy::all)]
+pub(crate) mod mapped_windows;

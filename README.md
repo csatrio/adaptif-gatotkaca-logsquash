@@ -455,7 +455,7 @@ showed no useful gain. Details: DESIGN.md section 13.
 
 | Feature | Default | Effect |
 |---|---|---|
-| `mmap` | on | Memory-map uncompressed index files and the pending buffer (`memmap2`). Without it index files are read into memory and pending rows stay in memory (`PendingMode::Memory`). |
+| `mmap` | on | Memory-map uncompressed index files and the pending buffer. Without it index files are read into memory and pending rows stay in memory (`PendingMode::Memory`). |
 | (none) | | `AsyncStore`, the file system traits and the ingest writer are always built: they need no feature and no async runtime. |
 | `json` | off | Optional `serde` and `serde_json` dependencies, reserved for JSON helpers; no effect on the API yet. |
 
@@ -968,6 +968,9 @@ uses, Copyright (c) 2025 Alice Maz, Marshall Pierce, `MIT OR Apache-2.0`, in the
 
 `src/helpers/chrono/` is the part of [chrono](https://github.com/chronotope/chrono) 0.4.46 that the crate uses,
 Copyright (c) 2014--2026 Kang Seonghoon and contributors, `MIT OR Apache-2.0`.
+
+`src/helpers/mapped_windows/` is a reduced form of the Windows maps of
+[memmap2](https://github.com/RazrFalcon/memmap2-rs) 0.9.12, `MIT OR Apache-2.0`.
 
 `src/helpers/windows_fs/` is the part of [fs4](https://github.com/al8n/fs4) 1.1.1 that the crate uses, Copyright (c) 2015 The
 Rust Project Developers, authors Dan Burkert and Al Liu, `MIT OR Apache-2.0`. Its Windows declarations are from

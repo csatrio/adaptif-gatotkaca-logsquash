@@ -19,7 +19,7 @@ use std::path::Path;
 /// The bytes of a file.
 pub(crate) enum FileBytes {
     #[cfg(feature = "mmap")]
-    Mapped(memmap2::Mmap),
+    Mapped(crate::io::Map),
     Owned(Vec<u8>),
 }
 
@@ -29,11 +29,12 @@ impl FileBytes {
         #[cfg(feature = "mmap")]
         {
             let file = std::fs::File::open(path)?;
-            if file.metadata()?.len() > 0 {
-                // SAFETY: a file that is mapped whole is immutable once written, or only replaced by renaming a new file
+            let len = file.metadata()?.len();
+            if len > 0 {
+                let len = usize::try_from(len).unwrap_or(usize::MAX);
+                // a file that is mapped whole is immutable once written, or only replaced by renaming a new file
                 // over it, and nothing in this crate truncates a file that is mapped (see the top of this module).
-                #[allow(unsafe_code)]
-                let map = unsafe { memmap2::Mmap::map(&file)? };
+                let map = crate::io::Map::new(&file, 0, len, false)?;
                 return Ok(FileBytes::Mapped(map));
             }
         }
@@ -56,10 +57,9 @@ impl FileBytes {
         }
         #[cfg(feature = "mmap")]
         {
-            // SAFETY: the range is below a committed length of a pack file, which is never written again and never
+            // the range is below a committed length of a pack file, which is never written again and never
             // cut off (see the top of this module); the file holds the whole range, checked above.
-            #[allow(unsafe_code)]
-            let map = unsafe { memmap2::MmapOptions::new().offset(offset).len(length).map(&file)? };
+            let map = crate::io::Map::new(&file, offset, length, false)?;
             Ok(FileBytes::Mapped(map))
         }
         #[cfg(not(feature = "mmap"))]
@@ -79,7 +79,9 @@ impl Deref for FileBytes {
     fn deref(&self) -> &[u8] {
         match self {
             #[cfg(feature = "mmap")]
-            FileBytes::Mapped(map) => map,
+            // SAFETY: the map holds `len` bytes that are never written again while it lives (see the top of this module)
+            #[allow(unsafe_code)]
+            FileBytes::Mapped(map) => unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) },
             FileBytes::Owned(bytes) => bytes,
         }
     }

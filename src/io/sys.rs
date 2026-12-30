@@ -1,4 +1,5 @@
-//! The system calls of Unix that `std` does not offer, made through `libc` (DESIGN.md decision 225): the byte lock of the
+//! The system calls of Unix that `std` does not offer, made through `libc` (DESIGN.md decisions 225 and 227): memory
+//! maps (`mapped.rs`, `filebytes.rs`), the byte lock of the
 //! writer (`lock.rs`) and the space of a mapped chunk file (`mapped.rs`).
 //!
 //! One of the modules of the crate that uses `unsafe`. These rules make it sound:
@@ -130,4 +131,73 @@ fn reserve(file: &File, len: u64) -> Result<()> {
 ))]
 fn offset(len: u64) -> Result<libc::off_t> {
     len.try_into().map_err(|_| Error::from_raw_os_error(libc::EOVERFLOW))
+}
+
+/// A shared map of a part of a file, unmapped when dropped; `mapped.rs` and `filebytes.rs` state what may be done with
+/// its bytes. Windows has its own with the same functions (`helpers/mapped_windows`). Follows `memmap2` 0.9.
+#[cfg(feature = "mmap")]
+pub(crate) struct Map {
+    /// The first byte asked for, `lead` bytes into the mapping (which starts at a page).
+    ptr: *mut u8,
+    lead: usize,
+    len: usize,
+}
+
+// SAFETY: a `Map` is an address and two lengths; the memory belongs to the process, not to a thread, and every access to
+// it goes through raw pointers whose users keep their own rules.
+#[cfg(feature = "mmap")]
+unsafe impl Send for Map {}
+// SAFETY: as for `Send`; no method changes the `Map`
+#[cfg(feature = "mmap")]
+unsafe impl Sync for Map {}
+
+#[cfg(feature = "mmap")]
+impl Map {
+    /// Maps the `len` bytes at `offset` of `file`, for reading, and for writing if `writable`. The caller has checked
+    /// that the file holds them: an access past its end kills the process.
+    pub(crate) fn new(file: &File, offset: u64, len: usize, writable: bool) -> Result<Self> {
+        // SAFETY: `sysconf` reads a number
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let lead = (offset % page) as usize;
+        let too_long = || Error::new(std::io::ErrorKind::InvalidData, "memory map length overflows isize");
+        // a slice cannot be longer than `isize::MAX`; a map of no bytes is refused by the system, so one is mapped
+        let mapped = len.checked_add(lead).filter(|n| isize::try_from(*n).is_ok()).ok_or_else(too_long)?.max(1);
+        let protection = if writable { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ };
+        // the 64-bit call where `off_t` can be 32 bits
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        use libc::mmap;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        use libc::mmap64 as mmap;
+        let start = (offset - lead as u64).try_into().map_err(|_| too_long())?;
+        // SAFETY: a new mapping at an address the system picks, so it overlaps nothing; an open descriptor
+        let ptr = unsafe { mmap(std::ptr::null_mut(), mapped, protection, libc::MAP_SHARED, file.as_raw_fd(), start) };
+        if ptr == libc::MAP_FAILED {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: `lead` is within the mapping: `mapped` is `len + lead`, or 1 when both are 0
+        let ptr = unsafe { ptr.cast::<u8>().add(lead) };
+        Ok(Self { ptr, lead, len })
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    /// Writing through it needs a map made `writable`.
+    pub(crate) fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl Drop for Map {
+    fn drop(&mut self) {
+        // SAFETY: the address and length of the mapping `new` made, which nothing can reach after the drop: every slice
+        // of it borrows the `Map`. A failure leaves it mapped, which harms nothing.
+        unsafe { libc::munmap(self.ptr.sub(self.lead).cast(), (self.len + self.lead).max(1)) };
+    }
 }

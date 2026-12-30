@@ -28,8 +28,8 @@
 // Used by the pending buffer from step 2 of DESIGN.md 14.15 on; until then only the tests use it.
 
 use crate::error::{Error, Result};
+use crate::io::Map;
 use crate::snapshot::Snapshot;
-use memmap2::{MmapOptions, MmapRaw};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -103,9 +103,10 @@ fn create_file(path: &Path, header: &[u8], len: u64) -> Result<File> {
     result
 }
 
-fn map(file: &File, writable: bool) -> Result<MmapRaw> {
-    let options = MmapOptions::new();
-    Ok(if writable { options.map_raw(file)? } else { options.map_raw_read_only(file)? })
+/// The whole file as it is now. A length that no address space holds is refused by `Map::new`.
+fn map(file: &File, writable: bool) -> Result<Map> {
+    let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    Ok(Map::new(file, 0, len, writable)?)
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
@@ -117,7 +118,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 }
 
 /// The first `len` bytes of a map. Only for headers, which never change once the file has its final name.
-fn header_of(map: &MmapRaw, len: usize) -> &[u8] {
+fn header_of(map: &Map, len: usize) -> &[u8] {
     assert!(map.len() >= len);
     // SAFETY: the map is at least `len` bytes long and the header is never written after the file was renamed into place.
     unsafe { std::slice::from_raw_parts(map.as_ptr(), len) }
@@ -128,7 +129,7 @@ fn header_of(map: &MmapRaw, len: usize) -> &[u8] {
 /// Layout: magic `LSQCTR01`, format `u32` LE, slot count `u32` LE, byte-order mark `u64` (native), reserved up to byte
 /// 64, then the slots.
 pub(crate) struct CounterFile {
-    map: MmapRaw,
+    map: Map,
     slots: usize,
     writable: bool,
     format: u32,
@@ -239,7 +240,7 @@ impl ChunkSizes {
 /// Header: magic `LSQCHNK1`, format `u32` LE, reserved `u32`, byte-order mark `u64` (native), start `u64` LE,
 /// capacity `u64` LE.
 struct Chunk {
-    map: MmapRaw,
+    map: Map,
     start: u64,
     capacity: u64,
 }
