@@ -1,4 +1,4 @@
-# fs4
+# windows_fs (from fs4)
 
 Copied from [fs4](https://github.com/al8n/fs4) 1.1.1, as published on crates.io (SHA-256 of the `.crate`:
 `77ef21c1191fc66f6f0b6d38ce4b22d589e42980abb4e27bb6c94e4ff4076d5a`). Copyright (c) 2015 The Rust Project Developers;

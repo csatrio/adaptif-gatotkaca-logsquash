@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `chrono` and `caseless` are no longer dependencies either (`src/helpers/chrono`, `src/helpers/caseless`), and with them
   `num-traits`, `unicode-normalization` and `tinyvec` leave the tree. The package now holds MIT-only and Unicode data
   in `src/helpers/caseless` beside its own `MIT OR Apache-2.0`.
-- `fs4` is no longer a dependency either (`src/helpers/fs4`, from 1.1.1, Windows only), and `rustix` leaves the tree. The few
+- `fs4` is no longer a dependency either (`src/helpers/windows_fs`, from 1.1.1, Windows only), and `rustix` leaves the tree. The few
   Windows declarations it needs are copied too, so `windows-sys` is not a dependency.
 - Unix system calls go through `libc` (`src/io/sys.rs`); `nix` is no longer a dependency.
 - The Windows writer lock is `std`'s `File::try_lock`, and `winapi-util` is no longer a dependency. **The minimum Rust

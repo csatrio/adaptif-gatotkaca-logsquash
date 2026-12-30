@@ -68,7 +68,7 @@ fn remove_if_present(path: &Path) -> Result<bool> {
 /// fails here, with `Error::Io`). File systems without allocation support get a sparse file instead.
 fn reserve(file: &File, len: u64) -> Result<()> {
     #[cfg(windows)]
-    use crate::helpers::fs4::allocate;
+    use crate::helpers::windows_fs::allocate;
     #[cfg(unix)]
     use crate::io::sys::allocate;
     match allocate(file, len) {

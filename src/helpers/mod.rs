@@ -25,4 +25,4 @@ pub(crate) mod chrono;
 #[rustfmt::skip]
 // `ffi.rs` keeps the names of the Windows API, and whole structures of which not every field is read
 #[allow(unsafe_code, non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code, clippy::all)]
-pub(crate) mod fs4;
+pub(crate) mod windows_fs;
