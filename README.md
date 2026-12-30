@@ -457,7 +457,6 @@ showed no useful gain. Details: DESIGN.md section 13.
 |---|---|---|
 | `mmap` | on | Memory-map uncompressed index files and the pending buffer. Without it index files are read into memory and pending rows stay in memory (`PendingMode::Memory`). |
 | (none) | | `AsyncStore`, the file system traits and the ingest writer are always built: they need no feature and no async runtime. |
-| `json` | off | Optional `serde` and `serde_json` dependencies, reserved for JSON helpers; no effect on the API yet. |
 
 ## Recipes
 

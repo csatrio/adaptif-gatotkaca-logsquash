@@ -16,8 +16,6 @@ dependencies = [
  "adaptif-gatotkaca-utils",
  "bytes",
  "libc",
- "serde",
- "serde_json",
  "zstd",
 ]
 
@@ -409,7 +407,6 @@ dependencies = [
  "libc",
  "loom",
  "proptest",
- "serde",
  "serde_json",
  "tempfile",
  "zstd",

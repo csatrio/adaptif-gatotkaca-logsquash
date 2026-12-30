@@ -180,7 +180,7 @@ The viewer needs: word/phrase search, equality filters, a time range, sorting an
 
 ### 6.7 Hydrating rows
 - A row iterator yields typed values (`OwnedValue`). A `write_string(cell, &mut BytesMut)` helper decodes a string directly into a caller buffer. Decoding walks the symbol stream: ordinals are resolved through the heap, characters become `char`s, inline runs are copied (base64 runs are re-encoded).
-- The store read lock is taken once per row *(up to 0.2.2; since 0.4.0 reading a row takes no lock, 16.9)*. An optional `json` feature (using `serde`) converts rows to JSON for the server.
+- The store read lock is taken once per row *(up to 0.2.2; since 0.4.0 reading a row takes no lock, 16.9)*. Rows are converted to JSON by the server project, not by this crate (decision 228).
 
 ## 7. Persistence and Folders
 A store is a **folder** covering one day or other time period. All its dataframes share one heap and dictionary for maximum compaction. An **archive** root directory holds numbered generation folders (`0000/`, `0001/`, ...); only the newest accepts writes.
@@ -444,6 +444,7 @@ A store is a **folder** covering one day or other time period. All its dataframe
 | 225 | Which crate makes the Unix system calls? | User (2026-12-31): "we make that lock using libc ... then we go direct libc", "unix first". **`libc = "0.2"` alone**, in the new `src/io/sys.rs`: `fcntl(F_SETLK)` for the writer byte and the allocation of chunk files. Replaces 142, "Add `nix`" for byte-range locks, and the Unix half of the copy of `fs4` (224). `nix`, `bitflags`, `cfg-if` and `cfg_aliases` leave the tree. The price is `unsafe` of the crate's own in a third module (replaces the list of 224 in `just unsafe-modules`). |
 | 226 | How is the writer locked on Windows? | User (2026-12-31): "for windows, make a special lock called lock_windows, which will be only activated on windows, and uses stdlib only", "copy the apporach ... through fs4". **`File::try_lock` in `io/lock_windows.rs`**: the `LockFileEx` call `fs4` made. Instead of comparing file identities after the lock (`winapi-util`, which is dropped), the file is opened without `FILE_SHARE_DELETE`, so it cannot be deleted or renamed while open; `remove` therefore releases before it deletes. No process table: a Windows lock belongs to its handle. Replaces the Windows half of 142. The minimum Rust is 1.89 (was 1.88). |
 | 227 | How are files mapped? | User (2026-12-31): "we are going to remove memmap2 crate, so on unix we use their libc for memmaping", "if the code is small, try to make mapped_windows.rs just like windows_fs.rs". **One `Map` type per system**: `mmap` through `libc` in `io/sys.rs` (shared maps, the flags `memmap2` used), and the Windows calls declared in `src/helpers/mapped_windows`. The feature `mmap` now has no dependency. Windows keeps real maps although "stdlib without memory map" was asked first (agent's reading of the second message): without them pending rows would not survive a process crash, nor be seen by readers in other processes. |
+| 228 | Does the library keep the `json` feature? | User (2026-12-31): "remove them from the library, ensure the library is not heavy with that". **No.** The feature, `serde` and `serde_json` are removed: no code in `src/` used them. JSON output belongs to the server project (Q85). `serde_json` stays in `logsquash-tests`, whose corpus examples read JSON lines. |
 | (note) | Folder = period | A folder covers a day or other period and is shared by all its dataframes; on rotation the dictionary is dropped, the heap and indexes stay. |
 
 ## 9. Open Questions
@@ -470,7 +471,6 @@ Library crate (`lib.rs`) with modules: `splitter`, `tokenizer`, `words`, `dictio
 | copied: `simdutf8` 0.1.5 (`src/helpers/simdutf8`) | not a dependency since decision 224; the SIMD check of long text read back (decision 195) |
 | `zstd` | block compression |
 | copied: `base64` 0.23.1 (`src/helpers/base64`) | not a dependency since decision 224; exact base64 detection and round-trip (4.2) |
-| `serde` / `serde_json` (optional `json` feature) | JSON output for the separate server project |
 | dev: `serde_json`, `proptest`, `criterion`, `tempfile` | tests, the corpus harness in `examples/`, benchmarks (Q92) |
 | `loom` (only under `--cfg gk_loom`) | the models of the gate, the ingest handshake and the word chains, `logsquash-tests/tests/loom_*.rs` (`just loom`); never part of an ordinary build |
 
