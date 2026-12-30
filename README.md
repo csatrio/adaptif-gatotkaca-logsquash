@@ -969,6 +969,9 @@ uses, Copyright (c) 2025 Alice Maz, Marshall Pierce, `MIT OR Apache-2.0`, in the
 `src/helpers/chrono/` is the part of [chrono](https://github.com/chronotope/chrono) 0.4.46 that the crate uses,
 Copyright (c) 2014--2026 Kang Seonghoon and contributors, `MIT OR Apache-2.0`.
 
+`src/helpers/simdutf8/` is the part of [simdutf8](https://github.com/rusticstuff/simdutf8) 0.1.5 that the crate uses,
+by Hans Kratz, under the MIT license.
+
 `src/helpers/mapped_windows/` is a reduced form of the Windows maps of
 [memmap2](https://github.com/RazrFalcon/memmap2-rs) 0.9.12, `MIT OR Apache-2.0`.
 

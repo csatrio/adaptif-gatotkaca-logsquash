@@ -467,6 +467,7 @@ Library crate (`lib.rs`) with modules: `splitter`, `tokenizer`, `words`, `dictio
 | `adaptif-gatotkaca-utils` (0.20) | `GkTreiberChannel`, the channel of the ingest writer (`ingest.rs`, decision 154); `gk_block_on`, the executor of the examples (decision 199). Not used since 0.19: `GkTreiberMpmc`, `FastU64Map`, the oneshot and the node pool (removed or no longer needed, decision 199) |
 | `adaptif-gatotkaca-threadpool-interface` (0.1) | `BlockingExecutor`, the trait a blocking executor implements (`StorePool` is its `Clone + Send + Sync + 'static` bound) and that the crate re-exports (`fs.rs`, 16.5, decision 220). No concrete pool is a dependency of this crate; `logsquash-tests` (not published) uses `adaptif-gatotkaca-threadpool` 0.5.1 |
 | copied: `caseless` 0.2.2 (`src/helpers/caseless`) | not a dependency since decision 224; full Unicode case folding. Its table is part of the on-disk format (index hashes) |
+| copied: `simdutf8` 0.1.5 (`src/helpers/simdutf8`) | not a dependency since decision 224; the SIMD check of long text read back (decision 195) |
 | `zstd` | block compression |
 | copied: `base64` 0.23.1 (`src/helpers/base64`) | not a dependency since decision 224; exact base64 detection and round-trip (4.2) |
 | `serde` / `serde_json` (optional `json` feature) | JSON output for the separate server project |

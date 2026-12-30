@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unix system calls go through `libc` (`src/io/sys.rs`); `nix` is no longer a dependency.
 - `memmap2` is no longer a dependency: files are mapped through `libc` on Unix (`src/io/sys.rs`) and by a reduced copy
   of its Windows code (`src/helpers/mapped_windows`). The feature `mmap` stays.
+- `simdutf8` is no longer a dependency: the UTF-8 check is copied into `src/helpers/simdutf8`.
 - The Windows writer lock is `std`'s `File::try_lock`, and `winapi-util` is no longer a dependency. **The minimum Rust
   is 1.89** (was 1.88).
 - The crate holds no test code: tests, the benchmark and the measuring examples are in the unpublished `logsquash-tests`

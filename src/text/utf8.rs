@@ -6,6 +6,7 @@
 //! library's ASCII fast path wins and simdutf8 pays for its setup. Neither needs `unsafe` here.
 
 use crate::error::{Error, Result};
+use crate::helpers::simdutf8;
 
 /// Inputs shorter than this are checked by `std` (see the module documentation).
 const SIMD_MIN_LEN: usize = 64;

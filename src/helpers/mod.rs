@@ -20,6 +20,10 @@ pub(crate) mod caseless;
 #[allow(unsafe_code, clippy::all)]
 pub(crate) mod chrono;
 
+#[rustfmt::skip]
+#[allow(unsafe_code, clippy::all)]
+pub(crate) mod simdutf8;
+
 // Windows only: Unix makes its own calls (`io/sys.rs`)
 #[cfg(all(windows, feature = "mmap"))]
 #[rustfmt::skip]
