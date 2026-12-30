@@ -787,7 +787,7 @@ fn push_search_row(frame: &impl Probe, i: u64) {
 }
 
 fn has_word(text: &str, word: &str, ci: bool, splitter: ColumnSplitter) -> bool {
-    let fold = |s: &str| caseless::default_case_fold_str(s);
+    let fold = |s: &str| crate::helpers::caseless::default_case_fold_str(s);
     split_words(&splitter, text).iter().any(|w| if ci { fold(w) == fold(word) } else { *w == word })
 }
 

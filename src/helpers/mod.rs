@@ -11,3 +11,11 @@ pub(crate) mod arc_swap;
 #[rustfmt::skip]
 #[allow(clippy::all)]
 pub(crate) mod base64;
+
+#[rustfmt::skip]
+#[allow(clippy::all)]
+pub(crate) mod caseless;
+
+#[rustfmt::skip]
+#[allow(unsafe_code, clippy::all)]
+pub(crate) mod chrono;

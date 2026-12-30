@@ -455,7 +455,7 @@ Library crate (`lib.rs`) with modules: `splitter`, `tokenizer`, `words`, `dictio
 | Crate | Use |
 |-------|-----|
 | `xxhash-rust` (feature `xxh3`) | xxh3-64 hashing and checksums |
-| `chrono` | date/time parsing and formatting (6.2.2) |
+| copied: `chrono` 0.4.46 (`src/helpers/chrono`) | not a dependency since decision 224; date/time parsing and formatting (6.2.2) |
 | `bytes` (`BytesMut`) | scratch and in-memory buffers |
 | `memmap2` (feature `mmap`, on by default) | memory-mapped reads of the index files and `words.idx` (Windows, Linux, macOS); compressed blocks use plain file reads (Q93). v2 adds the shared, writable maps of the pending buffer (14.3). All `unsafe` is confined to the `filebytes` and `mapped` modules, and since 0.4.0 `pool` (decision 150); the rest of the crate has `#![deny(unsafe_code)]`, and `just unsafe-modules` checks that only those three allow it (now `filebytes.rs`, `mapped.rs` and the copied code of `src/helpers`, decisions 199 and 224) |
 | `fs4` | file locks on Windows (`LockFileEx`, decision 122) and the space of mapped chunk files (`allocate`) |
@@ -463,7 +463,7 @@ Library crate (`lib.rs`) with modules: `splitter`, `tokenizer`, `words`, `dictio
 | copied: `arc-swap` 1.9.5 (`src/helpers/arc_swap`) | not a dependency since decision 224; the atomically replaceable `Arc` behind `Snapshot` and `SnapshotOption` (`snapshot.rs`, the only module that names it; decision 145) |
 | `adaptif-gatotkaca-utils` (0.20) | `GkTreiberChannel`, the channel of the ingest writer (`ingest.rs`, decision 154); `gk_block_on`, the executor of the examples (decision 199). Not used since 0.19: `GkTreiberMpmc`, `FastU64Map`, the oneshot and the node pool (removed or no longer needed, decision 199) |
 | `adaptif-gatotkaca-threadpool-interface` (0.1) | `BlockingExecutor`, the trait a blocking executor implements (`StorePool` is its `Clone + Send + Sync + 'static` bound) and that the crate re-exports (`fs.rs`, 16.5, decision 220). No concrete pool is a dependency of this crate; `logsquash-tests` (not published) uses `adaptif-gatotkaca-threadpool` 0.5.1 |
-| `caseless` | full Unicode case folding |
+| copied: `caseless` 0.2.2 (`src/helpers/caseless`) | not a dependency since decision 224; full Unicode case folding. Its table is part of the on-disk format (index hashes) |
 | `zstd` | block compression |
 | copied: `base64` 0.23.1 (`src/helpers/base64`) | not a dependency since decision 224; exact base64 detection and round-trip (4.2) |
 | `serde` / `serde_json` (optional `json` feature) | JSON output for the separate server project |

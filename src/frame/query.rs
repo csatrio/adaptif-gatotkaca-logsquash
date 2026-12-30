@@ -11,6 +11,7 @@ use crate::cell;
 use crate::dataframe::Inner;
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
+use crate::helpers::caseless;
 use crate::index::{KIND_EQUAL, KIND_FOLD, KIND_WORD, SegmentIndex, fold_hash};
 use crate::schema::Schema;
 use crate::splitter::{ColumnSplitter, Splitter};

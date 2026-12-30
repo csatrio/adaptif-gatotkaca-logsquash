@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `arc-swap` is no longer a dependency: the part the crate uses is copied into `src/helpers/arc_swap`, with its
   authors' licences (`DESIGN.md` decision 224).
 - `base64` is no longer a dependency, in the same way (`src/helpers/base64`).
+- `chrono` and `caseless` are no longer dependencies either (`src/helpers/chrono`, `src/helpers/caseless`), and with them
+  `num-traits`, `unicode-normalization` and `tinyvec` leave the tree. The package now holds MIT-only and Unicode data
+  in `src/helpers/caseless` beside its own `MIT OR Apache-2.0`.
 - The crate holds no test code: tests, the benchmark and the measuring examples are in the unpublished `logsquash-tests`
   crate. The published package has only the two quick start examples, and the feature `bench-heavy` is gone.
 

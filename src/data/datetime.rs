@@ -17,9 +17,9 @@
 //! them when formatting a finer unit.
 
 use crate::error::{Error, Result};
+use crate::helpers::chrono::format::{Item, StrftimeItems};
+use crate::helpers::chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, TimeZone, Timelike};
 use crate::types::{ColumnType, OwnedValue};
-use chrono::format::{Item, StrftimeItems};
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, TimeZone, Timelike};
 use std::fmt::Write;
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;

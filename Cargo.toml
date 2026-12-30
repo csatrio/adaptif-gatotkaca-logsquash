@@ -27,8 +27,6 @@ resolver = "3"
 adaptif-gatotkaca-threadpool-interface = "0.1.0"
 adaptif-gatotkaca-utils = "0.20.0"
 bytes = "1.12.2"
-caseless = "0.2.2"
-chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 fs4 = "1.1.0"
 memmap2 = { version = "0.9.12", optional = true }
 serde = { version = "1.0.230", features = ["derive"], optional = true }

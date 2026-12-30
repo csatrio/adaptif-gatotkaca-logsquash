@@ -25,6 +25,7 @@ use crate::codec::{Reader, Writer};
 use crate::dictionary::xxh3;
 use crate::error::{Error, Result};
 use crate::filebytes::FileBytes;
+use crate::helpers::caseless;
 use crate::query::RowSource;
 use crate::schema::Schema;
 use crate::tokenizer::{Symbol, decode_with, symbols};

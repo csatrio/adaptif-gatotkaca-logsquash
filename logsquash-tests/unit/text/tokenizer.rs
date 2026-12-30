@@ -66,7 +66,7 @@ proptest! {
             prop_assert_eq!(runs.text(0), run.as_bytes());
             prop_assert!(options.may_store_inline(&run));
             if run.is_ascii() {
-                prop_assert!(options.may_store_inline_folded(&caseless::default_case_fold_str(&run)));
+                prop_assert!(options.may_store_inline_folded(&crate::helpers::caseless::default_case_fold_str(&run)));
             }
         } else {
             prop_assert!(syms.iter().all(|s| !matches!(s, Sym::Run(_) | Sym::Other)), "{:?}", syms);
