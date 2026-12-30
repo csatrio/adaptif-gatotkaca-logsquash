@@ -36,8 +36,6 @@ zstd = "0.14.4"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["fs"] }
-# reserves the space of mapped chunk files (`src/helpers/fs4`)
-rustix = { version = "1.1.6", features = ["fs"], optional = true }
 
 # The identity of a lock file's handle (volume serial number and file index), without `unsafe` in this crate.
 [target.'cfg(windows)'.dependencies]
@@ -47,5 +45,5 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Stora
 
 [features]
 default = ["mmap"]
-mmap = ["dep:memmap2", "dep:rustix"]
+mmap = ["dep:memmap2"]
 json = ["dep:serde", "dep:serde_json"]

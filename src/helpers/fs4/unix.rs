@@ -1,6 +1,4 @@
 use std::fs::File;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::AsRawFd;
 
 #[cfg(any(
   target_os = "linux",
@@ -8,17 +6,13 @@ use std::os::unix::io::AsRawFd;
   target_os = "fuchsia",
   target_os = "android",
   target_os = "emscripten",
-  target_os = "nacl",
   target_os = "macos",
   target_os = "ios",
   target_os = "watchos",
   target_os = "tvos"
 ))]
 pub(crate) fn allocate(file: &File, len: u64) -> std::io::Result<()> {
-  use rustix::{
-    fd::BorrowedFd,
-    fs::{fallocate, FallocateFlags},
-  };
+  use std::os::unix::fs::MetadataExt;
   // Short-circuit when blocks are already reserved to at least `len`.
   // Using allocated size (not logical EOF) avoids the macOS
   // `F_PREALLOCATE` re-allocate-ENOSPC issue (#15) without falsely
@@ -34,16 +28,51 @@ pub(crate) fn allocate(file: &File, len: u64) -> std::io::Result<()> {
       Ok(())
     };
   }
-  // See the comment on `flock` in src/unix.rs for why we route
-  // through `AsRawFd` + `BorrowedFd::borrow_raw` instead of
-  // `AsFd::as_fd`.
-  unsafe {
-    let borrowed_fd = BorrowedFd::borrow_raw(file.as_raw_fd());
-    match fallocate(borrowed_fd, FallocateFlags::empty(), 0, len) {
-      Ok(_) => Ok(()),
-      Err(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error())),
-    }
-  }
+  reserve(file, len)
+}
+
+// `fallocate` on Linux, not `posix_fallocate`: glibc would emulate the latter by writing, and never report a file
+// system without allocation as unsupported.
+#[cfg(target_os = "linux")]
+fn reserve(file: &File, len: u64) -> std::io::Result<()> {
+  use nix::fcntl::{fallocate, FallocateFlags};
+  Ok(fallocate(file, FallocateFlags::empty(), 0, offset(len)?)?)
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "fuchsia", target_os = "android", target_os = "emscripten"))]
+fn reserve(file: &File, len: u64) -> std::io::Result<()> {
+  Ok(nix::fcntl::posix_fallocate(file, 0, offset(len)?)?)
+}
+
+// Apple: preallocate the whole length or fail, then set the size, which `F_PREALLOCATE` does not.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "watchos", target_os = "tvos"))]
+fn reserve(file: &File, len: u64) -> std::io::Result<()> {
+  use nix::fcntl::{fcntl, FcntlArg};
+  use nix::libc;
+  let mut store = libc::fstore_t {
+    fst_flags: libc::F_ALLOCATEALL,
+    fst_posmode: libc::F_PEOFPOSMODE,
+    fst_offset: 0,
+    fst_length: offset(len)?,
+    fst_bytesalloc: 0,
+  };
+  fcntl(file, FcntlArg::F_PREALLOCATE(&mut store))?;
+  file.set_len(len)
+}
+
+#[cfg(any(
+  target_os = "linux",
+  target_os = "freebsd",
+  target_os = "fuchsia",
+  target_os = "android",
+  target_os = "emscripten",
+  target_os = "macos",
+  target_os = "ios",
+  target_os = "watchos",
+  target_os = "tvos"
+))]
+fn offset(len: u64) -> std::io::Result<nix::libc::off_t> {
+  len.try_into().map_err(|_| nix::errno::Errno::EOVERFLOW.into())
 }
 
 #[cfg(any(

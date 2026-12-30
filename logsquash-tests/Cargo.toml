@@ -39,8 +39,6 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["fs"] }
-# reserves the space of mapped chunk files (`src/helpers/fs4`)
-rustix = { version = "1.1.6", features = ["fs"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
@@ -53,7 +51,7 @@ loom = "0.7"
 
 [features]
 default = ["mmap"]
-mmap = ["dep:memmap2", "dep:rustix", "adaptif-gatotkaca-logsquash/mmap"]
+mmap = ["dep:memmap2", "adaptif-gatotkaca-logsquash/mmap"]
 json = ["dep:serde", "adaptif-gatotkaca-logsquash/json"]
 # builds criterion, for `just bench`
 bench-heavy = ["dep:criterion"]

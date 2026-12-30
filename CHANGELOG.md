@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `chrono` and `caseless` are no longer dependencies either (`src/helpers/chrono`, `src/helpers/caseless`), and with them
   `num-traits`, `unicode-normalization` and `tinyvec` leave the tree. The package now holds MIT-only and Unicode data
   in `src/helpers/caseless` beside its own `MIT OR Apache-2.0`.
-- `fs4` is no longer a dependency either (`src/helpers/fs4`, from 1.1.1); `rustix` (Unix, with `mmap`) and `windows-sys`
-  (Windows), which it used, are now direct dependencies.
+- `fs4` is no longer a dependency either (`src/helpers/fs4`, from 1.1.1), and `rustix` leaves the tree: the Unix part uses `nix`.
+  `windows-sys` (Windows), which `fs4` used, is now a direct dependency.
 - The crate holds no test code: tests, the benchmark and the measuring examples are in the unpublished `logsquash-tests`
   crate. The published package has only the two quick start examples, and the feature `bench-heavy` is gone.
 
